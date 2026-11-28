@@ -3,6 +3,8 @@ import { UserAccount, EggCollectionRecord, FarmShed, ShedCollectionBreakdown } f
 import {
   checkCollectionEligibility,
   calculateCycleEligibleHens,
+  calculateActiveHens,
+  getEarliestActivePackageStartIso,
   isUserLocked,
   INITIAL_SHEDS,
   calculateMultiShedCollectionYield,
@@ -58,26 +60,43 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
     return () => clearInterval(timer);
   }, []);
 
+  const now = new Date();
   const userLocked = isUserLocked(user);
-  const { eligibleHens, midCycleHens } = calculateCycleEligibleHens(
+  const liveActiveHens =
+    user.packages && user.packages.length > 0
+      ? calculateActiveHens(user.packages, now)
+      : Math.max(0, Number(user.activeHens) || 0);
+  const earliestPkgStartIso = getEarliestActivePackageStartIso(user.packages || [], now);
+
+  const { eligibleHens, midCycleHens, eligiblePackages } = calculateCycleEligibleHens(
     user.packages || [],
-    user.activeHens,
+    liveActiveHens,
     user.lastEggCollectionAt,
-    new Date()
+    now
   );
 
-  const eligibility = checkCollectionEligibility(user.activeHens, user.lastEggCollectionAt, new Date());
-  // Multi-Shed Mudarabah proportional yield preview
-  const multiShedYield = calculateMultiShedCollectionYield(
-    { activeHens: user.activeHens, packages: user.packages },
-    sheds,
-    new Date()
+  const eligibility = checkCollectionEligibility(
+    liveActiveHens,
+    user.lastEggCollectionAt,
+    now,
+    earliestPkgStartIso
   );
-  const effectiveEggs = user.activeHens;
+  const canCollectNow = eligibility.canCollect && eligibleHens > 0;
+
+  // Multi-Shed Mudarabah proportional yield preview strictly for matured/eligible hens
+  const multiShedYield = calculateMultiShedCollectionYield(
+    {
+      activeHens: eligibleHens,
+      packages: eligiblePackages.length > 0 ? eligiblePackages : user.packages,
+    },
+    sheds,
+    now
+  );
+  const effectiveEggs = eligibleHens;
   const effectiveNetCash = multiShedYield.finalWalletCredit;
 
   const handleCollect = async () => {
-    if (!eligibility.canCollect || userLocked) return;
+    if (!canCollectNow || userLocked) return;
 
     await runCollectLocked(async () => {
       try {
@@ -141,8 +160,8 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                     .replace('{eligible}', String(eligibleHens))
                     .replace('{midCycle}', String(midCycleHens))
                 : isUr
-                ? `${user.activeHens} مرغیاں = اندازاً ${user.activeHens} انڈے روزانہ`
-                : `${user.activeHens} Hens = Estimated Daily ${user.activeHens} Eggs (Andazan)`}
+                ? `${liveActiveHens} مرغیاں = اندازاً ${liveActiveHens} انڈے روزانہ`
+                : `${liveActiveHens} Hens = Estimated Daily ${liveActiveHens} Eggs (Andazan)`}
             </span>
           </div>
         </div>
@@ -155,7 +174,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
           </div>
         )}
 
-        {/* Success Toast with Catch-Up Support */}
+        {/* Success Toast */}
         {successInfo && (
           <div className="flex items-start gap-3 rounded-2xl border border-emerald-500/50 bg-emerald-950/90 p-4 text-emerald-200 animate-in fade-in slide-in-from-top-2 shadow-xl">
             <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-400 mt-0.5" />
@@ -166,11 +185,6 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                     ? `مبارک ہو! آپ نے ${successInfo.eggs} انڈے وصول کر لیے ہیں۔`
                     : `Success! You collected ${successInfo.eggs} Eggs.`}
                 </p>
-                {successInfo.missedDays && successInfo.missedDays > 1 && (
-                  <span className="rounded-full bg-[#d4af37]/25 border border-[#d4af37]/50 px-2.5 py-0.5 text-[10px] font-black text-[#f3df88] uppercase tracking-wider animate-pulse">
-                    ⚡ {isUr ? `${successInfo.missedDays} دن کی کیچ اپ وصولی!` : `${successInfo.missedDays}-Day Catch-Up Sequential Credit!`}
-                  </span>
-                )}
               </div>
 
               {successInfo.shedLossDeduction && successInfo.shedLossDeduction > 0 ? (
@@ -241,7 +255,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
         )}
 
         {/* State 1: No active hens */}
-        {!userLocked && user.activeHens === 0 && (
+        {!userLocked && liveActiveHens === 0 && (
           <div className="rounded-2xl border border-amber-500/30 bg-amber-950/40 p-4 flex flex-col sm:flex-row items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-amber-200 text-xs sm:text-sm">
               <AlertCircle className="h-5 w-5 shrink-0 text-amber-400" />
@@ -257,7 +271,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
         )}
 
         {/* State 2: Unpaid Medical Fee -> Collection Paused */}
-        {!userLocked && user.activeHens > 0 && hasUnpaidMedical && (
+        {!userLocked && liveActiveHens > 0 && hasUnpaidMedical && (
           <div className="rounded-2xl border border-rose-500/50 bg-rose-950/80 p-5 text-center space-y-3 shadow-lg">
             <div className="flex items-center justify-center gap-2 text-rose-300 font-bold text-sm">
               <AlertCircle className="h-5 w-5 text-rose-400 animate-pulse" />
@@ -282,7 +296,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
         )}
 
         {/* State 3: Has hens, healthy, ready to collect */}
-        {!userLocked && user.activeHens > 0 && !hasUnpaidMedical && eligibility.canCollect && (
+        {!userLocked && liveActiveHens > 0 && !hasUnpaidMedical && canCollectNow && (
           <div className="pt-2 space-y-2.5">
             <button
               type="button"
@@ -338,8 +352,8 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
           </div>
         )}
 
-        {/* State 4: Has hens, healthy, already collected in the last 24h -> Countdown */}
-        {!userLocked && user.activeHens > 0 && !hasUnpaidMedical && !eligibility.canCollect && (
+        {/* State 4: Has hens, healthy, waiting for 24h cycle from package activation or last collection -> Countdown */}
+        {!userLocked && liveActiveHens > 0 && !hasUnpaidMedical && !canCollectNow && (
           <div className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/70 p-4 text-center space-y-2">
             <div className="flex items-center justify-center gap-2 text-xs font-semibold text-[#f3df88]">
               <Clock className="h-4 w-4 text-[#d4af37]" />

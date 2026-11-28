@@ -72,7 +72,6 @@ import {
   calculateProportionalFinancialLoss,
   calculateMortalityFinancialDeduction,
   calculateShedDynamicSum,
-  calculateCatchUpCycles,
   syncUserPackagesExpiry,
   isPaymentAccountActive,
   evaluateReferralMilestones,
@@ -83,6 +82,12 @@ import {
   aggregateGlobalStatsFromSheds,
   getShedCrackedEggsCount,
   isPackageActive,
+  calculateActiveHens,
+  getEarliestActivePackageStartIso,
+  checkCollectionEligibility,
+  validateWithdrawal,
+  validateWithdrawalRecipient,
+  calculateVerifiedAvailableBalance,
   validateOrderSubmissionPayload,
   sanitizeFirestorePayload,
   estimateUtf8ByteLength,
@@ -997,6 +1002,7 @@ export async function cloudApproveOrder(
       purchasePrice: currentOrder.amount,
       purchasedAt: currentOrder.submittedAt,
       approvedAt: nowIso,
+      activatedAt: nowIso,
       expiresAt,
       tid: currentOrder.tid,
       active: true,
@@ -1015,7 +1021,10 @@ export async function cloudApproveOrder(
       const currentHens = Number(currentBuyer.activeHens) || 0;
       const existingPackages = Array.isArray(currentBuyer.packages) ? currentBuyer.packages : [];
       const nextPackages = [...existingPackages, newPkg];
-      const nextHens = currentHens + currentOrder.hensCount;
+      const nextHens =
+        existingPackages.length === 0 && currentHens > 0
+          ? currentHens + currentOrder.hensCount
+          : calculateActiveHens(nextPackages, now);
       inviterReferralCode = currentBuyer.referredBy;
       updatedBuyerUser = {
         ...currentBuyer,
@@ -1218,15 +1227,29 @@ export async function cloudRequestWithdrawal(
   easypaisaNumber: string,
   easypaisaTitle: string
 ): Promise<{ withdrawal: WithdrawalRequest; updatedUser: UserAccount }> {
+  const cleanNum = easypaisaNumber.trim();
+  const cleanTitle = easypaisaTitle.trim();
+  const baseReceiverName = cleanTitle.replace(/\s*\([^)]*\)\s*$/, '').trim();
+
+  const recipientCheck = validateWithdrawalRecipient(baseReceiverName, cleanNum, user.phone);
+  if (!recipientCheck.valid) {
+    throw new Error(recipientCheck.error || 'Invalid receiver name or account number.');
+  }
+
   if (amount < 300) throw new Error('Minimum withdrawal is Rs. 300');
   if (amount > 30000) throw new Error('Maximum withdrawal is Rs. 30,000');
+
+  // Check existing pending withdrawals so any unsettled pending request is respected
+  const existingWithdrawalsSnap = await getDocs(
+    query(collection(db, 'withdrawals'), where('userId', '==', user.id), limit(50))
+  );
+  const existingWithdrawals: WithdrawalRequest[] = [];
+  existingWithdrawalsSnap.forEach((d) => existingWithdrawals.push(d.data() as WithdrawalRequest));
 
   const userRef = doc(db, 'users', user.id);
   const wId = 'WDR-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
   const wRef = doc(db, 'withdrawals', wId);
 
-  const cleanNum = easypaisaNumber.trim();
-  const cleanTitle = easypaisaTitle.trim();
   const nowStr = new Date().toISOString();
 
   let createdWithdrawal: WithdrawalRequest | null = null;
@@ -1243,12 +1266,19 @@ export async function cloudRequestWithdrawal(
     if (isUserLocked(userData)) {
       throw new Error(`Your account is ${userData.status || 'suspended'}. Withdrawals are locked. Please contact Admin.`);
     }
-    const currentBalance = Number(userData.walletBalance) || 0;
 
-    if (amount > currentBalance) {
-      throw new Error(`Insufficient wallet balance. Available: Rs. ${currentBalance}`);
+    const balanceStats = calculateVerifiedAvailableBalance(
+      Number(userData.walletBalance) || 0,
+      existingWithdrawals
+    );
+    const amountCheck = validateWithdrawal(amount, balanceStats.availableBalance);
+    if (!amountCheck.isValid) {
+      throw new Error(
+        amountCheck.error || `Insufficient wallet balance. Available: Rs. ${balanceStats.availableBalance}`
+      );
     }
 
+    const currentBalance = Number(userData.walletBalance) || 0;
     // Immediately deduct the exact requested amount from active wallet balance
     const newBalance = deductWithdrawalBalance(currentBalance, amount);
 
@@ -1267,6 +1297,7 @@ export async function cloudRequestWithdrawal(
       easypaisaTitle: cleanTitle,
       status: 'pending',
       requestedAt: nowStr,
+      deductedFromWallet: true,
     };
 
     transaction.set(wRef, withdrawal);
@@ -1406,9 +1437,25 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
       throw new Error('All packages have completed their 90-day validity window and are expired. Daily egg production has stopped. Please renew or buy a new package to resume.');
     }
 
-    const catchUp = calculateCatchUpCycles(currentUser.lastEggCollectionAt, currentUser.createdAt, now);
-    if (!catchUp.canCollect) {
-      throw new Error('24 hours have not elapsed since your last collection');
+    const earliestPkgStartIso = getEarliestActivePackageStartIso(userWithSyncedExpiry.packages || [], now);
+    const eligibility = checkCollectionEligibility(
+      exactActiveHens,
+      currentUser.lastEggCollectionAt,
+      now,
+      earliestPkgStartIso
+    );
+    if (!eligibility.canCollect) {
+      throw new Error('24 hours have not elapsed since your package activation or last collection.');
+    }
+
+    const cycleSplit = calculateCycleEligibleHens(
+      userWithSyncedExpiry.packages || [],
+      exactActiveHens,
+      currentUser.lastEggCollectionAt,
+      now
+    );
+    if (cycleSplit.eligibleHens <= 0) {
+      throw new Error('Your active package must complete its first 24-hour cycle after activation before daily egg collection unlocks.');
     }
 
     const rawSheds: FarmShed[] = [];
@@ -1417,75 +1464,42 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
     });
     const mergedSheds = mergeAllSheds(rawSheds);
 
-    // Build deterministic per-day cycle list; today's record ALWAYS uses `eggCollect_${userId}_${todayDateKey}`
-    const rawCycleDates = catchUp.cycleDates.length > 0 ? catchUp.cycleDates : [now];
-    const cycleEntriesMap = new Map<string, { docId: string; dateObj: Date; dateKey: string }>();
-    for (const d of rawCycleDates) {
-      const dk = buildDailyDateKey(d);
-      cycleEntriesMap.set(dk, {
-        docId: buildDailyEggCollectDocId(user.id, dk),
-        dateObj: d,
-        dateKey: dk,
-      });
-    }
-    // Guarantee today's deterministic lock doc is always written in this transaction
-    if (!cycleEntriesMap.has(todayDateKey)) {
-      cycleEntriesMap.set(todayDateKey, {
-        docId: dailyLockDocId,
-        dateObj: now,
-        dateKey: todayDateKey,
-      });
-    }
-
-    const cycleEntries = Array.from(cycleEntriesMap.values());
-    const extraEntries = cycleEntries.filter((e) => e.docId !== dailyLockDocId);
-
-    // Check if any older catch-up day docs already exist (still before any writes)
-    const extraSnaps =
-      extraEntries.length > 0
-        ? await Promise.all(extraEntries.map((e) => tx.get(doc(db, 'collections', e.docId))))
-        : [];
-    const existingExtraIds = new Set<string>();
-    extraSnaps.forEach((snap, idx) => {
-      if (snap.exists()) existingExtraIds.add(extraEntries[idx].docId);
-    });
-
-    const uncollectedEntries = cycleEntries.filter((e) => !existingExtraIds.has(e.docId));
-    const effectiveDays = Math.max(1, uncollectedEntries.length);
-
-    const lossCalc = calculateMultiShedCollectionYield(userWithSyncedExpiry, mergedSheds, now);
-    const eggs = exactActiveHens;
+    // Strictly single-cycle payout using ONLY cycle-eligible packages/hens (never backfilled from accountCreatedAt)
+    const yieldInputUser = {
+      activeHens: cycleSplit.eligibleHens,
+      packages:
+        cycleSplit.eligiblePackages.length > 0
+          ? cycleSplit.eligiblePackages
+          : userWithSyncedExpiry.packages,
+    };
+    const lossCalc = calculateMultiShedCollectionYield(yieldInputUser, mergedSheds, now);
+    const eggs = cycleSplit.eligibleHens;
     const finalCreditPerDay = lossCalc.finalWalletCredit;
-    const totalProfitAdded = finalCreditPerDay * effectiveDays;
-    const allRecords: EggCollectionRecord[] = [];
-
-    for (const entry of uncollectedEntries) {
-      const record: EggCollectionRecord = {
-        id: entry.docId,
-        userId: user.id,
-        timestamp: entry.dateObj.toISOString(),
-        date: entry.dateKey,
-        hensCount: exactActiveHens,
-        eggsCollected: eggs,
-        cashEarned: finalCreditPerDay,
-        crackedDeduction: lossCalc.userShareOfLoss,
-        crackedEggsLost: lossCalc.totalCrackedEggsLost,
-        normalIncome: lossCalc.normalIncome,
-        shedLossDeduction: lossCalc.userShareOfLoss,
-        finalCredit: finalCreditPerDay,
-        totalShedLossRs: lossCalc.totalShedLossRs,
-        lossPerHen: lossCalc.lossPerHen,
-        shedDeadHens: lossCalc.totalShedDeadHens,
-        shedCrackedEggs: lossCalc.totalShedCrackedEggs,
-        shedBreakdown: lossCalc.perShedBreakdown,
-      };
-      tx.set(doc(db, 'collections', entry.docId), sanitizeFirestorePayload(record));
-      allRecords.push(record);
-    }
-
-    const latestRecord = allRecords[allRecords.length - 1];
-    const newBalance = (Number(currentUser.walletBalance) || 0) + totalProfitAdded;
     const nowIso = now.toISOString();
+
+    const record: EggCollectionRecord = {
+      id: dailyLockDocId,
+      userId: user.id,
+      timestamp: nowIso,
+      date: todayDateKey,
+      hensCount: cycleSplit.eligibleHens,
+      eggsCollected: eggs,
+      cashEarned: finalCreditPerDay,
+      crackedDeduction: lossCalc.userShareOfLoss,
+      crackedEggsLost: lossCalc.totalCrackedEggsLost,
+      normalIncome: lossCalc.normalIncome,
+      shedLossDeduction: lossCalc.userShareOfLoss,
+      finalCredit: finalCreditPerDay,
+      totalShedLossRs: lossCalc.totalShedLossRs,
+      lossPerHen: lossCalc.lossPerHen,
+      shedDeadHens: lossCalc.totalShedDeadHens,
+      shedCrackedEggs: lossCalc.totalShedCrackedEggs,
+      shedBreakdown: lossCalc.perShedBreakdown,
+    };
+
+    tx.set(doc(db, 'collections', dailyLockDocId), sanitizeFirestorePayload(record));
+
+    const newBalance = (Number(currentUser.walletBalance) || 0) + finalCreditPerDay;
 
     const userUpdatePayload: Record<string, any> = {
       walletBalance: newBalance,
@@ -1505,11 +1519,11 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
     };
 
     return {
-      record: latestRecord,
+      record,
       updatedUser,
-      missedDays: effectiveDays,
-      totalProfit: totalProfitAdded,
-      records: allRecords,
+      missedDays: 1,
+      totalProfit: finalCreditPerDay,
+      records: [record],
     };
   });
 

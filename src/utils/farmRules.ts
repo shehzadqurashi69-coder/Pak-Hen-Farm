@@ -3,7 +3,7 @@
  * Pure functions decoupled from React UI for deterministic testing and rock-solid state management.
  */
 
-import { HenPackage, PurchasedPackage, UserAccount, FarmShed, UserAlert, ShedPerformancePoint, FarmBanner, FarmGalleryItem, FarmProfileSettings, PaymentAccount, ShedCollectionBreakdown, GlobalFarmStats } from '../types/farm';
+import { HenPackage, PurchasedPackage, UserAccount, FarmShed, UserAlert, ShedPerformancePoint, FarmBanner, FarmGalleryItem, FarmProfileSettings, PaymentAccount, ShedCollectionBreakdown, GlobalFarmStats, WithdrawalRequest } from '../types/farm';
 
 export const EGG_PRICE_PKR = 30; // 1 Egg = Rs. 30
 export const MIN_WITHDRAWAL_EGGS = 10; // 10 Eggs = Rs. 300
@@ -569,10 +569,43 @@ export interface PackageExpiryDetails {
 }
 
 /**
+ * Returns the package's authoritative earning start timestamp in ms.
+ * Strictly uses package activation/approval/purchase time — NEVER user account creation time.
+ */
+export function getPackageActivationTimestamp(
+  pkg: Pick<PurchasedPackage, 'activatedAt' | 'approvedAt' | 'purchasedAt'>
+): number {
+  const raw = pkg.activatedAt || pkg.approvedAt || pkg.purchasedAt;
+  if (!raw) return NaN;
+  const ts = new Date(raw).getTime();
+  return Number.isNaN(ts) ? NaN : ts;
+}
+
+/**
+ * Returns the earliest activation ISO timestamp among currently active packages.
+ * Used to enforce the first 24-hour earning cycle after package activation.
+ */
+export function getEarliestActivePackageStartIso(
+  packages: PurchasedPackage[],
+  now: Date = new Date()
+): string | undefined {
+  if (!packages || !Array.isArray(packages)) return undefined;
+  let earliestTs = Infinity;
+  for (const pkg of packages) {
+    if (!isPackageActive(pkg, now)) continue;
+    const ts = getPackageActivationTimestamp(pkg);
+    if (Number.isFinite(ts) && ts < earliestTs) {
+      earliestTs = ts;
+    }
+  }
+  return Number.isFinite(earliestTs) ? new Date(earliestTs).toISOString() : undefined;
+}
+
+/**
  * Returns comprehensive 90-day countdown & expiry calculations for a purchased package.
  */
 export function getPackageExpiryDetails(pkg: PurchasedPackage, now: Date = new Date()): PackageExpiryDetails {
-  const purchaseDate = new Date(pkg.purchasedAt || pkg.approvedAt || now.toISOString());
+  const purchaseDate = new Date(pkg.activatedAt || pkg.approvedAt || pkg.purchasedAt || now.toISOString());
   const expiryTime = pkg.expiresAt
     ? new Date(pkg.expiresAt).getTime()
     : purchaseDate.getTime() + PACKAGE_VALIDITY_DAYS * 24 * 60 * 60 * 1000;
@@ -682,12 +715,14 @@ export interface CollectionEligibility {
 
 /**
  * Manual Egg Collection Verification:
- * Stop auto-collecting. Users MUST click this every 24 hours.
+ * Strictly enforces a 24-hour cycle anchored to `lastCollectionAt` and/or `packageStartAt`
+ * (purchasedAt / activatedAt). NEVER uses user account creation time.
  */
 export function checkCollectionEligibility(
   activeHens: number,
   lastCollectionAt?: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  packageStartAt?: string
 ): CollectionEligibility {
   if (!activeHens || activeHens <= 0) {
     return {
@@ -705,7 +740,19 @@ export function checkCollectionEligibility(
   const potentialEggs = activeHens;
   const potentialCash = potentialEggs * EGG_PRICE_PKR;
 
-  if (!lastCollectionAt) {
+  const lastTime = lastCollectionAt ? new Date(lastCollectionAt).getTime() : NaN;
+  const pkgStartTime = packageStartAt ? new Date(packageStartAt).getTime() : NaN;
+
+  let anchorTime = NaN;
+  if (Number.isFinite(lastTime) && Number.isFinite(pkgStartTime)) {
+    anchorTime = Math.max(lastTime, pkgStartTime);
+  } else if (Number.isFinite(lastTime)) {
+    anchorTime = lastTime;
+  } else if (Number.isFinite(pkgStartTime)) {
+    anchorTime = pkgStartTime;
+  }
+
+  if (!Number.isFinite(anchorTime)) {
     return {
       canCollect: true,
       remainingMs: 0,
@@ -717,8 +764,7 @@ export function checkCollectionEligibility(
     };
   }
 
-  const lastTime = new Date(lastCollectionAt).getTime();
-  const elapsed = now.getTime() - lastTime;
+  const elapsed = Math.max(0, now.getTime() - anchorTime);
 
   if (elapsed >= COLLECTION_INTERVAL_MS) {
     return {
@@ -756,33 +802,37 @@ export interface CatchUpCollectionResult {
 }
 
 /**
- * Calculates catch-up collection cycles when a user misses daily egg collections over multiple days.
- * For instance, if a user last collected on the 10th and returns on the 14th (4 days elapsed),
- * this calculates 4 sequential daily collections with individual calendar dates.
+ * Single-Cycle Collection Verification:
+ * Strictly anchors ONLY to `lastCollectionAt` or `packageActivatedAt` (NEVER `accountCreatedAt`),
+ * requires at least 24 hours elapsed, and credits ONLY a single 24-hour cycle per collection
+ * (never bulk-adding past uncollected days or pre-purchase dates).
  */
 export function calculateCatchUpCycles(
   lastCollectionAt?: string,
-  userCreatedAt?: string,
-  now: Date = new Date(),
-  maxCatchUpDays: number = 30
+  packageActivatedAt?: string,
+  now: Date = new Date()
 ): CatchUpCollectionResult {
-  if (!lastCollectionAt) {
-    const baseTime = userCreatedAt ? new Date(userCreatedAt).getTime() : now.getTime() - COLLECTION_INTERVAL_MS;
-    const elapsed = Math.max(0, now.getTime() - baseTime);
-    const missed = Math.min(maxCatchUpDays, Math.max(1, Math.floor(elapsed / COLLECTION_INTERVAL_MS)));
-    const cycleDates: Date[] = [];
-    for (let i = missed; i >= 1; i--) {
-      cycleDates.push(new Date(now.getTime() - (i - 1) * COLLECTION_INTERVAL_MS));
-    }
+  const lastTime = lastCollectionAt ? new Date(lastCollectionAt).getTime() : NaN;
+  const pkgStartTime = packageActivatedAt ? new Date(packageActivatedAt).getTime() : NaN;
+
+  let anchorTime = NaN;
+  if (Number.isFinite(lastTime) && Number.isFinite(pkgStartTime)) {
+    anchorTime = Math.max(lastTime, pkgStartTime);
+  } else if (Number.isFinite(lastTime)) {
+    anchorTime = lastTime;
+  } else if (Number.isFinite(pkgStartTime)) {
+    anchorTime = pkgStartTime;
+  }
+
+  if (!Number.isFinite(anchorTime)) {
     return {
-      canCollect: true,
-      missedDays: missed,
-      cycleDates,
+      canCollect: false,
+      missedDays: 0,
+      cycleDates: [],
     };
   }
 
-  const lastTime = new Date(lastCollectionAt).getTime();
-  const elapsed = now.getTime() - lastTime;
+  const elapsed = now.getTime() - anchorTime;
 
   if (elapsed < COLLECTION_INTERVAL_MS) {
     return {
@@ -792,16 +842,10 @@ export function calculateCatchUpCycles(
     };
   }
 
-  const completedCycles = Math.min(maxCatchUpDays, Math.floor(elapsed / COLLECTION_INTERVAL_MS));
-  const cycleDates: Date[] = [];
-  for (let i = 1; i <= completedCycles; i++) {
-    cycleDates.push(new Date(lastTime + i * COLLECTION_INTERVAL_MS));
-  }
-
   return {
     canCollect: true,
-    missedDays: completedCycles,
-    cycleDates,
+    missedDays: 1,
+    cycleDates: [now],
   };
 }
 
@@ -817,13 +861,14 @@ export interface WithdrawalValidation {
  * Strict limits:
  * Minimum 10 Eggs (Rs. 300)
  * Maximum 1000 Eggs (Rs. 30,000)
- * Must not exceed wallet balance.
+ * Must not exceed genuine verified available wallet balance.
  */
 export function validateWithdrawal(
   amountPkr: number,
   currentBalancePkr: number
 ): WithdrawalValidation {
-  if (isNaN(amountPkr) || amountPkr <= 0) {
+  const safeBalance = Math.max(0, Number(currentBalancePkr) || 0);
+  if (!Number.isFinite(amountPkr) || amountPkr <= 0) {
     return {
       isValid: false,
       error: 'Please enter a valid withdrawal amount.',
@@ -850,11 +895,11 @@ export function validateWithdrawal(
     };
   }
 
-  if (amountPkr > currentBalancePkr) {
+  if (amountPkr > safeBalance) {
     return {
       isValid: false,
-      error: `Insufficient balance! Your current wallet balance is Rs. ${currentBalancePkr.toLocaleString()}.`,
-      errorUrdu: `بیلنس ناکافی ہے! آپ کا موجودہ والٹ بیلنس ${currentBalancePkr.toLocaleString()} روپے ہے۔`,
+      error: `Insufficient balance! Your current wallet balance is Rs. ${safeBalance.toLocaleString()}.`,
+      errorUrdu: `بیلنس ناکافی ہے! آپ کا موجودہ والٹ بیلنس ${safeBalance.toLocaleString()} روپے ہے۔`,
       eggsEquivalent: Math.floor(amountPkr / EGG_PRICE_PKR),
     };
   }
@@ -863,6 +908,117 @@ export function validateWithdrawal(
     isValid: true,
     eggsEquivalent: Math.floor(amountPkr / EGG_PRICE_PKR),
   };
+}
+
+/**
+ * Computes genuine verified available balance after accounting for pending withdrawal requests.
+ * Requests created via `cloudRequestWithdrawal` already deduct from `walletBalance` on submit;
+ * any un-deducted pending requests (`deductedFromWallet === false`) are subtracted safely without double-deducting.
+ */
+export function calculateVerifiedAvailableBalance(
+  walletBalance: number,
+  withdrawals: Array<Pick<WithdrawalRequest, 'amount' | 'status' | 'deductedFromWallet'>> = []
+): {
+  availableBalance: number;
+  pendingTotal: number;
+  unsettledPendingTotal: number;
+} {
+  const rawBalance = Number(walletBalance) || 0;
+  let pendingTotal = 0;
+  let unsettledPendingTotal = 0;
+
+  for (const req of withdrawals || []) {
+    if (req && req.status === 'pending') {
+      const amt = Math.max(0, Number(req.amount) || 0);
+      pendingTotal += amt;
+      if (req.deductedFromWallet === false) {
+        unsettledPendingTotal += amt;
+      }
+    }
+  }
+
+  const availableBalance = Math.max(0, rawBalance - unsettledPendingTotal);
+  return {
+    availableBalance,
+    pendingTotal,
+    unsettledPendingTotal,
+  };
+}
+
+/**
+ * Ensures Receiver Name is a real name and strictly distinct from phone / account numbers.
+ */
+export function validateWithdrawalRecipient(
+  receiverName: string,
+  accountNumber: string,
+  userPhone?: string
+): { valid: boolean; error?: string; errorUr?: string } {
+  const cleanTitle = (receiverName || '').trim();
+  const cleanNum = (accountNumber || '').trim();
+  const cleanUserPhone = (userPhone || '').trim();
+
+  if (!cleanTitle || !cleanNum) {
+    return {
+      valid: false,
+      error: 'Please enter both Receiver Name and Account / Mobile Number.',
+      errorUr: 'براہ کرم وصول کنندہ کا نام اور اکاؤنٹ / موبائل نمبر دونوں درج کریں۔',
+    };
+  }
+
+  // Must contain at least 2 alphabetic letters (English or Urdu) — cannot be a numeric phone string
+  const hasLetters = /[a-zA-Z\u0600-\u06FF]{2,}/.test(cleanTitle);
+  const looksLikePhoneOrDigits = /^\+?[\d\s\-()]{5,}$/.test(cleanTitle);
+  if (!hasLetters || looksLikePhoneOrDigits) {
+    return {
+      valid: false,
+      error: 'Receiver Name must be an account holder name (letters), not a phone or account number.',
+      errorUr: 'وصول کنندہ کے نام میں فون نمبر کی بجائے درست نام (حروف) درج کریں۔',
+    };
+  }
+
+  const normAlphaNum = (v: string) => v.replace(/\s+/g, '').toLowerCase();
+  const digitsOnly = (v: string) => v.replace(/\D/g, '');
+
+  if (normAlphaNum(cleanTitle) === normAlphaNum(cleanNum)) {
+    return {
+      valid: false,
+      error: 'Receiver Name must be distinct from the Account / Mobile Number.',
+      errorUr: 'وصول کنندہ کا نام اور اکاؤنٹ / موبائل نمبر ایک جیسے نہیں ہو سکتے۔',
+    };
+  }
+
+  if (cleanUserPhone && normAlphaNum(cleanTitle) === normAlphaNum(cleanUserPhone)) {
+    return {
+      valid: false,
+      error: 'Receiver Name cannot be your phone number. Please enter the account holder name.',
+      errorUr: 'وصول کنندہ کے نام میں اپنا فون نمبر درج نہ کریں، براہ کرم اکاؤنٹ ہولڈر کا نام لکھیں۔',
+    };
+  }
+
+  const titleDigits = digitsOnly(cleanTitle);
+  const numDigits = digitsOnly(cleanNum);
+  const phoneDigits = digitsOnly(cleanUserPhone);
+  if (
+    titleDigits.length >= 7 &&
+    ((numDigits.length >= 7 && titleDigits === numDigits) ||
+      (phoneDigits.length >= 7 && titleDigits === phoneDigits))
+  ) {
+    return {
+      valid: false,
+      error: 'Receiver Name cannot match a phone number.',
+      errorUr: 'وصول کنندہ کا نام فون نمبر کے برابر نہیں ہو سکتا۔',
+    };
+  }
+
+  if (cleanNum.length < 7) {
+    return {
+      valid: false,
+      error: 'Please enter a valid Account Number / Mobile Number / IBAN.',
+      errorUr: 'براہ کرم درست اکاؤنٹ نمبر / موبائل نمبر یا IBAN درج کریں۔',
+    };
+  }
+
+  return { valid: true };
 }
 
 /**
@@ -1197,56 +1353,68 @@ export function hasUnpaidMedicalFee(alerts: UserAlert[]): boolean {
 }
 
 /**
- * Unified Global Timer - Cycle Eligibility:
- * New hens bought mid-cycle yield eggs in the NEXT cycle.
- * Any package approved on or before the current cycle start (lastEggCollectionAt)
- * is eligible for this collection cycle. Packages approved AFTER lastEggCollectionAt
- * were purchased mid-cycle and will yield in the next cycle (post-collection).
+ * Unified Global Timer - Cycle & Package Maturation Eligibility:
+ * - A package's earning cycle starts strictly at its `activatedAt || approvedAt || purchasedAt` timestamp.
+ * - Each package must complete at least 24 hours from activation before producing its first eggs.
+ * - New hens bought mid-cycle (after `lastEggCollectionAt`) yield eggs in the NEXT cycle.
  */
 export function calculateCycleEligibleHens(
   packages: PurchasedPackage[],
   activeHens: number,
   lastEggCollectionAt?: string,
   now: Date = new Date()
-): { eligibleHens: number; midCycleHens: number } {
+): { eligibleHens: number; midCycleHens: number; eligiblePackages: PurchasedPackage[] } {
   const currentActiveHens = Math.max(0, Number(activeHens) || 0);
   if (currentActiveHens <= 0) {
-    return { eligibleHens: 0, midCycleHens: 0 };
+    return { eligibleHens: 0, midCycleHens: 0, eligiblePackages: [] };
   }
 
-  // If no prior collection cycle recorded: all active hens are eligible for first collection
-  if (!lastEggCollectionAt || !packages || packages.length === 0) {
-    return { eligibleHens: currentActiveHens, midCycleHens: 0 };
+  if (!packages || packages.length === 0) {
+    return { eligibleHens: currentActiveHens, midCycleHens: 0, eligiblePackages: [] };
   }
 
-  const cycleStartTime = new Date(lastEggCollectionAt).getTime();
   const validPkgs = packages.filter((pkg) => isPackageActive(pkg, now));
+  if (validPkgs.length === 0) {
+    return { eligibleHens: 0, midCycleHens: 0, eligiblePackages: [] };
+  }
+
+  const cycleStartTime = lastEggCollectionAt ? new Date(lastEggCollectionAt).getTime() : NaN;
+  const hasPreCycleActivePkg =
+    Number.isFinite(cycleStartTime) &&
+    validPkgs.some((pkg) => {
+      const startTs = getPackageActivationTimestamp(pkg);
+      return Number.isFinite(startTs) && startTs <= cycleStartTime;
+    });
 
   let eligibleHens = 0;
   let midCycleHens = 0;
+  const eligiblePackages: PurchasedPackage[] = [];
 
   for (const pkg of validPkgs) {
-    const approvedTime = pkg.approvedAt
-      ? new Date(pkg.approvedAt).getTime()
-      : new Date(pkg.purchasedAt).getTime();
+    const startTs = getPackageActivationTimestamp(pkg);
+    const hasMatured24h =
+      !Number.isFinite(startTs) || now.getTime() - startTs >= COLLECTION_INTERVAL_MS;
 
-    if (approvedTime <= cycleStartTime) {
+    const isCycleEligible = hasPreCycleActivePkg
+      ? Number.isFinite(startTs) && startTs <= cycleStartTime && hasMatured24h
+      : hasMatured24h;
+
+    if (isCycleEligible) {
       eligibleHens += pkg.hens;
+      eligiblePackages.push(pkg);
     } else {
       midCycleHens += pkg.hens;
     }
   }
 
-  // Safety fallback if packages array wasn't fully hydrated
   if (eligibleHens === 0 && midCycleHens === 0 && currentActiveHens > 0) {
     eligibleHens = currentActiveHens;
   } else if (eligibleHens + midCycleHens < currentActiveHens) {
-    // Reconcile if total differs
     const diff = currentActiveHens - (eligibleHens + midCycleHens);
     eligibleHens += diff;
   }
 
-  return { eligibleHens, midCycleHens };
+  return { eligibleHens, midCycleHens, eligiblePackages };
 }
 
 /**

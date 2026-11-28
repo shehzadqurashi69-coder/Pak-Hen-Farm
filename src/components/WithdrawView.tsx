@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { UserAccount, WithdrawalRequest } from '../types/farm';
 import {
   validateWithdrawal,
+  validateWithdrawalRecipient,
+  calculateVerifiedAvailableBalance,
   EGG_PRICE_PKR,
   MIN_WITHDRAWAL_PKR,
   MAX_WITHDRAWAL_PKR,
@@ -43,24 +45,35 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
 
+  const initialAccountNum = user.paymentAccountNumber || user.easypaisaNumber || '';
+  const storedAccountTitle = (user.paymentAccountTitle || user.easypaisaTitle || '').trim();
+  const safeInitialTitle =
+    storedAccountTitle &&
+    !/^\+?[\d\s\-()]{5,}$/.test(storedAccountTitle) &&
+    storedAccountTitle !== initialAccountNum.trim() &&
+    storedAccountTitle !== (user.phone || '').trim()
+      ? storedAccountTitle
+      : '';
+
   // Live Authoritative Wallet Balance Synced directly with Firestore
   const [liveBalance, setLiveBalance] = useState<number>(Number(user.walletBalance) || 0);
   const [amountStr, setAmountStr] = useState('');
   const [selectedGateway, setSelectedGateway] = useState<string>(
     user.paymentGateway || 'easypaisa'
   );
-  const [accountNumber, setAccountNumber] = useState(
-    user.paymentAccountNumber || user.easypaisaNumber || ''
-  );
-  const [accountTitle, setAccountTitle] = useState(
-    user.paymentAccountTitle || user.easypaisaTitle || ''
-  );
+  const [accountNumber, setAccountNumber] = useState(initialAccountNum);
+  const [accountTitle, setAccountTitle] = useState(safeInitialTitle);
   const [bankName, setBankName] = useState(user.paymentBankName || '');
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [userWithdrawals, setUserWithdrawals] = useState<WithdrawalRequest[]>([]);
   const { isSubmitting, runLocked: runWithdrawLocked } = useActionLock();
   const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const {
+    availableBalance: verifiedAvailableBalance,
+    pendingTotal: pendingWithdrawalsTotal,
+  } = calculateVerifiedAvailableBalance(liveBalance, userWithdrawals);
 
   // Dynamic labels and placeholders for payout gateways
   const getGatewayConfig = (gw: string) => {
@@ -159,14 +172,14 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
       }
 
       try {
-        // Client-side pre-check using live synced balance; server-side runTransaction verifies authoritatively
-        const currentAuthoritativeBalance = liveBalance;
+        // Client-side pre-check using genuine verified available balance; server-side runTransaction verifies authoritatively
+        const currentAuthoritativeBalance = verifiedAvailableBalance;
 
         const validation = validateWithdrawal(parsedAmount, currentAuthoritativeBalance);
         if (!validation.isValid) {
           setErrorMsg(
             (isUr ? validation.errorUrdu || validation.error || '' : validation.error || '') +
-              ` (${isUr ? 'دستیاب بیلنس' : 'Live Available'}: Rs. ${currentAuthoritativeBalance.toLocaleString()})`
+              ` (${isUr ? 'دستیاب بیلنس' : 'Verified Available'}: Rs. ${currentAuthoritativeBalance.toLocaleString()})`
           );
           return;
         }
@@ -174,11 +187,10 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
         const cleanNum = accountNumber.trim();
         const cleanTitle = accountTitle.trim();
 
-        if (!cleanNum || !cleanTitle) {
+        const recipientCheck = validateWithdrawalRecipient(cleanTitle, cleanNum, user.phone);
+        if (!recipientCheck.valid) {
           setErrorMsg(
-            isUr
-              ? 'براہ کرم اکاؤنٹ کی مکمل تفصیلات (نام اور نمبر) درج کریں۔'
-              : 'Please provide account title and account / mobile number.'
+            isUr ? recipientCheck.errorUr || recipientCheck.error || '' : recipientCheck.error || ''
           );
           return;
         }
@@ -233,15 +245,22 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
                   liveBalance < 0 ? 'text-rose-400' : 'text-emerald-400'
                 }`}
               >
-                Rs. {liveBalance.toLocaleString()}
+                Rs. {verifiedAvailableBalance.toLocaleString()}
               </span>
             </div>
           </div>
           <p className="text-[11px] text-[#f4efe6]/60">
             {isUr
-              ? `برابر ہے: ${Math.floor(Math.max(0, liveBalance) / 30)} انڈے (شرح: 1 انڈا = 30 روپے)`
-              : `Equivalent to ${Math.floor(Math.max(0, liveBalance) / 30)} eggs (Rate: 1 Egg = Rs. 30)`}
+              ? `برابر ہے: ${Math.floor(Math.max(0, verifiedAvailableBalance) / 30)} انڈے (شرح: 1 انڈا = 30 روپے)`
+              : `Equivalent to ${Math.floor(Math.max(0, verifiedAvailableBalance) / 30)} eggs (Rate: 1 Egg = Rs. 30)`}
           </p>
+          {pendingWithdrawalsTotal > 0 && (
+            <p className="text-[11px] text-amber-300/90 mt-1 font-mono">
+              {isUr
+                ? `زیرِ التواء درخواستیں: Rs. ${pendingWithdrawalsTotal.toLocaleString()}`
+                : `Pending Requests: Rs. ${pendingWithdrawalsTotal.toLocaleString()}`}
+            </p>
+          )}
         </div>
 
         {/* Strict Limits Rules Box */}
@@ -336,7 +355,10 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
             <label className="block text-xs font-bold text-[#f3df88] mb-1">
               {strings.withdrawAmountLabel} *
             </label>
-            <div className="relative">
+            <div
+              dir="ltr"
+              className="flex items-center rounded-xl border border-[#d4af37]/40 bg-[#051a10] focus-within:border-[#d4af37] focus-within:ring-1 focus-within:ring-[#d4af37] overflow-hidden"
+            >
               <input
                 type="number"
                 min={MIN_WITHDRAWAL_PKR}
@@ -347,9 +369,9 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
                 value={amountStr}
                 onChange={(e) => setAmountStr(e.target.value)}
                 placeholder={strings.withdrawAmountPlaceholder}
-                className="w-full rounded-xl border border-[#d4af37]/40 bg-[#051a10] py-3 px-4 font-mono text-base text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37] disabled:opacity-50"
+                className="w-full min-w-0 bg-transparent py-3 pl-4 pr-3 font-mono text-base text-[#f4efe6] placeholder-[#f4efe6]/35 focus:outline-none disabled:opacity-50"
               />
-              <span className="absolute right-4 top-3.5 text-xs font-bold text-[#d4af37]">
+              <span className="shrink-0 select-none border-l border-[#d4af37]/25 bg-[#0a2618]/90 px-3.5 py-3 text-xs font-black tracking-wider text-[#d4af37]">
                 PKR
               </span>
             </div>
@@ -359,14 +381,14 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
                 {parsedAmount > 0
                   ? strings.equivalentEggsNotice.replace('{eggs}', String(eggsEquiv))
                   : isUr
-                  ? `دستیاب بیلنس: Rs. ${liveBalance.toLocaleString()}`
-                  : `Available Balance: Rs. ${liveBalance.toLocaleString()}`}
+                  ? `دستیاب بیلنس: Rs. ${verifiedAvailableBalance.toLocaleString()}`
+                  : `Available Balance: Rs. ${verifiedAvailableBalance.toLocaleString()}`}
               </span>
-              {liveBalance >= MIN_WITHDRAWAL_PKR && !isUserLocked(user) && (
+              {verifiedAvailableBalance >= MIN_WITHDRAWAL_PKR && !isUserLocked(user) && (
                 <button
                   type="button"
                   onClick={() =>
-                    setAmountStr(String(Math.min(liveBalance, MAX_WITHDRAWAL_PKR)))
+                    setAmountStr(String(Math.min(verifiedAvailableBalance, MAX_WITHDRAWAL_PKR)))
                   }
                   className="text-[11px] underline text-[#f3df88] hover:text-white cursor-pointer font-bold"
                 >
@@ -426,9 +448,9 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
 
           <button
             type="submit"
-            disabled={isSubmitting || isUserLocked(user) || liveBalance < MIN_WITHDRAWAL_PKR}
+            disabled={isSubmitting || isUserLocked(user) || verifiedAvailableBalance < MIN_WITHDRAWAL_PKR}
             className={`w-full mt-4 flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] py-4 text-sm font-black text-[#051a10] shadow-xl shadow-[#d4af37]/30 transition-all ${
-              isSubmitting || isUserLocked(user) || liveBalance < MIN_WITHDRAWAL_PKR
+              isSubmitting || isUserLocked(user) || verifiedAvailableBalance < MIN_WITHDRAWAL_PKR
                 ? 'opacity-40 cursor-not-allowed'
                 : 'hover:brightness-105 active:scale-98 cursor-pointer'
             }`}

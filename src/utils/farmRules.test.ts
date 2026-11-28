@@ -48,6 +48,9 @@ import {
   normalizeTransactionId,
   computeIncrementalShedAndGlobalStats,
   MAX_FIRESTORE_SLIP_DATAURL_BYTES,
+  getEarliestActivePackageStartIso,
+  calculateVerifiedAvailableBalance,
+  validateWithdrawalRecipient,
 } from './farmRules';
 import { PurchasedPackage, FarmShed, UserAccount, PaymentAccount } from '../types/farm';
 
@@ -555,24 +558,24 @@ test('calculateMortalityFinancialDeduction correctly deducts financial loss and 
   assert.equal(deduction3.newWalletBalance, -50);
 });
 
-test('calculateCatchUpCycles correctly calculates multiple missed collection cycles', () => {
+test('calculateCatchUpCycles enforces strictly single 24h cycle and never bulk-credits missed days', () => {
   const ONE_DAY_MS = 24 * 60 * 60 * 1000;
   const now = new Date('2026-11-14T12:00:00Z');
 
-  // Case 1: User last collected 4 days ago (Nov 10)
+  // Case 1: User last collected 4 days ago (Nov 10) -> credits strictly 1 single cycle (never 4x bulk)
   const lastCol4DaysAgo = new Date(now.getTime() - 4 * ONE_DAY_MS).toISOString();
   const res4 = calculateCatchUpCycles(lastCol4DaysAgo, undefined, now);
   assert.equal(res4.canCollect, true);
-  assert.equal(res4.missedDays, 4);
-  assert.equal(res4.cycleDates.length, 4);
+  assert.equal(res4.missedDays, 1);
+  assert.equal(res4.cycleDates.length, 1);
 
-  // Case 2: Only 12 hours have elapsed
-  const lastCol12HoursAgo = new Date(now.getTime() - 12 * 60 * 60 * 1000).toISOString();
-  const resUnder = calculateCatchUpCycles(lastCol12HoursAgo, undefined, now);
+  // Case 2: Only 12 hours have elapsed since package activation -> locked
+  const pkg12HoursAgo = new Date(now.getTime() - 12 * 60 * 60 * 1000).toISOString();
+  const resUnder = calculateCatchUpCycles(undefined, pkg12HoursAgo, now);
   assert.equal(resUnder.canCollect, false);
   assert.equal(resUnder.missedDays, 0);
 
-  // Case 3: Exactly 1 day elapsed
+  // Case 3: Exactly 1 day elapsed since last collection -> 1 cycle ready
   const lastCol1DayAgo = new Date(now.getTime() - ONE_DAY_MS).toISOString();
   const res1 = calculateCatchUpCycles(lastCol1DayAgo, undefined, now);
   assert.equal(res1.canCollect, true);
@@ -1275,6 +1278,101 @@ test('Part 1 Optimized Order Approval: computeIncrementalShedAndGlobalStats upda
   assert.equal(updatedGlobalStats.netFresh, 203); // 210 - 7
   assert.equal(updatedGlobalStats.shedCount, 5);
 });
+
+test('Package-Start-Date Only: 30-day-old account buying 10-hen package today has 0 past profit and waits 24h', () => {
+  const accountCreatedAt = new Date('2026-10-28T08:00:00Z'); // 31 days ago
+  const packageActivatedAt = new Date('2026-11-28T08:00:00Z'); // Today!
+  const twoHoursLater = new Date('2026-11-28T10:00:00Z');
+  const twentyFourHoursLater = new Date('2026-11-29T08:00:00Z');
+
+  const pkg10: PurchasedPackage = {
+    id: 'PKG-NEW-10',
+    packageId: 'pkg-10',
+    hens: 10,
+    purchasePrice: 8000,
+    purchasedAt: packageActivatedAt.toISOString(),
+    approvedAt: packageActivatedAt.toISOString(),
+    activatedAt: packageActivatedAt.toISOString(),
+    expiresAt: new Date(packageActivatedAt.getTime() + 90 * 86400000).toISOString(),
+    tid: 'TRX8000',
+    active: true,
+    shedId: 'Shed-101',
+  };
+
+  // Account creation date is ignored; earliest package start comes strictly from package activation
+  assert.notEqual(accountCreatedAt.toISOString(), packageActivatedAt.toISOString());
+  const startIso = getEarliestActivePackageStartIso([pkg10], twoHoursLater);
+  assert.equal(startIso, packageActivatedAt.toISOString());
+
+  // At +2 hours: cannot collect yet (22 hours remaining)
+  const earlyEligibility = checkCollectionEligibility(10, undefined, twoHoursLater, startIso);
+  assert.equal(earlyEligibility.canCollect, false);
+  assert.equal(earlyEligibility.reason, 'time_remaining');
+  assert.equal(earlyEligibility.remainingHours, 22);
+
+  const earlyCycle = calculateCycleEligibleHens([pkg10], 10, undefined, twoHoursLater);
+  assert.equal(earlyCycle.eligibleHens, 0);
+  assert.equal(earlyCycle.midCycleHens, 10);
+
+  // At +24 hours: unlocks strictly for 1 single cycle (10 hens -> 10 eggs -> Rs. 300)
+  const readyEligibility = checkCollectionEligibility(10, undefined, twentyFourHoursLater, startIso);
+  assert.equal(readyEligibility.canCollect, true);
+  assert.equal(readyEligibility.potentialEggs, 10);
+  assert.equal(readyEligibility.potentialCash, 300);
+
+  const readyCycle = calculateCycleEligibleHens([pkg10], 10, undefined, twentyFourHoursLater);
+  assert.equal(readyCycle.eligibleHens, 10);
+  assert.equal(readyCycle.midCycleHens, 0);
+
+  // Even with a stale lastEggCollectionAt from an expired package 15 days ago, new package still waits 24h
+  const staleLastCollection = new Date('2026-11-13T08:00:00Z').toISOString();
+  const rebuyEarly = checkCollectionEligibility(10, staleLastCollection, twoHoursLater, startIso);
+  assert.equal(rebuyEarly.canCollect, false);
+  assert.equal(rebuyEarly.remainingHours, 22);
+
+  const rebuyReady = checkCollectionEligibility(10, staleLastCollection, twentyFourHoursLater, startIso);
+  assert.equal(rebuyReady.canCollect, true);
+  const rebuyReadyCycle = calculateCycleEligibleHens([pkg10], 10, staleLastCollection, twentyFourHoursLater);
+  assert.equal(rebuyReadyCycle.eligibleHens, 10);
+});
+
+test('Withdrawal Validation: Receiver Name must be distinct from phone/account number and available balance verified', () => {
+  // Reject phone number typed into Receiver Name
+  const phoneAsName = validateWithdrawalRecipient('03001234567', '03001234567', '03001234567');
+  assert.equal(phoneAsName.valid, false);
+
+  // Reject user phone even when accountNumber is different
+  const ownPhoneAsName = validateWithdrawalRecipient('03119998877', '03001234567', '03119998877');
+  assert.equal(ownPhoneAsName.valid, false);
+
+  // Reject identical alphanumeric string across both fields
+  const sameBoth = validateWithdrawalRecipient('Ali12345', 'Ali12345', '03001234567');
+  assert.equal(sameBoth.valid, false);
+
+  // Accept real Receiver Name (English & Urdu) distinct from mobile/IBAN
+  const validEn = validateWithdrawalRecipient('Muhammad Ali', '03001234567', '03119998877');
+  assert.equal(validEn.valid, true);
+  const validUr = validateWithdrawalRecipient('محمد علی', '03001234567', '03119998877');
+  assert.equal(validUr.valid, true);
+
+  // Verified available balance tracks pending withdrawals without double-deducting deducted requests
+  const bal1 = calculateVerifiedAvailableBalance(700, [
+    { amount: 300, status: 'pending', deductedFromWallet: true },
+    { amount: 500, status: 'paid', deductedFromWallet: true },
+  ]);
+  assert.equal(bal1.pendingTotal, 300);
+  assert.equal(bal1.unsettledPendingTotal, 0);
+  assert.equal(bal1.availableBalance, 700);
+
+  // Subtract any unsettled pending withdrawal where wallet wasn't deducted yet
+  const bal2 = calculateVerifiedAvailableBalance(1000, [
+    { amount: 400, status: 'pending', deductedFromWallet: false },
+  ]);
+  assert.equal(bal2.pendingTotal, 400);
+  assert.equal(bal2.unsettledPendingTotal, 400);
+  assert.equal(bal2.availableBalance, 600);
+});
+
 
 
 

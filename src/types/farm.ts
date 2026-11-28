@@ -24,6 +24,7 @@ export interface PurchasedPackage {
   purchasePrice: number;
   purchasedAt: string; // ISO string
   approvedAt: string; // ISO string
+  activatedAt?: string; // ISO string when package became active / earning cycle started
   expiresAt: string; // ISO string (90 days from approval)
   tid: string;
   active: boolean;
@@ -201,6 +202,7 @@ export interface WithdrawalRequest {
   requestedAt: string;
   processedAt?: string;
   adminNote?: string;
+  deductedFromWallet?: boolean;
 }
 
 export interface SupportTicket {

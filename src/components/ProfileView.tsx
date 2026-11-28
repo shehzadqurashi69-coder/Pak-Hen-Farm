@@ -4,7 +4,7 @@ import { t } from '../utils/translations';
 import { apiUpdateUserProfile } from '../services/api';
 import { setCurrentUser } from '../services/storage';
 import { PaymentLogo } from './PaymentLogos';
-import { getPackageExpiryDetails } from '../utils/farmRules';
+import { getPackageExpiryDetails, calculateActiveHens, validateWithdrawalRecipient } from '../utils/farmRules';
 import {
   User,
   Mail,
@@ -39,8 +39,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
   const [copied, setCopied] = useState(false);
   const referralUrl = `${window.location.origin}/?ref=${user.referralCode}`;
 
-  // Payout / Account Settings State
-  const [accountTitle, setAccountTitle] = useState(user.easypaisaTitle || '');
+  const liveActiveHens =
+    user.packages && user.packages.length > 0
+      ? calculateActiveHens(user.packages, new Date())
+      : Math.max(0, Number(user.activeHens) || 0);
+
+  // Payout / Account Settings State (never prefill phone number into Receiver Name)
+  const storedEpTitle = (user.easypaisaTitle || '').trim();
+  const safeInitialTitle =
+    storedEpTitle &&
+    !/^\+?[\d\s\-()]{5,}$/.test(storedEpTitle) &&
+    storedEpTitle !== (user.easypaisaNumber || '').trim() &&
+    storedEpTitle !== (user.phone || '').trim()
+      ? storedEpTitle
+      : '';
+  const [accountTitle, setAccountTitle] = useState(safeInitialTitle);
   const [accountNumber, setAccountNumber] = useState(user.easypaisaNumber || '');
   const [selectedMethod, setSelectedMethod] = useState<string>(
     user.easypaisaNumber?.startsWith('03') ? 'easypaisa' : 'bank'
@@ -68,12 +81,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
     const cleanTitle = accountTitle.trim();
     const cleanNumber = accountNumber.trim();
 
-    if (!cleanTitle || !cleanNumber) {
-      setSaveError(
-        isUr
-          ? 'براہ کرم اکاؤنٹ کا عنوان اور اکاؤنٹ نمبر درج کریں۔'
-          : 'Please provide both Account Title and Account / Mobile Number.'
-      );
+    const recipientCheck = validateWithdrawalRecipient(cleanTitle, cleanNumber, user.phone);
+    if (!recipientCheck.valid) {
+      setSaveError(isUr ? recipientCheck.errorUr || recipientCheck.error || '' : recipientCheck.error || '');
       return;
     }
 
@@ -147,7 +157,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
           <div className="flex gap-3">
             <div className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/80 px-4 py-2.5 text-center">
               <span className="text-[10px] uppercase font-bold text-[#f3df88]/80 block">{strings.activeHens}</span>
-              <span className="text-xl font-black text-[#d4af37]">{user.activeHens}</span>
+              <span className="text-xl font-black text-[#d4af37]">{liveActiveHens}</span>
             </div>
             <div className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/80 px-4 py-2.5 text-center">
               <span className="text-[10px] uppercase font-bold text-[#f3df88]/80 block">{strings.walletBalance}</span>

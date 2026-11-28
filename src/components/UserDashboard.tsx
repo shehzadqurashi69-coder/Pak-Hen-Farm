@@ -167,7 +167,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const hasUnpaidMedical = !!activeSicknessAlert;
 
   // Calculate dynamic medical fee with discounts: 1 Hen=200, 2-10=15% off, 11-100+=30% off
-  const userHensForFee = Math.max(1, user.activeHens || 1);
+  const userHensForFee = Math.max(1, liveActiveHens || 1);
   const feeCalculation = calculateMedicalFee(userHensForFee);
 
   return (
@@ -221,7 +221,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   strings.profitPausedWarning.replace('{shedId}', activeSicknessAlert.shedId)}
               </p>
               <div className="text-[11px] text-[#f3df88]/80 mt-1 font-mono">
-                {isUr ? 'فلاک گنجائش:' : 'Flock:'} {user.activeHens} {isUr ? 'مرغیاں' : 'Hens'} • {feeCalculation.tierLabel}
+                {isUr ? 'فلاک گنجائش:' : 'Flock:'} {liveActiveHens} {isUr ? 'مرغیاں' : 'Hens'} • {feeCalculation.tierLabel}
               </div>
             </div>
           </div>

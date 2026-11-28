@@ -5,6 +5,7 @@ import { ReferralMilestoneBoard } from './ReferralMilestoneBoard';
 import { apiUpdateUserProfile } from '../services/api';
 import { setCurrentUser } from '../services/storage';
 import { t } from '../utils/translations';
+import { calculateActiveHens, validateWithdrawalRecipient } from '../utils/farmRules';
 import {
   ArrowLeft,
   ArrowDownRight,
@@ -37,16 +38,19 @@ export const WalletView: React.FC<WalletViewProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
 
+  const initialNumber = user.paymentAccountNumber || user.easypaisaNumber || '';
+  const storedTitle = (user.paymentAccountTitle || user.easypaisaTitle || '').trim();
+  const initialSafeTitle =
+    storedTitle && !/^\+?[\d\s\-()]{5,}$/.test(storedTitle) && storedTitle !== initialNumber && storedTitle !== (user.phone || '').trim()
+      ? storedTitle
+      : '';
+
   // Payment method selection state
   const [selectedGateway, setSelectedGateway] = useState<string>(
     user.paymentGateway || 'easypaisa'
   );
-  const [accountTitle, setAccountTitle] = useState(
-    user.paymentAccountTitle || user.easypaisaTitle || ''
-  );
-  const [accountNumber, setAccountNumber] = useState(
-    user.paymentAccountNumber || user.easypaisaNumber || ''
-  );
+  const [accountTitle, setAccountTitle] = useState(initialSafeTitle);
+  const [accountNumber, setAccountNumber] = useState(initialNumber);
   const [bankName, setBankName] = useState(user.paymentBankName || '');
 
   const [isSaving, setIsSaving] = useState(false);
@@ -112,8 +116,9 @@ export const WalletView: React.FC<WalletViewProps> = ({
     const cleanNumber = accountNumber.trim();
     const cleanBank = bankName.trim();
 
-    if (!cleanTitle || !cleanNumber) {
-      setSaveError(isUr ? 'براہ کرم اکاؤنٹ کا ٹائٹل اور نمبر درج کریں۔' : 'Please provide account title and account number.');
+    const recipientCheck = validateWithdrawalRecipient(cleanTitle, cleanNumber, user.phone);
+    if (!recipientCheck.valid) {
+      setSaveError(isUr ? recipientCheck.errorUr || recipientCheck.error || '' : recipientCheck.error || '');
       return;
     }
 
@@ -142,8 +147,12 @@ export const WalletView: React.FC<WalletViewProps> = ({
     }
   };
 
-  // Daily yield and loss summary
-  const dailyIncomePotential = (user.activeHens || 0) * 30;
+  // Daily yield and loss summary strictly from non-expired active packages
+  const liveActiveHens =
+    user.packages && user.packages.length > 0
+      ? calculateActiveHens(user.packages, new Date())
+      : Math.max(0, Number(user.activeHens) || 0);
+  const dailyIncomePotential = liveActiveHens * 30;
   const recentCollections = collections.slice(0, 10);
   const totalCollectionsEarnings = collections.reduce((acc, c) => acc + (c.cashEarned || 0), 0);
   const totalShedDeductions = collections.reduce((acc, c) => acc + (c.shedLossDeduction || 0), 0);
@@ -200,7 +209,7 @@ export const WalletView: React.FC<WalletViewProps> = ({
                   {isUr ? 'فعال مرغیاں:' : 'Active Flock:'}
                 </span>
                 <span className="text-base sm:text-lg font-black text-[#051a10]">
-                  {user.activeHens || 0} {isUr ? 'مرغیاں' : 'Hens'}
+                  {liveActiveHens} {isUr ? 'مرغیاں' : 'Hens'}
                 </span>
               </div>
               <div className="text-left sm:text-right">
