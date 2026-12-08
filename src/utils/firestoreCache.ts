@@ -26,6 +26,10 @@ export const CACHE_TTL_MS = {
   tickets: 2 * 60 * 1000, // 2 min
   medical: 2 * 60 * 1000, // 2 min
   adminUsers: 3 * 60 * 1000, // 3 min
+  mudarabahPeriods: 3 * 60 * 1000, // 3 min
+  mudarabahReserve: 3 * 60 * 1000, // 3 min
+  capitalExits: 2 * 60 * 1000, // 2 min
+  dailyFarmRecords: 2 * 60 * 1000, // 2 min
 } as const;
 
 export const QUOTA_COOLDOWN_MS = 60 * 1000; // 60s backoff after resource-exhausted to stop retry storms

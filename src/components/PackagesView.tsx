@@ -393,15 +393,19 @@ export const PackagesView: React.FC<PackagesViewProps> = ({ user, onOrderPlaced,
               </button>
             </div>
 
-            {/* Income estimation banner */}
-            <div className="mt-5 text-center text-xs text-[#f4efe6]/70">
+            {/* Transparent 50/50 Mudarabah performance disclosure */}
+            <div className="mt-5 text-center text-xs text-[#f4efe6]/75">
               <span className="text-[#f3df88] font-bold">
                 {isUr
-                  ? `تخمینی آمدن: ~Rs. ${(quantity * 30).toLocaleString()} یومیہ`
-                  : `Estimated Income: ~Rs. ${(quantity * 30).toLocaleString()} / Day`}
+                  ? '50/50 شرعی مضاربہ شراکت داری (حقیقی فارم کارکردگی)'
+                  : '50/50 Shariah Mudarabah (Actual Farm Performance)'}
               </span>
               <span className="mx-2">•</span>
-              <span>{isUr ? 'شرح: 1 انڈا = 30 روپے نقد' : 'Rate: 1 Egg = Rs. 30'}</span>
+              <span>
+                {isUr
+                  ? 'کوئی مقررہ یا گارنٹی شدہ یومیہ منافع نہیں'
+                  : 'Profit & Loss Shared on Actual Results — No Fixed Guaranteed Return'}
+              </span>
             </div>
           </div>
 

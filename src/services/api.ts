@@ -21,6 +21,12 @@ import {
   FarmBanner,
   FarmGalleryItem,
   FarmProfileSettings,
+  MudarabahPeriodInput,
+  MudarabahPeriodRecord,
+  MudarabahReserveState,
+  CapitalExitRequest,
+  DailyFarmRecordInput,
+  DailyFarmRecord,
 } from '../types/farm';
 import {
   cloudSignIn,
@@ -98,6 +104,20 @@ import {
   cloudGetAdminTickets,
   cloudGetAdminMedicalPayments,
   INITIAL_PAYMENT_METHODS,
+  cloudAdminUnlockPayoutAccount,
+  cloudGetMudarabahReserve,
+  cloudAdjustMudarabahReserve,
+  cloudGetMudarabahPeriods,
+  cloudSettleMudarabahPeriod,
+  cloudGetUserCapitalExits,
+  cloudGetAdminCapitalExits,
+  cloudRequestCapitalExit,
+  cloudCancelCapitalExit,
+  cloudSettleCapitalExit,
+  cloudGetLatestDailyFarmRecord,
+  cloudGetDailyFarmRecords,
+  cloudSaveDailyFarmRecord,
+  cloudAcceptMudarabahAgreement,
 } from './firebase';
 import { validateMediaUploadFile } from '../utils/farmRules';
 import {
@@ -156,6 +176,12 @@ export const CACHE_KEYS = {
   adminTickets: 'tickets:admin',
   adminMedical: 'medical:admin',
   adminUsers: 'users:admin',
+  mudarabahReserve: 'mudarabah:reserve',
+  mudarabahPeriods: 'mudarabah:periods',
+  userCapitalExits: (userId: string) => `capitalExits:user:${userId}`,
+  adminCapitalExits: 'capitalExits:admin',
+  latestDailyFarmRecord: 'dailyFarmRecords:latest',
+  dailyFarmRecords: 'dailyFarmRecords:list',
 } as const;
 
 // ---------------- AUTH ----------------
@@ -937,3 +963,183 @@ export async function apiClaimReferralMilestone(
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return result;
 }
+
+// ---------------- PART 1: 50/50 MUDARABAH & 2-MONTH CAPITAL EXIT ----------------
+
+export async function apiAdminUnlockPayoutAccount(
+  adminUser: UserAccount,
+  targetUserId: string
+): Promise<void> {
+  await cloudAdminUnlockPayoutAccount(adminUser, targetUserId);
+  invalidateCacheKey(CACHE_KEYS.user(targetUserId));
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+}
+
+export async function apiGetMudarabahReserve(
+  forceRefresh: boolean = false
+): Promise<MudarabahReserveState> {
+  return await getOrFetchCached(
+    CACHE_KEYS.mudarabahReserve,
+    () => cloudGetMudarabahReserve(),
+    { ttlMs: CACHE_TTL_MS.mudarabahReserve, forceRefresh, persist: true }
+  );
+}
+
+export async function apiAdjustMudarabahReserve(
+  adminUser: UserAccount,
+  deltaPkr: number,
+  note?: string
+): Promise<MudarabahReserveState> {
+  const updated = await cloudAdjustMudarabahReserve(adminUser, deltaPkr, note);
+  setCachedValue(CACHE_KEYS.mudarabahReserve, updated, CACHE_TTL_MS.mudarabahReserve);
+  return updated;
+}
+
+export async function apiGetMudarabahPeriods(
+  limitCount: number = 40,
+  forceRefresh: boolean = false
+): Promise<MudarabahPeriodRecord[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.mudarabahPeriods,
+    () => cloudGetMudarabahPeriods(limitCount),
+    { ttlMs: CACHE_TTL_MS.mudarabahPeriods, forceRefresh, persist: true }
+  );
+}
+
+export async function apiSettleMudarabahPeriod(
+  adminUser: UserAccount,
+  input: MudarabahPeriodInput
+): Promise<{ record: MudarabahPeriodRecord; reserve: MudarabahReserveState }> {
+  const result = await cloudSettleMudarabahPeriod(adminUser, input);
+  setCachedValue(CACHE_KEYS.mudarabahReserve, result.reserve, CACHE_TTL_MS.mudarabahReserve);
+  invalidateCacheKey(CACHE_KEYS.mudarabahPeriods);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  invalidateCacheKey(CACHE_KEYS.adminCapitalExits);
+  invalidateCachePrefix('capitalExits:user:');
+  invalidateCachePrefix('user:');
+  invalidateCachePrefix('alerts:');
+  return result;
+}
+
+export async function apiGetUserCapitalExits(
+  userId: string,
+  forceRefresh: boolean = false
+): Promise<CapitalExitRequest[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.userCapitalExits(userId),
+    () => cloudGetUserCapitalExits(userId, 40),
+    { ttlMs: CACHE_TTL_MS.capitalExits, forceRefresh, persist: true }
+  );
+}
+
+export async function apiGetAdminCapitalExits(
+  limitCount: number = 100,
+  forceRefresh: boolean = false
+): Promise<CapitalExitRequest[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.adminCapitalExits,
+    () => cloudGetAdminCapitalExits(limitCount),
+    { ttlMs: CACHE_TTL_MS.capitalExits, forceRefresh, persist: true }
+  );
+}
+
+export async function apiRequestCapitalExit(
+  user: UserAccount,
+  details: {
+    requestedCapitalPkr: number;
+    payoutGateway: string;
+    payoutAccountNumber: string;
+    payoutAccountTitle: string;
+    payoutBankName?: string;
+    userNote?: string;
+  }
+): Promise<{ request: CapitalExitRequest; updatedUser: UserAccount }> {
+  const result = await cloudRequestCapitalExit(user, details);
+  setCachedValue(CACHE_KEYS.user(user.id), result.updatedUser, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.userCapitalExits(user.id));
+  invalidateCacheKey(CACHE_KEYS.adminCapitalExits);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  return result;
+}
+
+export async function apiCancelCapitalExit(
+  actorUser: UserAccount,
+  requestId: string,
+  reason?: string
+): Promise<void> {
+  await cloudCancelCapitalExit(actorUser, requestId, reason);
+  invalidateCacheKey(CACHE_KEYS.adminCapitalExits);
+  invalidateCachePrefix('capitalExits:user:');
+}
+
+export async function apiSettleCapitalExit(
+  adminUser: UserAccount,
+  requestId: string,
+  options?: {
+    pnlAdjustmentOverridePkr?: number;
+    adminNote?: string;
+    allowEarlySettlement?: boolean;
+  }
+): Promise<CapitalExitRequest> {
+  const result = await cloudSettleCapitalExit(adminUser, requestId, options);
+  invalidateCacheKey(CACHE_KEYS.adminCapitalExits);
+  invalidateCacheKey(CACHE_KEYS.userCapitalExits(result.userId));
+  invalidateCacheKey(CACHE_KEYS.alerts(result.userId));
+  return result;
+}
+
+// ---------------- PART 2: ADMIN DAILY / PERIODIC FARM RECORDS ----------------
+
+export async function apiGetLatestDailyFarmRecord(
+  forceRefresh: boolean = false
+): Promise<DailyFarmRecord | null> {
+  return await getOrFetchCached(
+    CACHE_KEYS.latestDailyFarmRecord,
+    () => cloudGetLatestDailyFarmRecord(),
+    { ttlMs: CACHE_TTL_MS.dailyFarmRecords, forceRefresh, persist: true, fallbackValue: null }
+  );
+}
+
+export async function apiGetDailyFarmRecords(
+  limitCount: number = 45,
+  forceRefresh: boolean = false
+): Promise<DailyFarmRecord[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.dailyFarmRecords,
+    () => cloudGetDailyFarmRecords(limitCount),
+    { ttlMs: CACHE_TTL_MS.dailyFarmRecords, forceRefresh, persist: true, fallbackValue: [] }
+  );
+}
+
+export async function apiSaveDailyFarmRecord(
+  adminUser: UserAccount,
+  input: DailyFarmRecordInput
+): Promise<DailyFarmRecord> {
+  const saved = await cloudSaveDailyFarmRecord(adminUser, input);
+  setCachedValue(CACHE_KEYS.latestDailyFarmRecord, saved, CACHE_TTL_MS.dailyFarmRecords);
+  invalidateCacheKey(CACHE_KEYS.dailyFarmRecords);
+  return saved;
+}
+
+// ---------------- PART 3: MUDARABAH AGREEMENT ACCEPTANCE ----------------
+
+export async function apiAcceptMudarabahAgreement(
+  user: UserAccount,
+  version: string
+): Promise<UserAccount> {
+  const { acceptedAt, version: savedVersion } = await cloudAcceptMudarabahAgreement(
+    user.id,
+    version
+  );
+  const updatedUser: UserAccount = {
+    ...user,
+    mudarabahAgreementAcceptedAt: acceptedAt,
+    mudarabahAgreementVersion: savedVersion,
+  };
+  setCachedValue(CACHE_KEYS.user(user.id), updatedUser, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  return updatedUser;
+}
+
+
+

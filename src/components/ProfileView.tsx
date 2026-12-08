@@ -24,6 +24,7 @@ import {
   Loader2,
   Clock,
   RefreshCw,
+  Lock,
 } from 'lucide-react';
 
 interface ProfileViewProps {
@@ -45,20 +46,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
       : Math.max(0, Number(user.activeHens) || 0);
 
   // Payout / Account Settings State (never prefill phone number into Receiver Name)
-  const storedEpTitle = (user.easypaisaTitle || '').trim();
+  const lockedAccountNumber = (user.lockedPayoutAccountNumber || '').trim();
+  const isPersonalAccountLocked = lockedAccountNumber.length > 0;
+  const storedEpTitle = (user.lockedPayoutAccountTitle || user.easypaisaTitle || '').trim();
   const safeInitialTitle =
     storedEpTitle &&
     !/^\+?[\d\s\-()]{5,}$/.test(storedEpTitle) &&
-    storedEpTitle !== (user.easypaisaNumber || '').trim() &&
+    storedEpTitle !== (lockedAccountNumber || user.easypaisaNumber || '').trim() &&
     storedEpTitle !== (user.phone || '').trim()
       ? storedEpTitle
       : '';
   const [accountTitle, setAccountTitle] = useState(safeInitialTitle);
-  const [accountNumber, setAccountNumber] = useState(user.easypaisaNumber || '');
-  const [selectedMethod, setSelectedMethod] = useState<string>(
-    user.easypaisaNumber?.startsWith('03') ? 'easypaisa' : 'bank'
+  const [accountNumber, setAccountNumber] = useState(
+    lockedAccountNumber || user.easypaisaNumber || ''
   );
-  const [bankName, setBankName] = useState('');
+  const [selectedMethod, setSelectedMethod] = useState<string>(
+    (user.lockedPayoutGateway || (user.easypaisaNumber?.startsWith('03') ? 'easypaisa' : 'bank')).toLowerCase()
+  );
+  const [bankName, setBankName] = useState(user.lockedPayoutBankName || user.paymentBankName || '');
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -238,6 +243,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
         )}
 
         <form onSubmit={handleSaveAccountSettings} className="space-y-4">
+          <div className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/80 p-3 text-[11px] text-[#f4efe6]/80 flex items-start gap-2">
+            <Lock className="h-4 w-4 shrink-0 text-[#d4af37] mt-0.5" />
+            <span>
+              {isPersonalAccountLocked
+                ? isUr
+                  ? `ایک صارف = ایک ذاتی اکاؤنٹ پالیسی: آپ کا ذاتی اکاؤنٹ (${lockedAccountNumber}) منسلک ہے۔ تبدیلی کے لیے فارم ایڈمن سے رابطہ کریں۔`
+                  : `One User = One Personal Account Policy: Bound personal account ${lockedAccountNumber}. Contact Farm Admin if you need an account number change.`
+                : isUr
+                ? 'ایک صارف = ایک ذاتی اکاؤنٹ پالیسی: محفوظ کرنے کے بعد یہ ذاتی اکاؤنٹ آپ کے نام منسلک ہو جائے گا۔'
+                : 'One User = One Personal Account Policy: Saving binds this personal bank/wallet account exclusively to your profile.'}
+            </span>
+          </div>
+
           {/* Method Selection with Official Brand Badges */}
           <div>
             <label className="block text-xs font-bold text-[#f3df88] mb-2">
@@ -256,12 +274,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() => setSelectedMethod(m.id)}
-                    className={`flex flex-col items-center justify-center gap-1.5 rounded-2xl p-3 border text-center transition-all cursor-pointer ${
+                    disabled={isPersonalAccountLocked}
+                    onClick={() => !isPersonalAccountLocked && setSelectedMethod(m.id)}
+                    className={`flex flex-col items-center justify-center gap-1.5 rounded-2xl p-3 border text-center transition-all ${
                       active
                         ? 'border-[#d4af37] bg-[#d4af37]/20 shadow-lg shadow-[#d4af37]/20 scale-[1.02]'
                         : 'border-[#d4af37]/25 bg-[#051a10] hover:border-[#d4af37]/60'
-                    }`}
+                    } ${isPersonalAccountLocked ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}
                   >
                     <PaymentLogo method={m.id} size="sm" />
                     <span className="text-[11px] font-bold text-[#f4efe6]">{m.label}</span>
@@ -293,10 +312,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
               <input
                 type="text"
                 required
-                value={accountNumber}
-                onChange={(e) => setAccountNumber(e.target.value)}
+                readOnly={isPersonalAccountLocked}
+                value={isPersonalAccountLocked ? lockedAccountNumber : accountNumber}
+                onChange={(e) => !isPersonalAccountLocked && setAccountNumber(e.target.value)}
                 placeholder="e.g. 03001234567 or PK00MEZN00..."
-                className="w-full rounded-xl border border-[#d4af37]/40 bg-[#051a10] py-3 px-3.5 font-mono text-xs sm:text-sm text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37]"
+                className={`w-full rounded-xl border border-[#d4af37]/40 bg-[#051a10] py-3 px-3.5 font-mono text-xs sm:text-sm text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37] ${
+                  isPersonalAccountLocked ? 'opacity-75 cursor-not-allowed' : ''
+                }`}
               />
             </div>
           </div>

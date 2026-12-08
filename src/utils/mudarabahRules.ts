@@ -1,0 +1,1547 @@
+/**
+ * Pak Hen Farm - Part 1: 50/50 Mudarabah Accounting, Loss Sharing,
+ * One-User-One-Account Enforcement & 2-Month Capital Exit Rules.
+ *
+ * Pure, deterministic TypeScript module (zero React or Firebase runtime dependencies)
+ * so every financial rule is directly unit-testable via `node:test`.
+ */
+
+import {
+  UserAccount,
+  PurchasedPackage,
+  MudarabahPeriodInput,
+  MudarabahPeriodRecord,
+  MudarabahReserveState,
+  MudarabahInvestorAllocation,
+  CapitalExitRequest,
+  DailyFarmRecordInput,
+  DailyFarmRecord,
+  EggCollectionRecord,
+  WithdrawalRequest,
+  HenOrder,
+} from '../types/farm';
+import { isPackageActive, getPackageActivationTimestamp } from './farmRules';
+
+export const MUDARIB_PROFIT_SHARE_RATIO = 0.5; // 50% Pak Hen Farm (Mudarib)
+export const INVESTOR_POOL_PROFIT_SHARE_RATIO = 0.5; // 50% Investor Pool (Rab-ul-Maal)
+export const CAPITAL_EXIT_NOTICE_MONTHS = 2; // Strict 2-month notice period for capital exit
+export const MIN_CAPITAL_EXIT_PKR = 1000;
+export const MUDARABAH_AGREEMENT_VERSION = 'v1.0-shariah-50-50';
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+// ---------------- 1. REAL FARM NET PROFIT / LOSS CALCULATION ----------------
+
+export interface MudarabahFinancialSummary {
+  eggRevenuePkr: number;
+  otherFarmIncomePkr: number;
+  totalRevenuePkr: number;
+  feedCostPkr: number;
+  medicineVaccinesCostPkr: number;
+  staffSalariesCostPkr: number;
+  otherOperationalExpensesPkr: number;
+  naturalMortalityLossAdjustmentPkr: number;
+  totalExpensesPkr: number;
+  netProfitOrLossPkr: number;
+  outcome: 'profit' | 'loss' | 'breakeven';
+}
+
+/**
+ * Calculates real farm Net Profit or Net Loss:
+ * Revenue = (eggsSold * actualMarketPricePkr) + otherFarmIncomePkr
+ * Expenses = feed + medicine/vaccines + staff salaries + other operational expenses + natural mortality/loss adjustments
+ * Net Result = Revenue - Expenses
+ */
+export function calculateMudarabahPeriodFinancials(
+  input: Pick<
+    MudarabahPeriodInput,
+    | 'eggsSold'
+    | 'actualMarketPricePkr'
+    | 'otherFarmIncomePkr'
+    | 'feedCostPkr'
+    | 'medicineVaccinesCostPkr'
+    | 'staffSalariesCostPkr'
+    | 'otherOperationalExpensesPkr'
+    | 'naturalMortalityLossAdjustmentPkr'
+  >
+): MudarabahFinancialSummary {
+  const eggsSold = Math.max(0, Number(input.eggsSold) || 0);
+  const actualMarketPricePkr = Math.max(0, Number(input.actualMarketPricePkr) || 0);
+  const otherFarmIncomePkr = Math.max(0, Number(input.otherFarmIncomePkr) || 0);
+
+  const feedCostPkr = Math.max(0, Number(input.feedCostPkr) || 0);
+  const medicineVaccinesCostPkr = Math.max(0, Number(input.medicineVaccinesCostPkr) || 0);
+  const staffSalariesCostPkr = Math.max(0, Number(input.staffSalariesCostPkr) || 0);
+  const otherOperationalExpensesPkr = Math.max(0, Number(input.otherOperationalExpensesPkr) || 0);
+  const naturalMortalityLossAdjustmentPkr = Math.max(
+    0,
+    Number(input.naturalMortalityLossAdjustmentPkr) || 0
+  );
+
+  const eggRevenuePkr = Math.round(eggsSold * actualMarketPricePkr * 100) / 100;
+  const totalRevenuePkr = Math.round((eggRevenuePkr + otherFarmIncomePkr) * 100) / 100;
+  const totalExpensesPkr =
+    Math.round(
+      (feedCostPkr +
+        medicineVaccinesCostPkr +
+        staffSalariesCostPkr +
+        otherOperationalExpensesPkr +
+        naturalMortalityLossAdjustmentPkr) *
+        100
+    ) / 100;
+
+  const netProfitOrLossPkr = Math.round((totalRevenuePkr - totalExpensesPkr) * 100) / 100;
+  const outcome: 'profit' | 'loss' | 'breakeven' =
+    netProfitOrLossPkr > 0 ? 'profit' : netProfitOrLossPkr < 0 ? 'loss' : 'breakeven';
+
+  return {
+    eggRevenuePkr,
+    otherFarmIncomePkr,
+    totalRevenuePkr,
+    feedCostPkr,
+    medicineVaccinesCostPkr,
+    staffSalariesCostPkr,
+    otherOperationalExpensesPkr,
+    naturalMortalityLossAdjustmentPkr,
+    totalExpensesPkr,
+    netProfitOrLossPkr,
+    outcome,
+  };
+}
+
+// ---------------- 2. ACTIVE INVESTOR CAPITAL & DURATION WEIGHTING ----------------
+
+/**
+ * Computes an investor's active principal capital in PKR strictly from their active non-expired
+ * packages, minus any cumulative Mudarabah capital loss adjustments (never mutating existing packages).
+ */
+export function calculateUserActivePrincipalCapital(
+  user: Pick<UserAccount, 'packages' | 'activeHens' | 'capitalLossAdjustmentsTotal'>,
+  now: Date = new Date()
+): number {
+  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  let grossActiveCapital = 0;
+
+  if (pkgs.length > 0) {
+    for (const pkg of pkgs) {
+      if (isPackageActive(pkg, now)) {
+        grossActiveCapital += Math.max(0, Number(pkg.purchasePrice) || 0);
+      }
+    }
+  } else if ((Number(user.activeHens) || 0) > 0) {
+    // Legacy fallback if activeHens exist without package records (Rs. 1,000/hen baseline)
+    grossActiveCapital = Math.max(0, Number(user.activeHens) || 0) * 1000;
+  }
+
+  const priorCapitalLoss = Math.max(0, Number(user.capitalLossAdjustmentsTotal) || 0);
+  return Math.max(0, Math.round(grossActiveCapital - priorCapitalLoss));
+}
+
+/**
+ * Computes exact overlap days between a package's active window [activatedAt..expiresAt]
+ * and the accounting period [periodStart..periodEnd]. Never counts days before package activation.
+ */
+export function calculatePackageActiveDaysInPeriod(
+  pkg: PurchasedPackage,
+  periodStartMs: number,
+  periodEndMs: number
+): number {
+  if (!pkg || pkg.active === false) return 0;
+  if (!Number.isFinite(periodStartMs) || !Number.isFinite(periodEndMs) || periodEndMs <= periodStartMs) {
+    return 0;
+  }
+
+  const startTs = getPackageActivationTimestamp(pkg);
+  if (!Number.isFinite(startTs)) return 0;
+
+  const endTs = pkg.expiresAt
+    ? new Date(pkg.expiresAt).getTime()
+    : startTs + 90 * MS_PER_DAY;
+  if (!Number.isFinite(endTs) || endTs <= startTs) return 0;
+
+  const overlapStart = Math.max(periodStartMs, startTs);
+  const overlapEnd = Math.min(periodEndMs, endTs);
+  if (overlapEnd <= overlapStart) return 0;
+
+  // Express active duration in fractional days (rounded to 2 decimals, min 0.01 day)
+  const rawDays = (overlapEnd - overlapStart) / MS_PER_DAY;
+  return Math.max(0.01, Math.round(rawDays * 100) / 100);
+}
+
+/**
+ * Computes capital-time weight (capital * activeDays) for an investor over [periodStart..periodEnd].
+ */
+export function calculateUserCapitalWeightInPeriod(
+  user: Pick<UserAccount, 'packages' | 'activeHens' | 'capitalLossAdjustmentsTotal'>,
+  periodStartIso: string,
+  periodEndIso: string
+): { activeCapitalPkr: number; activeDaysInPeriod: number; capitalTimeWeight: number } {
+  const periodStartMs = new Date(periodStartIso).getTime();
+  const periodEndMs = new Date(periodEndIso).getTime();
+  const nowRef = Number.isFinite(periodEndMs) ? new Date(periodEndMs) : new Date();
+
+  const activeCapitalPkr = calculateUserActivePrincipalCapital(user, nowRef);
+  if (activeCapitalPkr <= 0 || !Number.isFinite(periodStartMs) || !Number.isFinite(periodEndMs) || periodEndMs <= periodStartMs) {
+    return { activeCapitalPkr: 0, activeDaysInPeriod: 0, capitalTimeWeight: 0 };
+  }
+
+  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  if (pkgs.length === 0) {
+    const periodDays = Math.max(1, Math.round(((periodEndMs - periodStartMs) / MS_PER_DAY) * 100) / 100);
+    return {
+      activeCapitalPkr,
+      activeDaysInPeriod: periodDays,
+      capitalTimeWeight: Math.round(activeCapitalPkr * periodDays * 100) / 100,
+    };
+  }
+
+  let grossPkgCapital = 0;
+  let grossWeightedSum = 0;
+
+  for (const pkg of pkgs) {
+    if (!isPackageActive(pkg, nowRef)) continue;
+    const pkgCapital = Math.max(0, Number(pkg.purchasePrice) || 0);
+    const days = calculatePackageActiveDaysInPeriod(pkg, periodStartMs, periodEndMs);
+    if (pkgCapital > 0 && days > 0) {
+      grossPkgCapital += pkgCapital;
+      grossWeightedSum += pkgCapital * days;
+    }
+  }
+
+  if (grossPkgCapital <= 0 || grossWeightedSum <= 0) {
+    return { activeCapitalPkr: 0, activeDaysInPeriod: 0, capitalTimeWeight: 0 };
+  }
+
+  // Scale down proportionally if prior net capital loss reduced net active capital
+  const effectiveScale = Math.min(1, activeCapitalPkr / grossPkgCapital);
+  const capitalTimeWeight = Math.round(grossWeightedSum * effectiveScale * 100) / 100;
+  const effectiveAvgDays = Math.round((grossWeightedSum / grossPkgCapital) * 100) / 100;
+
+  return {
+    activeCapitalPkr,
+    activeDaysInPeriod: effectiveAvgDays,
+    capitalTimeWeight,
+  };
+}
+
+// ---------------- 3. 50/50 PROFIT SHARING & LOSS SHARING RULES ----------------
+
+export interface MudarabahDistributionResult {
+  financials: MudarabahFinancialSummary;
+  reserveBeforePkr: number;
+  reserveContributionPkr: number;
+  reserveOffsetUsedPkr: number;
+  reserveAfterPkr: number;
+  distributableNetProfitPkr: number;
+  mudaribSharePkr: number; // 50% of distributable net profit when Net Profit > 0; 0 on loss
+  mudaribManagementFeePkr: number; // Strictly 0 on normal business loss
+  mudaribLiabilityPkr: number; // Non-zero ONLY when negligence/breach is recorded on a loss
+  investorPoolSharePkr: number; // 50% of distributable net profit when Net Profit > 0
+  investorCapitalLossPoolPkr: number; // Loss exceeding reserve deducted proportionally from investor capital
+  totalActiveCapitalPkr: number;
+  allocations: MudarabahInvestorAllocation[];
+}
+
+/**
+ * Core Shariah-Compliant 50/50 Mudarabah Settlement Engine:
+ * - Profit (Net > 0):
+ *     Optional reserve allocation (0%..30%, defaults to 0%) is placed into the Undistributed Profit Reserve.
+ *     Remaining distributable Net Profit is split 50% Pak Hen Farm (Mudarib) / 50% Investor Pool,
+ *     distributed proportionally by each investor's active capital * active duration.
+ * - Normal Business Loss (Net < 0, no negligence):
+ *     1) First offset against any Undistributed Profit Reserve.
+ *     2) If loss exceeds the reserve, deduct remaining loss proportionally from investors' active capital.
+ *     3) Pak Hen Farm receives Rs. 0 profit and Rs. 0 management fee.
+ * - Mudarib Negligence / Breach Loss (Net < 0, mudaribNegligenceRecorded = true):
+ *     Mudarib bears the negligence loss directly; investors' active capital and reserve are protected.
+ */
+export function calculateMudarabahDistribution(
+  input: MudarabahPeriodInput,
+  investors: Array<
+    Pick<
+      UserAccount,
+      'id' | 'fullName' | 'email' | 'role' | 'packages' | 'activeHens' | 'capitalLossAdjustmentsTotal'
+    >
+  >,
+  currentReserveBalancePkr: number = 0
+): MudarabahDistributionResult {
+  const financials = calculateMudarabahPeriodFinancials(input);
+  const reserveBeforePkr = Math.max(0, Math.round((Number(currentReserveBalancePkr) || 0) * 100) / 100);
+  const reservePct = Math.min(30, Math.max(0, Number(input.reserveAllocationPercent) || 0));
+
+  // Eligible investors: role === 'user' with positive active capital & positive overlap in period
+  const eligibleEntries = (investors || [])
+    .filter((u) => u && u.role === 'user')
+    .map((u) => {
+      const weight = calculateUserCapitalWeightInPeriod(u, input.periodStart, input.periodEnd);
+      return {
+        userId: u.id,
+        userName: u.fullName || 'Investor',
+        userEmail: u.email || '',
+        ...weight,
+      };
+    })
+    .filter((e) => e.activeCapitalPkr > 0 && e.capitalTimeWeight > 0);
+
+  const totalActiveCapitalPkr = eligibleEntries.reduce((sum, e) => sum + e.activeCapitalPkr, 0);
+  const totalCapitalTimeWeight = eligibleEntries.reduce((sum, e) => sum + e.capitalTimeWeight, 0);
+
+  // CASE A: NET PROFIT > 0 (50/50 Mudarabah Split)
+  if (financials.netProfitOrLossPkr > 0) {
+    const netProfit = financials.netProfitOrLossPkr;
+    const reserveContributionPkr = Math.round(((netProfit * reservePct) / 100) * 100) / 100;
+    const distributableNetProfitPkr = Math.round((netProfit - reserveContributionPkr) * 100) / 100;
+
+    // Exact 50% Pak Hen Farm (Mudarib) / 50% Investor Pool
+    const mudaribSharePkr = Math.round(distributableNetProfitPkr * MUDARIB_PROFIT_SHARE_RATIO);
+    const investorPoolSharePkr = Math.round(distributableNetProfitPkr - mudaribSharePkr);
+    const reserveAfterPkr = Math.round((reserveBeforePkr + reserveContributionPkr) * 100) / 100;
+
+    const allocations: MudarabahInvestorAllocation[] = eligibleEntries.map((entry) => {
+      const shareRatio =
+        totalCapitalTimeWeight > 0 ? entry.capitalTimeWeight / totalCapitalTimeWeight : 0;
+      const profitCreditPkr = Math.floor(investorPoolSharePkr * shareRatio);
+      return {
+        userId: entry.userId,
+        userName: entry.userName,
+        userEmail: entry.userEmail,
+        activeCapitalPkr: entry.activeCapitalPkr,
+        activeDaysInPeriod: entry.activeDaysInPeriod,
+        capitalTimeWeight: entry.capitalTimeWeight,
+        shareRatio: Math.round(shareRatio * 1000000) / 1000000,
+        profitCreditPkr,
+        capitalLossDeductionPkr: 0,
+      };
+    });
+
+    // Distribute integer rounding remainder (at most a few PKR) deterministically to largest weight holders
+    if (allocations.length > 0 && investorPoolSharePkr > 0) {
+      const allocatedSum = allocations.reduce((s, a) => s + a.profitCreditPkr, 0);
+      let remainder = Math.max(0, Math.round(investorPoolSharePkr - allocatedSum));
+      const sortedIndices = allocations
+        .map((a, idx) => ({ idx, weight: a.capitalTimeWeight }))
+        .sort((a, b) => b.weight - a.weight);
+      for (let i = 0; i < sortedIndices.length && remainder > 0; i++) {
+        allocations[sortedIndices[i].idx].profitCreditPkr += 1;
+        remainder -= 1;
+      }
+    }
+
+    return {
+      financials,
+      reserveBeforePkr,
+      reserveContributionPkr,
+      reserveOffsetUsedPkr: 0,
+      reserveAfterPkr,
+      distributableNetProfitPkr,
+      mudaribSharePkr,
+      mudaribManagementFeePkr: 0,
+      mudaribLiabilityPkr: 0,
+      investorPoolSharePkr,
+      investorCapitalLossPoolPkr: 0,
+      totalActiveCapitalPkr,
+      allocations,
+    };
+  }
+
+  // CASE B: NET LOSS < 0
+  if (financials.netProfitOrLossPkr < 0) {
+    const grossLossPkr = Math.abs(financials.netProfitOrLossPkr);
+
+    // Sub-case B1: Negligence or breach by Mudarib recorded -> Mudarib bears the loss, investors shielded
+    if (input.mudaribNegligenceRecorded) {
+      const allocations: MudarabahInvestorAllocation[] = eligibleEntries.map((entry) => ({
+        userId: entry.userId,
+        userName: entry.userName,
+        userEmail: entry.userEmail,
+        activeCapitalPkr: entry.activeCapitalPkr,
+        activeDaysInPeriod: entry.activeDaysInPeriod,
+        capitalTimeWeight: entry.capitalTimeWeight,
+        shareRatio:
+          totalActiveCapitalPkr > 0
+            ? Math.round((entry.activeCapitalPkr / totalActiveCapitalPkr) * 1000000) / 1000000
+            : 0,
+        profitCreditPkr: 0,
+        capitalLossDeductionPkr: 0,
+      }));
+
+      return {
+        financials,
+        reserveBeforePkr,
+        reserveContributionPkr: 0,
+        reserveOffsetUsedPkr: 0,
+        reserveAfterPkr: reserveBeforePkr,
+        distributableNetProfitPkr: 0,
+        mudaribSharePkr: 0,
+        mudaribManagementFeePkr: 0,
+        mudaribLiabilityPkr: grossLossPkr,
+        investorPoolSharePkr: 0,
+        investorCapitalLossPoolPkr: 0,
+        totalActiveCapitalPkr,
+        allocations,
+      };
+    }
+
+    // Sub-case B2: Normal business loss (no negligence)
+    // 1. First offset against Undistributed Profit Reserve
+    const reserveOffsetUsedPkr = Math.min(reserveBeforePkr, grossLossPkr);
+    const reserveAfterPkr = Math.round((reserveBeforePkr - reserveOffsetUsedPkr) * 100) / 100;
+    // 2. Remaining loss deducted proportionally from investors' active capital
+    const rawRemainingLossPkr = Math.round((grossLossPkr - reserveOffsetUsedPkr) * 100) / 100;
+    const investorCapitalLossPoolPkr = Math.min(totalActiveCapitalPkr, Math.round(rawRemainingLossPkr));
+
+    const allocations: MudarabahInvestorAllocation[] = eligibleEntries.map((entry) => {
+      const capitalShareRatio =
+        totalActiveCapitalPkr > 0 ? entry.activeCapitalPkr / totalActiveCapitalPkr : 0;
+      const lossDeduction = Math.min(
+        entry.activeCapitalPkr,
+        Math.floor(investorCapitalLossPoolPkr * capitalShareRatio)
+      );
+      return {
+        userId: entry.userId,
+        userName: entry.userName,
+        userEmail: entry.userEmail,
+        activeCapitalPkr: entry.activeCapitalPkr,
+        activeDaysInPeriod: entry.activeDaysInPeriod,
+        capitalTimeWeight: entry.capitalTimeWeight,
+        shareRatio: Math.round(capitalShareRatio * 1000000) / 1000000,
+        profitCreditPkr: 0,
+        capitalLossDeductionPkr: lossDeduction,
+      };
+    });
+
+    // Distribute rounding remainder deterministically while never exceeding any investor's active capital
+    if (allocations.length > 0 && investorCapitalLossPoolPkr > 0) {
+      const deductedSum = allocations.reduce((s, a) => s + a.capitalLossDeductionPkr, 0);
+      let remainder = Math.max(0, Math.round(investorCapitalLossPoolPkr - deductedSum));
+      const sortedIndices = allocations
+        .map((a, idx) => ({ idx, capital: a.activeCapitalPkr }))
+        .sort((a, b) => b.capital - a.capital);
+      for (let i = 0; i < sortedIndices.length && remainder > 0; i++) {
+        const target = allocations[sortedIndices[i].idx];
+        if (target.capitalLossDeductionPkr < target.activeCapitalPkr) {
+          target.capitalLossDeductionPkr += 1;
+          remainder -= 1;
+        }
+      }
+    }
+
+    // 3. Pak Hen Farm receives Rs. 0 profit and Rs. 0 management fee
+    return {
+      financials,
+      reserveBeforePkr,
+      reserveContributionPkr: 0,
+      reserveOffsetUsedPkr,
+      reserveAfterPkr,
+      distributableNetProfitPkr: 0,
+      mudaribSharePkr: 0,
+      mudaribManagementFeePkr: 0,
+      mudaribLiabilityPkr: 0,
+      investorPoolSharePkr: 0,
+      investorCapitalLossPoolPkr,
+      totalActiveCapitalPkr,
+      allocations,
+    };
+  }
+
+  // CASE C: BREAK-EVEN (Net === 0)
+  return {
+    financials,
+    reserveBeforePkr,
+    reserveContributionPkr: 0,
+    reserveOffsetUsedPkr: 0,
+    reserveAfterPkr: reserveBeforePkr,
+    distributableNetProfitPkr: 0,
+    mudaribSharePkr: 0,
+    mudaribManagementFeePkr: 0,
+    mudaribLiabilityPkr: 0,
+    investorPoolSharePkr: 0,
+    investorCapitalLossPoolPkr: 0,
+    totalActiveCapitalPkr,
+    allocations: eligibleEntries.map((entry) => ({
+      userId: entry.userId,
+      userName: entry.userName,
+      userEmail: entry.userEmail,
+      activeCapitalPkr: entry.activeCapitalPkr,
+      activeDaysInPeriod: entry.activeDaysInPeriod,
+      capitalTimeWeight: entry.capitalTimeWeight,
+      shareRatio:
+        totalCapitalTimeWeight > 0
+          ? Math.round((entry.capitalTimeWeight / totalCapitalTimeWeight) * 1000000) / 1000000
+          : 0,
+      profitCreditPkr: 0,
+      capitalLossDeductionPkr: 0,
+    })),
+  };
+}
+
+// ---------------- 4. ONE USER = ONE PERSONAL BANK / WALLET ACCOUNT ----------------
+
+/**
+ * Normalizes a bank account / IBAN / Pakistani mobile wallet number into a canonical Firestore doc key.
+ * - Strips spaces, hyphens, slashes, and punctuation.
+ * - Normalizes Pakistani mobile numbers (+923XXXXXXXXX, 923XXXXXXXXX, 00923XXXXXXXXX) to 03XXXXXXXXX.
+ * - Uppercases alphanumeric IBANs (e.g. PK00MEZN0001234567890123).
+ */
+export function normalizePayoutAccountKey(accountNumber: string): string {
+  const raw = (accountNumber || '').trim();
+  if (!raw) return '';
+  const cleaned = raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+
+  // Pakistani mobile wallet normalization
+  if (/^00923\d{9}$/.test(cleaned)) {
+    return '0' + cleaned.slice(4);
+  }
+  if (/^923\d{9}$/.test(cleaned)) {
+    return '0' + cleaned.slice(2);
+  }
+  if (/^3\d{9}$/.test(cleaned)) {
+    return '0' + cleaned;
+  }
+
+  return cleaned;
+}
+
+export interface PayoutAccountBindingCheck {
+  valid: boolean;
+  normalizedKey: string;
+  error?: string;
+  errorUr?: string;
+}
+
+/**
+ * Enforces: One User = One Personal Bank/Wallet Account.
+ * - If the user already has a locked personal account, any withdrawal or profile save must match it.
+ * - If another user already owns `normalizedKey` in `payoutAccountLocks`, reject to prevent shared/duplicate accounts.
+ */
+export function validatePersonalPayoutAccountBinding(params: {
+  userId: string;
+  requestedAccountNumber: string;
+  userLockedAccountKey?: string;
+  userLockedAccountNumber?: string;
+  existingLockOwnerUserId?: string | null;
+}): PayoutAccountBindingCheck {
+  const normalizedKey = normalizePayoutAccountKey(params.requestedAccountNumber);
+  if (!normalizedKey || normalizedKey.length < 7) {
+    return {
+      valid: false,
+      normalizedKey,
+      error: 'Please enter a valid personal Bank / Wallet account number or IBAN.',
+      errorUr: 'براہ کرم درست ذاتی بینک یا والٹ اکاؤنٹ نمبر / IBAN درج کریں۔',
+    };
+  }
+
+  const lockedKey = params.userLockedAccountKey
+    ? normalizePayoutAccountKey(params.userLockedAccountKey)
+    : params.userLockedAccountNumber
+    ? normalizePayoutAccountKey(params.userLockedAccountNumber)
+    : '';
+
+  if (lockedKey && lockedKey !== normalizedKey) {
+    return {
+      valid: false,
+      normalizedKey,
+      error: `One User = One Personal Account Policy: Your account is bound to ${params.userLockedAccountNumber || lockedKey}. You cannot withdraw to a different bank/wallet account. Contact Admin if you need an account change.`,
+      errorUr: `ایک صارف = ایک ذاتی اکاؤنٹ پالیسی: آپ کا اکاؤنٹ ${params.userLockedAccountNumber || lockedKey} کے ساتھ منسلک ہے۔ آپ کسی دوسرے بینک یا والٹ اکاؤنٹ میں رقم نہیں نکلوا سکتے۔ تبدیلی کے لیے ایڈمن سے رابطہ کریں۔`,
+    };
+  }
+
+  if (params.existingLockOwnerUserId && params.existingLockOwnerUserId !== params.userId) {
+    return {
+      valid: false,
+      normalizedKey,
+      error:
+        'One User = One Personal Account Policy: This bank/wallet account number is already registered to another member. Each member must use their own personal account.',
+      errorUr:
+        'ایک صارف = ایک ذاتی اکاؤنٹ پالیسی: یہ بینک یا والٹ اکاؤنٹ نمبر پہلے ہی کسی اور رکن کے نام رجسٹرڈ ہے۔ ہر صارف صرف اپنا ذاتی اکاؤنٹ استعمال کر سکتا ہے۔',
+    };
+  }
+
+  return {
+    valid: true,
+    normalizedKey,
+  };
+}
+
+// ---------------- 5. 2-MONTH CAPITAL EXIT NOTICE RULES ----------------
+
+/**
+ * Adds exactly `months` calendar months safely (clamping month-end overflow, e.g. Dec 31 + 2m -> Feb 28/29).
+ */
+export function addCalendarMonthsUtc(date: Date, months: number = CAPITAL_EXIT_NOTICE_MONTHS): Date {
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  const hours = date.getUTCHours();
+  const minutes = date.getUTCMinutes();
+  const seconds = date.getUTCSeconds();
+  const ms = date.getUTCMilliseconds();
+
+  const targetMonthIndex = month + months;
+  const targetYear = year + Math.floor(targetMonthIndex / 12);
+  const normalizedTargetMonth = ((targetMonthIndex % 12) + 12) % 12;
+
+  const lastDayOfTargetMonth = new Date(Date.UTC(targetYear, normalizedTargetMonth + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(day, lastDayOfTargetMonth);
+
+  return new Date(
+    Date.UTC(targetYear, normalizedTargetMonth, clampedDay, hours, minutes, seconds, ms)
+  );
+}
+
+export interface CapitalExitNoticeSchedule {
+  requestedAtIso: string;
+  noticeEndsAtIso: string;
+  noticeMonths: number;
+  totalNoticeDays: number;
+  daysRemaining: number;
+  isMaturedForSettlement: boolean;
+}
+
+export function calculateCapitalExitNoticeSchedule(
+  requestedAt: Date | string,
+  now: Date = new Date(),
+  noticeMonths: number = CAPITAL_EXIT_NOTICE_MONTHS
+): CapitalExitNoticeSchedule {
+  const startDate = typeof requestedAt === 'string' ? new Date(requestedAt) : requestedAt;
+  const endDate = addCalendarMonthsUtc(startDate, noticeMonths);
+  const totalNoticeDays = Math.max(1, Math.round((endDate.getTime() - startDate.getTime()) / MS_PER_DAY));
+  const remainingMs = Math.max(0, endDate.getTime() - now.getTime());
+  const daysRemaining = remainingMs === 0 ? 0 : Math.ceil(remainingMs / MS_PER_DAY);
+
+  return {
+    requestedAtIso: startDate.toISOString(),
+    noticeEndsAtIso: endDate.toISOString(),
+    noticeMonths,
+    totalNoticeDays,
+    daysRemaining,
+    isMaturedForSettlement: now.getTime() >= endDate.getTime(),
+  };
+}
+
+export interface CapitalExitValidationResult {
+  valid: boolean;
+  availableCapitalForExitPkr: number;
+  alreadyRequestedCapitalPkr: number;
+  error?: string;
+  errorUr?: string;
+}
+
+/**
+ * Validates a principal/capital exit notice request against the investor's active principal capital
+ * minus any already-active capital exit notices.
+ */
+export function validateCapitalExitRequest(params: {
+  requestedCapitalPkr: number;
+  activePrincipalCapitalPkr: number;
+  existingExitRequests: Array<Pick<CapitalExitRequest, 'requestedCapitalPkr' | 'status'>>;
+}): CapitalExitValidationResult {
+  const activeCapital = Math.max(0, Math.round(Number(params.activePrincipalCapitalPkr) || 0));
+  const alreadyRequested = (params.existingExitRequests || [])
+    .filter((r) => r && (r.status === 'notice_active' || r.status === 'ready_for_settlement'))
+    .reduce((sum, r) => sum + Math.max(0, Number(r.requestedCapitalPkr) || 0), 0);
+
+  const availableCapitalForExitPkr = Math.max(0, activeCapital - alreadyRequested);
+  const requested = Math.round(Number(params.requestedCapitalPkr) || 0);
+
+  if (activeCapital <= 0) {
+    return {
+      valid: false,
+      availableCapitalForExitPkr: 0,
+      alreadyRequestedCapitalPkr: alreadyRequested,
+      error: 'You do not have active principal capital eligible for a capital exit notice.',
+      errorUr: 'آپ کے پاس سرمایہ واپسی کے نوٹس کے لیے کوئی فعال اصل سرمایہ موجود نہیں ہے۔',
+    };
+  }
+
+  if (availableCapitalForExitPkr <= 0) {
+    return {
+      valid: false,
+      availableCapitalForExitPkr: 0,
+      alreadyRequestedCapitalPkr: alreadyRequested,
+      error: 'Your entire active principal capital is already under an active 2-month exit notice.',
+      errorUr: 'آپ کا تمام فعال سرمایہ پہلے ہی 2 ماہ کے ایگزٹ نوٹس کے تحت ہے۔',
+    };
+  }
+
+  if (!Number.isFinite(requested) || requested <= 0) {
+    return {
+      valid: false,
+      availableCapitalForExitPkr,
+      alreadyRequestedCapitalPkr: alreadyRequested,
+      error: 'Please enter a valid principal capital amount to exit.',
+      errorUr: 'براہ کرم سرمایہ واپسی کی درست رقم درج کریں۔',
+    };
+  }
+
+  const minAllowed = Math.min(MIN_CAPITAL_EXIT_PKR, availableCapitalForExitPkr);
+  if (requested < minAllowed) {
+    return {
+      valid: false,
+      availableCapitalForExitPkr,
+      alreadyRequestedCapitalPkr: alreadyRequested,
+      error: `Minimum capital exit notice amount is Rs. ${minAllowed.toLocaleString()}.`,
+      errorUr: `سرمایہ واپسی کی کم از کم رقم ${minAllowed.toLocaleString()} روپے ہے۔`,
+    };
+  }
+
+  if (requested > availableCapitalForExitPkr) {
+    return {
+      valid: false,
+      availableCapitalForExitPkr,
+      alreadyRequestedCapitalPkr: alreadyRequested,
+      error: `Requested amount exceeds your available active capital (Rs. ${availableCapitalForExitPkr.toLocaleString()}).`,
+      errorUr: `درخواست کردہ رقم آپ کے دستیاب فعال سرمایہ (${availableCapitalForExitPkr.toLocaleString()} روپے) سے زیادہ ہے۔`,
+    };
+  }
+
+  return {
+    valid: true,
+    availableCapitalForExitPkr,
+    alreadyRequestedCapitalPkr: alreadyRequested,
+  };
+}
+
+/**
+ * Computes final settlement payout at the end of the 2-month notice period.
+ * Capital remains strictly subject to actual farm profit/loss accrued during the notice window
+ * until settlement completes.
+ */
+export function calculateCapitalExitSettlement(
+  requestedCapitalPkr: number,
+  netPnLAdjustmentDuringNoticePkr: number = 0
+): {
+  requestedCapitalPkr: number;
+  netPnLAdjustmentDuringNoticePkr: number;
+  finalSettlementPkr: number;
+} {
+  const principal = Math.max(0, Math.round(Number(requestedCapitalPkr) || 0));
+  const adjustment = Math.round(Number(netPnLAdjustmentDuringNoticePkr) || 0);
+  const finalSettlementPkr = Math.max(0, principal + adjustment);
+
+  return {
+    requestedCapitalPkr: principal,
+    netPnLAdjustmentDuringNoticePkr: adjustment,
+    finalSettlementPkr,
+  };
+}
+
+// ---------------- 6. PART 2: ADMIN DAILY / PERIODIC FARM RECORD & COLLECTION DISTRIBUTION ----------------
+
+export interface DailyFarmRecordCalculation {
+  aliveHensCount: number;
+  naturalMortalityCount: number;
+  eggsProduced: number;
+  eggsSold: number;
+  eggMarketPricePkr: number;
+  otherFarmIncomePkr: number;
+  eggSalesRevenuePkr: number;
+  grossRevenuePkr: number;
+  feedCostPkr: number;
+  medicineVaccineCostPkr: number;
+  staffSalariesPkr: number;
+  otherFarmExpensesPkr: number;
+  totalExpensesPkr: number;
+  netProfitOrLossPkr: number;
+  outcome: 'profit' | 'loss' | 'breakeven';
+  mudaribSharePkr: number; // 50% Pak Hen Farm (Mudarib) on Net Profit > 0; strictly Rs. 0 on Loss/Break-even
+  investorPoolSharePkr: number; // 50% Investor Pool on Net Profit > 0; Rs. 0 on Loss/Break-even
+  investorProfitPerAliveHenPkr: number;
+  eggsProducedPerAliveHen: number;
+}
+
+/**
+ * Automatically computes Gross Revenue, Total Expenses, Net Profit/Loss, and 50/50 Mudarabah Shares
+ * from Admin's actual daily/periodic farm figures:
+ *   Gross Revenue = (Eggs Sold * Actual Egg Market Price) + Other Farm Income
+ *   Total Expenses = Feed + Medicine/Vaccines + Staff Salaries + Other Farm Expenses
+ *   Net Profit/Loss = Gross Revenue - Total Expenses
+ *   If Net Profit > 0 -> 50% Mudarib / 50% Investor Pool
+ *   If Net Loss <= 0  -> Rs. 0 Mudarib share & fee, Rs. 0 profit pool (loss handled per Reserve-first Mudarabah rules)
+ */
+export function calculateDailyFarmRecordFinancials(
+  input: Pick<
+    DailyFarmRecordInput,
+    | 'aliveHensCount'
+    | 'naturalMortalityCount'
+    | 'eggsProduced'
+    | 'eggsSold'
+    | 'eggMarketPricePkr'
+    | 'otherFarmIncomePkr'
+    | 'feedCostPkr'
+    | 'medicineVaccineCostPkr'
+    | 'staffSalariesPkr'
+    | 'otherFarmExpensesPkr'
+  >
+): DailyFarmRecordCalculation {
+  const aliveHensCount = Math.max(0, Math.floor(Number(input.aliveHensCount) || 0));
+  const naturalMortalityCount = Math.max(0, Math.floor(Number(input.naturalMortalityCount) || 0));
+  const eggsProduced = Math.max(0, Math.floor(Number(input.eggsProduced) || 0));
+  const eggsSold = Math.max(0, Math.floor(Number(input.eggsSold) || 0));
+  const eggMarketPricePkr = Math.max(0, Number(input.eggMarketPricePkr) || 0);
+  const otherFarmIncomePkr = Math.max(0, Number(input.otherFarmIncomePkr) || 0);
+
+  const feedCostPkr = Math.max(0, Number(input.feedCostPkr) || 0);
+  const medicineVaccineCostPkr = Math.max(0, Number(input.medicineVaccineCostPkr) || 0);
+  const staffSalariesPkr = Math.max(0, Number(input.staffSalariesPkr) || 0);
+  const otherFarmExpensesPkr = Math.max(0, Number(input.otherFarmExpensesPkr) || 0);
+
+  const eggSalesRevenuePkr = Math.round(eggsSold * eggMarketPricePkr * 100) / 100;
+  const grossRevenuePkr = Math.round((eggSalesRevenuePkr + otherFarmIncomePkr) * 100) / 100;
+  const totalExpensesPkr =
+    Math.round(
+      (feedCostPkr + medicineVaccineCostPkr + staffSalariesPkr + otherFarmExpensesPkr) * 100
+    ) / 100;
+
+  const netProfitOrLossPkr = Math.round((grossRevenuePkr - totalExpensesPkr) * 100) / 100;
+  const outcome: 'profit' | 'loss' | 'breakeven' =
+    netProfitOrLossPkr > 0 ? 'profit' : netProfitOrLossPkr < 0 ? 'loss' : 'breakeven';
+
+  let mudaribSharePkr = 0;
+  let investorPoolSharePkr = 0;
+  if (netProfitOrLossPkr > 0) {
+    mudaribSharePkr = Math.round(netProfitOrLossPkr * MUDARIB_PROFIT_SHARE_RATIO);
+    investorPoolSharePkr = Math.round(netProfitOrLossPkr - mudaribSharePkr);
+  }
+
+  const investorProfitPerAliveHenPkr =
+    aliveHensCount > 0 && investorPoolSharePkr > 0
+      ? Math.round((investorPoolSharePkr / aliveHensCount) * 100) / 100
+      : 0;
+
+  const eggsProducedPerAliveHen =
+    aliveHensCount > 0 && eggsProduced > 0
+      ? Math.round((eggsProduced / aliveHensCount) * 100) / 100
+      : 0;
+
+  return {
+    aliveHensCount,
+    naturalMortalityCount,
+    eggsProduced,
+    eggsSold,
+    eggMarketPricePkr,
+    otherFarmIncomePkr,
+    eggSalesRevenuePkr,
+    grossRevenuePkr,
+    feedCostPkr,
+    medicineVaccineCostPkr,
+    staffSalariesPkr,
+    otherFarmExpensesPkr,
+    totalExpensesPkr,
+    netProfitOrLossPkr,
+    outcome,
+    mudaribSharePkr,
+    investorPoolSharePkr,
+    investorProfitPerAliveHenPkr,
+    eggsProducedPerAliveHen,
+  };
+}
+
+export interface UserDailyMudarabahCollectionResult {
+  hasFarmRecord: boolean;
+  farmOutcome: 'profit' | 'loss' | 'breakeven' | 'pending';
+  userEligibleHens: number;
+  farmAliveHens: number;
+  userFlockShareRatio: number; // 0..1
+  eggsShare: number; // User's proportional actual eggs produced
+  finalWalletCreditPkr: number; // User's proportional share of 50% Investor Pool (>0 only on Net Profit days; 0 on loss/break-even/pending)
+  proportionalFarmLossPkr: number; // Transparent reporting of user's share of farm loss on loss days
+  farmRecordId?: string;
+  farmRecordDate?: string;
+  farmEggMarketPricePkr?: number;
+  farmNetProfitOrLossPkr?: number;
+  farmInvestorPoolSharePkr?: number;
+}
+
+/**
+ * Computes an investor's daily egg & profit share strictly from the latest Admin-recorded
+ * actual DailyFarmRecord (50/50 Mudarabah — NEVER a fixed Rs. 30/egg guaranteed payout):
+ * - If no farm record exists yet: returns Rs. 0 (`hasFarmRecord: false`, `farmOutcome: 'pending'`).
+ * - If farm Net Profit > 0: investor receives proportional share of the 50% Investor Pool
+ *   based on `userEligibleHens / max(farmAliveHens, userEligibleHens)`.
+ * - If farm Net Loss <= 0: investor wallet credit is Rs. 0 (never credits fake guaranteed income on a loss day),
+ *   and reports transparent proportional loss share.
+ */
+export function calculateUserDailyCollectionFromFarmRecord(
+  userEligibleHens: number,
+  latestRecord: DailyFarmRecord | null | undefined
+): UserDailyMudarabahCollectionResult {
+  const cleanUserHens = Math.max(0, Math.floor(Number(userEligibleHens) || 0));
+
+  if (!latestRecord || !latestRecord.id) {
+    return {
+      hasFarmRecord: false,
+      farmOutcome: 'pending',
+      userEligibleHens: cleanUserHens,
+      farmAliveHens: 0,
+      userFlockShareRatio: 0,
+      eggsShare: 0,
+      finalWalletCreditPkr: 0,
+      proportionalFarmLossPkr: 0,
+    };
+  }
+
+  const recordAliveHens = Math.max(0, Math.floor(Number(latestRecord.aliveHensCount) || 0));
+  const effectiveAliveHens = Math.max(recordAliveHens, cleanUserHens);
+
+  if (cleanUserHens <= 0 || effectiveAliveHens <= 0) {
+    return {
+      hasFarmRecord: true,
+      farmOutcome: latestRecord.outcome,
+      userEligibleHens: cleanUserHens,
+      farmAliveHens: recordAliveHens,
+      userFlockShareRatio: 0,
+      eggsShare: 0,
+      finalWalletCreditPkr: 0,
+      proportionalFarmLossPkr: 0,
+      farmRecordId: latestRecord.id,
+      farmRecordDate: latestRecord.recordDate,
+      farmEggMarketPricePkr: latestRecord.eggMarketPricePkr,
+      farmNetProfitOrLossPkr: latestRecord.netProfitOrLossPkr,
+      farmInvestorPoolSharePkr: latestRecord.investorPoolSharePkr,
+    };
+  }
+
+  const shareRatio = Math.min(1, cleanUserHens / effectiveAliveHens);
+  const eggsProduced = Math.max(0, Math.floor(Number(latestRecord.eggsProduced) || 0));
+  const eggsShare = Math.round(eggsProduced * shareRatio);
+
+  if (latestRecord.netProfitOrLossPkr > 0 && latestRecord.investorPoolSharePkr > 0) {
+    const rawCredit = Math.round(latestRecord.investorPoolSharePkr * shareRatio);
+    const finalWalletCreditPkr = Math.min(latestRecord.investorPoolSharePkr, Math.max(0, rawCredit));
+    return {
+      hasFarmRecord: true,
+      farmOutcome: 'profit',
+      userEligibleHens: cleanUserHens,
+      farmAliveHens: recordAliveHens,
+      userFlockShareRatio: Math.round(shareRatio * 1000000) / 1000000,
+      eggsShare,
+      finalWalletCreditPkr,
+      proportionalFarmLossPkr: 0,
+      farmRecordId: latestRecord.id,
+      farmRecordDate: latestRecord.recordDate,
+      farmEggMarketPricePkr: latestRecord.eggMarketPricePkr,
+      farmNetProfitOrLossPkr: latestRecord.netProfitOrLossPkr,
+      farmInvestorPoolSharePkr: latestRecord.investorPoolSharePkr,
+    };
+  }
+
+  const grossLoss = latestRecord.netProfitOrLossPkr < 0 ? Math.abs(latestRecord.netProfitOrLossPkr) : 0;
+  const proportionalFarmLossPkr = grossLoss > 0 ? Math.round(grossLoss * shareRatio) : 0;
+
+  return {
+    hasFarmRecord: true,
+    farmOutcome: latestRecord.outcome,
+    userEligibleHens: cleanUserHens,
+    farmAliveHens: recordAliveHens,
+    userFlockShareRatio: Math.round(shareRatio * 1000000) / 1000000,
+    eggsShare,
+    finalWalletCreditPkr: 0,
+    proportionalFarmLossPkr,
+    farmRecordId: latestRecord.id,
+    farmRecordDate: latestRecord.recordDate,
+    farmEggMarketPricePkr: latestRecord.eggMarketPricePkr,
+    farmNetProfitOrLossPkr: latestRecord.netProfitOrLossPkr,
+    farmInvestorPoolSharePkr: 0,
+  };
+}
+
+// ---------------- PART 3: MUDARABAH AGREEMENT & USER / ADMIN TRANSPARENCY LEDGER ----------------
+
+export function hasAcceptedCurrentMudarabahAgreement(
+  user: Pick<UserAccount, 'mudarabahAgreementAcceptedAt' | 'mudarabahAgreementVersion'> | null | undefined,
+  requiredVersion: string = MUDARABAH_AGREEMENT_VERSION
+): boolean {
+  if (!user) return false;
+  return (
+    Boolean(user.mudarabahAgreementAcceptedAt) &&
+    user.mudarabahAgreementVersion === requiredVersion
+  );
+}
+
+export type UnifiedTransactionKind =
+  | 'package_order'
+  | 'daily_collection'
+  | 'mudarabah_period'
+  | 'withdrawal'
+  | 'capital_exit';
+
+export interface UserUnifiedTransaction {
+  id: string;
+  kind: UnifiedTransactionKind;
+  timestamp: string;
+  titleEn: string;
+  titleUr: string;
+  subtitleEn: string;
+  subtitleUr: string;
+  amountPkr: number; // positive = inflow/profit/capital, negative = outflow/loss/withdrawal
+  status: string;
+}
+
+export interface UserMudarabahPeriodEntry {
+  periodId: string;
+  periodLabel: string;
+  settledAt: string;
+  outcome: 'profit' | 'loss' | 'breakeven';
+  capitalPkr: number;
+  activeDays: number;
+  sharePercent: number;
+  netWalletChangePkr: number;
+  netCapitalLossPkr: number;
+  mudaribNegligenceRecorded?: boolean;
+}
+
+export interface UserTransparencySummary {
+  activeHens: number;
+  activeCapitalPkr: number;
+  totalHistoricalCapitalPkr: number;
+  capitalLossAdjustmentsPkr: number;
+  netEffectiveCapitalPkr: number;
+  activeDurationDays: number;
+  capitalDaysWeight: number;
+  estimatedPoolSharePercent: number;
+  walletBalancePkr: number;
+  totalDailyCollectionsProfitPkr: number;
+  totalMudarabahPeriodProfitPkr: number;
+  totalMudarabahPeriodLossPkr: number;
+  pendingWithdrawalsCount: number;
+  pendingWithdrawalsPkr: number;
+  paidWithdrawalsPkr: number;
+  pendingCapitalExitsCount: number;
+  pendingCapitalExitsPkr: number;
+  settledCapitalExitsPkr: number;
+  agreementAccepted: boolean;
+  agreementAcceptedAt?: string;
+  agreementVersion?: string;
+  userPeriodHistory: UserMudarabahPeriodEntry[];
+  unifiedTransactions: UserUnifiedTransaction[];
+}
+
+/**
+ * Builds a complete, read-only User Transparency Ledger summary strictly preserving
+ * all legacy packages, collections, orders, withdrawals, Mudarabah periods, and capital exits.
+ */
+export function buildUserTransparencySummary(
+  user: UserAccount,
+  data: {
+    collections?: EggCollectionRecord[];
+    withdrawals?: WithdrawalRequest[];
+    orders?: HenOrder[];
+    mudarabahPeriods?: MudarabahPeriodRecord[];
+    capitalExits?: CapitalExitRequest[];
+    latestFarmRecord?: DailyFarmRecord | null;
+    totalFarmAliveHens?: number;
+  },
+  now: Date = new Date()
+): UserTransparencySummary {
+  const collections = data.collections || [];
+  const withdrawals = data.withdrawals || [];
+  const orders = data.orders || [];
+  const mudarabahPeriods = data.mudarabahPeriods || [];
+  const capitalExits = data.capitalExits || [];
+
+  const allPackages = user.packages || [];
+  const activePackages = allPackages.filter((pkg) => isPackageActive(pkg, now));
+  const activeHensFromPkgs = activePackages.reduce(
+    (sum, pkg) => sum + (Number.isFinite(Number(pkg.hens)) ? Math.max(0, Number(pkg.hens)) : 0),
+    0
+  );
+  const activeHens =
+    allPackages.length > 0 ? activeHensFromPkgs : Math.max(0, Number(user.activeHens) || 0);
+
+  const activeCapitalFromPkgs = activePackages.reduce((sum, pkg) => {
+    const price = Number(pkg.purchasePrice);
+    const hens = Number(pkg.hens) || 0;
+    return sum + (Number.isFinite(price) && price > 0 ? price : hens * 1000);
+  }, 0);
+  const activeCapitalPkr =
+    activeCapitalFromPkgs > 0 ? activeCapitalFromPkgs : activeHens * 1000;
+
+  const totalHistoricalCapitalPkr =
+    allPackages.length > 0
+      ? allPackages.reduce((sum, pkg) => {
+          const price = Number(pkg.purchasePrice);
+          const hens = Number(pkg.hens) || 0;
+          return sum + (Number.isFinite(price) && price > 0 ? price : hens * 1000);
+        }, 0)
+      : activeCapitalPkr;
+
+  const capitalLossAdjustmentsPkr = Math.max(0, Number(user.capitalLossAdjustmentsTotal) || 0);
+  const netEffectiveCapitalPkr = Math.max(0, activeCapitalPkr - capitalLossAdjustmentsPkr);
+
+  // Active duration & capital-days weightage (strictly from package activation date, never accountCreatedAt)
+  let maxActiveDurationDays = 0;
+  let capitalDaysWeight = 0;
+  const nowMs = now.getTime();
+  for (const pkg of activePackages) {
+    const startIso = getPackageActivationTimestamp(pkg);
+    const startMs = startIso ? new Date(startIso).getTime() : NaN;
+    if (Number.isFinite(startMs) && startMs <= nowMs) {
+      const days = Math.max(1, Math.floor((nowMs - startMs) / MS_PER_DAY) + 1);
+      if (days > maxActiveDurationDays) maxActiveDurationDays = days;
+      const pkgCap =
+        Number.isFinite(Number(pkg.purchasePrice)) && Number(pkg.purchasePrice) > 0
+          ? Number(pkg.purchasePrice)
+          : (Number(pkg.hens) || 0) * 1000;
+      capitalDaysWeight += pkgCap * days;
+    }
+  }
+  if (activePackages.length === 0 && activeHens > 0) {
+    maxActiveDurationDays = 1;
+    capitalDaysWeight = activeCapitalPkr;
+  }
+
+  // Extract user's historical Mudarabah period allocations
+  const userPeriodHistory: UserMudarabahPeriodEntry[] = [];
+  let totalMudarabahPeriodProfitPkr = 0;
+  let totalMudarabahPeriodLossPkr = 0;
+
+  for (const period of mudarabahPeriods) {
+    const alloc = (period.allocations || []).find((a) => a.userId === user.id);
+    if (!alloc) continue;
+    const profit = Math.max(0, Number(alloc.profitCreditPkr) || 0);
+    const loss = Math.max(0, Number(alloc.capitalLossDeductionPkr) || 0);
+    totalMudarabahPeriodProfitPkr += profit;
+    totalMudarabahPeriodLossPkr += loss;
+    userPeriodHistory.push({
+      periodId: period.id,
+      periodLabel: period.periodLabel,
+      settledAt: period.settledAt || period.periodEnd,
+      outcome: period.outcome,
+      capitalPkr: Number(alloc.activeCapitalPkr) || 0,
+      activeDays: Number(alloc.activeDaysInPeriod) || 0,
+      sharePercent: Math.round((Number(alloc.shareRatio) || 0) * 10000) / 100,
+      netWalletChangePkr: profit,
+      netCapitalLossPkr: loss,
+      mudaribNegligenceRecorded: period.mudaribNegligenceRecorded,
+    });
+  }
+
+  // Estimated current pool share % (from latest DailyFarmRecord alive hens or totalFarmAliveHens, fallback to latest period)
+  const farmAliveBasis = Math.max(
+    Number(data.latestFarmRecord?.aliveHensCount) || 0,
+    Number(data.totalFarmAliveHens) || 0,
+    activeHens
+  );
+  let estimatedPoolSharePercent = 0;
+  if (activeHens > 0 && farmAliveBasis > 0) {
+    estimatedPoolSharePercent = Math.round((activeHens / farmAliveBasis) * 10000) / 100;
+  } else if (userPeriodHistory.length > 0) {
+    estimatedPoolSharePercent = userPeriodHistory[0].sharePercent;
+  }
+
+  const totalDailyCollectionsProfitPkr = collections.reduce(
+    (sum, c) => sum + (Number(c.cashEarned) || 0),
+    0
+  );
+
+  const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
+  const paidWithdrawals = withdrawals.filter((w) => w.status === 'paid');
+  const pendingWithdrawalsPkr = pendingWithdrawals.reduce(
+    (sum, w) => sum + (Number(w.amount) || 0),
+    0
+  );
+  const paidWithdrawalsPkr = paidWithdrawals.reduce(
+    (sum, w) => sum + (Number(w.amount) || 0),
+    0
+  );
+
+  const pendingExits = capitalExits.filter((e) => e.status === 'notice_active');
+  const settledExits = capitalExits.filter((e) => e.status === 'settled');
+  const pendingCapitalExitsPkr = pendingExits.reduce(
+    (sum, e) => sum + (Number(e.requestedCapitalPkr) || 0),
+    0
+  );
+  const settledCapitalExitsPkr = settledExits.reduce(
+    (sum, e) => sum + (Number(e.finalSettlementPkr ?? e.requestedCapitalPkr) || 0),
+    0
+  );
+
+  // Build unified chronological transaction ledger (zero legacy data dropped)
+  const unifiedTransactions: UserUnifiedTransaction[] = [];
+
+  for (const ord of orders) {
+    unifiedTransactions.push({
+      id: `ord-${ord.id}`,
+      kind: 'package_order',
+      timestamp: ord.reviewedAt || ord.submittedAt,
+      titleEn: `Flock Capital Purchase (${ord.hensCount} Hens)`,
+      titleUr: `فلاک سرمایہ کاری (${ord.hensCount} مرغیاں)`,
+      subtitleEn: `TID: ${ord.tid} • ${ord.shedId || 'Assigned Shed'}`,
+      subtitleUr: `TID: ${ord.tid} • ${ord.shedId || 'مختص شیڈ'}`,
+      amountPkr: Number(ord.amount) || 0,
+      status: ord.status,
+    });
+  }
+
+  for (const col of collections) {
+    const isMudarabahActual = col.mudarabahBasis === 'actual_farm_record';
+    unifiedTransactions.push({
+      id: `col-${col.id}`,
+      kind: 'daily_collection',
+      timestamp: col.timestamp,
+      titleEn: isMudarabahActual
+        ? `Daily Farm Share (${col.eggsCollected} Eggs • ${col.dailyFarmRecordDate || col.date})`
+        : `Daily Egg Collection (${col.eggsCollected} Eggs)`,
+      titleUr: isMudarabahActual
+        ? `یومیہ فارم حصہ (${col.eggsCollected} انڈے • ${col.dailyFarmRecordDate || col.date})`
+        : `یومیہ انڈوں کی وصولی (${col.eggsCollected} انڈے)`,
+      subtitleEn: isMudarabahActual
+        ? `50/50 Mudarabah • Outcome: ${(col.farmOutcome || 'profit').toUpperCase()}`
+        : `${col.hensCount} Hens • Historical Collection`,
+      subtitleUr: isMudarabahActual
+        ? `50/50 مضاربہ • نتیجہ: ${(col.farmOutcome || 'profit').toUpperCase()}`
+        : `${col.hensCount} مرغیاں • سابقہ ریکارڈ`,
+      amountPkr: Number(col.cashEarned) || 0,
+      status: col.farmOutcome === 'loss' ? 'loss_day' : 'credited',
+    });
+  }
+
+  for (const p of userPeriodHistory) {
+    const netDelta = p.netWalletChangePkr > 0 ? p.netWalletChangePkr : -p.netCapitalLossPkr;
+    unifiedTransactions.push({
+      id: `mud-${p.periodId}`,
+      kind: 'mudarabah_period',
+      timestamp: p.settledAt,
+      titleEn: `50/50 Mudarabah Settlement: ${p.periodLabel}`,
+      titleUr: `50/50 مضاربہ سیٹلمنٹ: ${p.periodLabel}`,
+      subtitleEn: `Weightage: ${p.sharePercent}% (${p.activeDays}d) • Outcome: ${p.outcome.toUpperCase()}`,
+      subtitleUr: `حصہ: ${p.sharePercent}% (${p.activeDays} دن) • نتیجہ: ${p.outcome.toUpperCase()}`,
+      amountPkr: netDelta,
+      status: p.outcome,
+    });
+  }
+
+  for (const w of withdrawals) {
+    unifiedTransactions.push({
+      id: `wd-${w.id}`,
+      kind: 'withdrawal',
+      timestamp: w.processedAt || w.requestedAt,
+      titleEn: `Profit Withdrawal Payout`,
+      titleUr: `منافع نکلوائی ادائیگی`,
+      subtitleEn: `Account: ${w.easypaisaNumber} • ${w.easypaisaTitle}`,
+      subtitleUr: `اکاؤنٹ: ${w.easypaisaNumber} • ${w.easypaisaTitle}`,
+      amountPkr: -(Number(w.amount) || 0),
+      status: w.status,
+    });
+  }
+
+  for (const ex of capitalExits) {
+    unifiedTransactions.push({
+      id: `exit-${ex.id}`,
+      kind: 'capital_exit',
+      timestamp: ex.settledAt || ex.requestedAt,
+      titleEn: `2-Month Capital Exit Notice`,
+      titleUr: `2 ماہ کا سرمایہ واپسی نوٹس`,
+      subtitleEn: `Notice Ends: ${(ex.noticeEndsAt || '').slice(0, 10)} • ${ex.payoutGateway}`,
+      subtitleUr: `تکمیل تاریخ: ${(ex.noticeEndsAt || '').slice(0, 10)} • ${ex.payoutGateway}`,
+      amountPkr: -(Number(ex.finalSettlementPkr ?? ex.requestedCapitalPkr) || 0),
+      status: ex.status,
+    });
+  }
+
+  unifiedTransactions.sort(
+    (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
+  );
+
+  return {
+    activeHens,
+    activeCapitalPkr,
+    totalHistoricalCapitalPkr,
+    capitalLossAdjustmentsPkr,
+    netEffectiveCapitalPkr,
+    activeDurationDays: maxActiveDurationDays,
+    capitalDaysWeight,
+    estimatedPoolSharePercent,
+    walletBalancePkr: Number(user.walletBalance) || 0,
+    totalDailyCollectionsProfitPkr,
+    totalMudarabahPeriodProfitPkr,
+    totalMudarabahPeriodLossPkr,
+    pendingWithdrawalsCount: pendingWithdrawals.length,
+    pendingWithdrawalsPkr,
+    paidWithdrawalsPkr,
+    pendingCapitalExitsCount: pendingExits.length,
+    pendingCapitalExitsPkr,
+    settledCapitalExitsPkr,
+    agreementAccepted: hasAcceptedCurrentMudarabahAgreement(user),
+    agreementAcceptedAt: user.mudarabahAgreementAcceptedAt,
+    agreementVersion: user.mudarabahAgreementVersion,
+    userPeriodHistory,
+    unifiedTransactions,
+  };
+}
+
+export interface AdminInvestorLedgerRow {
+  userId: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  status: string;
+  activeHens: number;
+  activeCapitalPkr: number;
+  poolSharePercent: number;
+  walletBalancePkr: number;
+  totalPaidWithdrawalsPkr: number;
+  pendingWithdrawalsPkr: number;
+  capitalLossAdjustmentsPkr: number;
+  agreementAccepted: boolean;
+  agreementAcceptedAt?: string;
+  lockedPayoutAccount?: string;
+  packagesCount: number;
+  createdAt: string;
+}
+
+export interface AdminTransparencySummary {
+  totalUsersCount: number;
+  activeInvestorsCount: number;
+  totalActiveHens: number;
+  totalInvestorPoolCapitalPkr: number;
+  totalWalletLiabilitiesPkr: number;
+  profitReserveBalancePkr: number;
+  agreementAcceptedCount: number;
+  farmProductionSummary: {
+    recordsCount: number;
+    latestRecordDate?: string;
+    latestAliveHens: number;
+    totalNaturalMortality: number;
+    totalEggsProduced: number;
+    totalEggsSold: number;
+    totalGrossRevenuePkr: number;
+    totalFeedCostPkr: number;
+    totalMedicineCostPkr: number;
+    totalSalariesPkr: number;
+    totalOtherExpensesPkr: number;
+    totalExpensesPkr: number;
+    cumulativeNetProfitOrLossPkr: number;
+    totalMudaribSharePkr: number;
+    totalInvestorPoolSharePkr: number;
+  };
+  payoutAndSettlementSummary: {
+    approvedDepositsCount: number;
+    approvedDepositsPkr: number;
+    pendingOrdersCount: number;
+    pendingOrdersPkr: number;
+    pendingWithdrawalsCount: number;
+    pendingWithdrawalsPkr: number;
+    paidWithdrawalsCount: number;
+    paidWithdrawalsPkr: number;
+    activeCapitalExitsCount: number;
+    activeCapitalExitsPkr: number;
+    settledCapitalExitsCount: number;
+    settledCapitalExitsPkr: number;
+    settledMudarabahPeriodsCount: number;
+  };
+  investorLedger: AdminInvestorLedgerRow[];
+}
+
+/**
+ * Builds the Admin Transparency Ledger aggregating total investor pool, per-investor records,
+ * farm production/expense summaries, payout approvals, and final settlements while strictly
+ * preserving all legacy user accounts and historical records.
+ */
+export function buildAdminTransparencySummary(
+  data: {
+    users: UserAccount[];
+    dailyFarmRecords?: DailyFarmRecord[];
+    mudarabahPeriods?: MudarabahPeriodRecord[];
+    withdrawals?: WithdrawalRequest[];
+    orders?: HenOrder[];
+    capitalExits?: CapitalExitRequest[];
+    reserve?: MudarabahReserveState | null;
+  },
+  now: Date = new Date()
+): AdminTransparencySummary {
+  const investorsOnly = (data.users || []).filter((u) => u.role === 'user');
+  const dailyRecords = data.dailyFarmRecords || [];
+  const periods = data.mudarabahPeriods || [];
+  const withdrawals = data.withdrawals || [];
+  const orders = data.orders || [];
+  const exits = data.capitalExits || [];
+
+  // Map withdrawals per user for O(n) lookup
+  const paidByUser = new Map<string, number>();
+  const pendingByUser = new Map<string, number>();
+  let pendingWithdrawalsCount = 0;
+  let pendingWithdrawalsPkr = 0;
+  let paidWithdrawalsCount = 0;
+  let paidWithdrawalsPkr = 0;
+
+  for (const w of withdrawals) {
+    const amt = Number(w.amount) || 0;
+    if (w.status === 'paid') {
+      paidWithdrawalsCount += 1;
+      paidWithdrawalsPkr += amt;
+      paidByUser.set(w.userId, (paidByUser.get(w.userId) || 0) + amt);
+    } else if (w.status === 'pending') {
+      pendingWithdrawalsCount += 1;
+      pendingWithdrawalsPkr += amt;
+      pendingByUser.set(w.userId, (pendingByUser.get(w.userId) || 0) + amt);
+    }
+  }
+
+  let approvedDepositsCount = 0;
+  let approvedDepositsPkr = 0;
+  let pendingOrdersCount = 0;
+  let pendingOrdersPkr = 0;
+  for (const o of orders) {
+    const amt = Number(o.amount) || 0;
+    if (o.status === 'approved') {
+      approvedDepositsCount += 1;
+      approvedDepositsPkr += amt;
+    } else if (o.status === 'pending') {
+      pendingOrdersCount += 1;
+      pendingOrdersPkr += amt;
+    }
+  }
+
+  let activeCapitalExitsCount = 0;
+  let activeCapitalExitsPkr = 0;
+  let settledCapitalExitsCount = 0;
+  let settledCapitalExitsPkr = 0;
+  for (const ex of exits) {
+    if (ex.status === 'notice_active') {
+      activeCapitalExitsCount += 1;
+      activeCapitalExitsPkr += Number(ex.requestedCapitalPkr) || 0;
+    } else if (ex.status === 'settled') {
+      settledCapitalExitsCount += 1;
+      settledCapitalExitsPkr += Number(ex.finalSettlementPkr ?? ex.requestedCapitalPkr) || 0;
+    }
+  }
+
+  // First pass over users: compute active hens & active capital for pool denominator
+  let totalActiveHens = 0;
+  let totalInvestorPoolCapitalPkr = 0;
+  let totalWalletLiabilitiesPkr = 0;
+  let activeInvestorsCount = 0;
+  let agreementAcceptedCount = 0;
+
+  const preRows = investorsOnly.map((u) => {
+    const pkgs = u.packages || [];
+    const activePkgs = pkgs.filter((p) => isPackageActive(p, now));
+    const activeHensFromPkgs = activePkgs.reduce(
+      (sum, p) => sum + (Number.isFinite(Number(p.hens)) ? Math.max(0, Number(p.hens)) : 0),
+      0
+    );
+    const activeHens =
+      pkgs.length > 0 ? activeHensFromPkgs : Math.max(0, Number(u.activeHens) || 0);
+    const activeCapitalFromPkgs = activePkgs.reduce((sum, p) => {
+      const price = Number(p.purchasePrice);
+      const hens = Number(p.hens) || 0;
+      return sum + (Number.isFinite(price) && price > 0 ? price : hens * 1000);
+    }, 0);
+    const activeCapitalPkr =
+      activeCapitalFromPkgs > 0 ? activeCapitalFromPkgs : activeHens * 1000;
+    const accepted = hasAcceptedCurrentMudarabahAgreement(u);
+
+    if (activeCapitalPkr > 0 || activeHens > 0) activeInvestorsCount += 1;
+    if (accepted) agreementAcceptedCount += 1;
+    totalActiveHens += activeHens;
+    totalInvestorPoolCapitalPkr += activeCapitalPkr;
+    totalWalletLiabilitiesPkr += Number(u.walletBalance) || 0;
+
+    return {
+      user: u,
+      activeHens,
+      activeCapitalPkr,
+      accepted,
+    };
+  });
+
+  const investorLedger: AdminInvestorLedgerRow[] = preRows
+    .map(({ user: u, activeHens, activeCapitalPkr, accepted }) => {
+      const sharePct =
+        totalInvestorPoolCapitalPkr > 0 && activeCapitalPkr > 0
+          ? Math.round((activeCapitalPkr / totalInvestorPoolCapitalPkr) * 10000) / 100
+          : 0;
+      return {
+        userId: u.id,
+        fullName: u.fullName || u.email,
+        email: u.email,
+        phone: u.phone || '',
+        status: u.status || 'active',
+        activeHens,
+        activeCapitalPkr,
+        poolSharePercent: sharePct,
+        walletBalancePkr: Number(u.walletBalance) || 0,
+        totalPaidWithdrawalsPkr: paidByUser.get(u.id) || 0,
+        pendingWithdrawalsPkr: pendingByUser.get(u.id) || 0,
+        capitalLossAdjustmentsPkr: Math.max(0, Number(u.capitalLossAdjustmentsTotal) || 0),
+        agreementAccepted: accepted,
+        agreementAcceptedAt: u.mudarabahAgreementAcceptedAt,
+        lockedPayoutAccount: u.lockedPayoutAccountNumber || u.paymentAccountNumber || u.easypaisaNumber || undefined,
+        packagesCount: (u.packages || []).length,
+        createdAt: u.createdAt,
+      };
+    })
+    .sort((a, b) => b.activeCapitalPkr - a.activeCapitalPkr || b.walletBalancePkr - a.walletBalancePkr);
+
+  // Aggregate Farm Production & Expense Summary across dailyFarmRecords
+  const sortedDaily = [...dailyRecords].sort(
+    (a, b) => new Date(b.recordedAt || b.recordDate).getTime() - new Date(a.recordedAt || a.recordDate).getTime()
+  );
+  const latestDaily = sortedDaily[0];
+
+  const farmProductionSummary = dailyRecords.reduce(
+    (acc, r) => {
+      acc.totalNaturalMortality += Number(r.naturalMortalityCount) || 0;
+      acc.totalEggsProduced += Number(r.eggsProduced) || 0;
+      acc.totalEggsSold += Number(r.eggsSold) || 0;
+      acc.totalGrossRevenuePkr += Number(r.grossRevenuePkr) || 0;
+      acc.totalFeedCostPkr += Number(r.feedCostPkr) || 0;
+      acc.totalMedicineCostPkr += Number(r.medicineVaccineCostPkr) || 0;
+      acc.totalSalariesPkr += Number(r.staffSalariesPkr) || 0;
+      acc.totalOtherExpensesPkr += Number(r.otherFarmExpensesPkr) || 0;
+      acc.totalExpensesPkr += Number(r.totalExpensesPkr) || 0;
+      acc.cumulativeNetProfitOrLossPkr += Number(r.netProfitOrLossPkr) || 0;
+      acc.totalMudaribSharePkr += Number(r.mudaribSharePkr) || 0;
+      acc.totalInvestorPoolSharePkr += Number(r.investorPoolSharePkr) || 0;
+      return acc;
+    },
+    {
+      recordsCount: dailyRecords.length,
+      latestRecordDate: latestDaily?.recordDate,
+      latestAliveHens: latestDaily?.aliveHensCount ?? totalActiveHens,
+      totalNaturalMortality: 0,
+      totalEggsProduced: 0,
+      totalEggsSold: 0,
+      totalGrossRevenuePkr: 0,
+      totalFeedCostPkr: 0,
+      totalMedicineCostPkr: 0,
+      totalSalariesPkr: 0,
+      totalOtherExpensesPkr: 0,
+      totalExpensesPkr: 0,
+      cumulativeNetProfitOrLossPkr: 0,
+      totalMudaribSharePkr: 0,
+      totalInvestorPoolSharePkr: 0,
+    }
+  );
+
+  return {
+    totalUsersCount: investorsOnly.length,
+    activeInvestorsCount,
+    totalActiveHens,
+    totalInvestorPoolCapitalPkr,
+    totalWalletLiabilitiesPkr,
+    profitReserveBalancePkr: Number(data.reserve?.balancePkr) || 0,
+    agreementAcceptedCount,
+    farmProductionSummary,
+    payoutAndSettlementSummary: {
+      approvedDepositsCount,
+      approvedDepositsPkr,
+      pendingOrdersCount,
+      pendingOrdersPkr,
+      pendingWithdrawalsCount,
+      pendingWithdrawalsPkr,
+      paidWithdrawalsCount,
+      paidWithdrawalsPkr,
+      activeCapitalExitsCount,
+      activeCapitalExitsPkr,
+      settledCapitalExitsCount,
+      settledCapitalExitsPkr,
+      settledMudarabahPeriodsCount: periods.length,
+    },
+    investorLedger,
+  };
+}
+
+

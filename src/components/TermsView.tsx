@@ -1,13 +1,17 @@
 import React from 'react';
-import { OFFICIAL_INFO, MIN_WITHDRAWAL_PKR, MAX_WITHDRAWAL_PKR, MIN_WITHDRAWAL_EGGS, MAX_WITHDRAWAL_EGGS, EGG_PRICE_PKR, PACKAGE_VALIDITY_DAYS } from '../utils/farmRules';
+import { UserAccount } from '../types/farm';
+import { OFFICIAL_INFO, MIN_WITHDRAWAL_PKR, MAX_WITHDRAWAL_PKR, MIN_WITHDRAWAL_EGGS, MAX_WITHDRAWAL_EGGS, PACKAGE_VALIDITY_DAYS } from '../utils/farmRules';
 import { t } from '../utils/translations';
+import { MudarabahAgreementContent } from './MudarabahAgreementModal';
 import { ShieldCheck, MapPin, Clock, Calendar, CheckCircle, Scale } from 'lucide-react';
 
 interface TermsViewProps {
   lang: 'en' | 'ur';
+  user?: UserAccount | null;
+  onUserUpdated?: (updatedUser: UserAccount) => void;
 }
 
-export const TermsView: React.FC<TermsViewProps> = ({ lang }) => {
+export const TermsView: React.FC<TermsViewProps> = ({ lang, user, onUserUpdated }) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
 
@@ -20,6 +24,16 @@ export const TermsView: React.FC<TermsViewProps> = ({ lang }) => {
         <p className="text-xs sm:text-sm text-[#f4efe6]/70">
           {strings.termsSubtitle}
         </p>
+      </div>
+
+      {/* Part 3: Full Bilingual 50/50 Shariah Mudarabah Agreement & Acceptance */}
+      <div className="rounded-3xl border-2 border-[#d4af37]/45 bg-[#0a2618]/95 p-5 sm:p-7 shadow-2xl backdrop-blur-md">
+        <MudarabahAgreementContent
+          user={user}
+          lang={lang}
+          onAccepted={onUserUpdated}
+          compact={true}
+        />
       </div>
 
       <div className="rounded-3xl border border-[#d4af37]/35 bg-[#0a2618]/90 p-6 sm:p-8 shadow-2xl backdrop-blur-md space-y-6 text-[#f4efe6]">
@@ -63,8 +77,8 @@ export const TermsView: React.FC<TermsViewProps> = ({ lang }) => {
           </div>
           <p className="text-xs sm:text-sm text-[#f4efe6]/80 leading-relaxed">
             {isUr
-              ? `فارم خودکار طریقے سے انڈے جمع نہیں کرتا۔ ممبران کو ہر 24 گھنٹے بعد پورٹل میں آ کر "روزانہ کے انڈے وصول کریں" کا بٹن دبانا لازمی ہے۔ ہر انڈے کی نقد قیمت 30 روپے ہے جو فورا آپ کے والٹ بیلنس میں شامل ہو جاتی ہے۔`
-              : `To simulate active flock tending, egg collection is strictly manual. Members must log in and click "Collect Daily Eggs" once every 24 hours. Each egg converts immediately to Rs. ${EGG_PRICE_PKR} and is credited directly to the member's wallet balance.`}
+              ? `فارم خودکار طریقے سے منافع شامل نہیں کرتا۔ ممبران کو ہر 24 گھنٹے بعد پورٹل میں آ کر "روزانہ کے انڈے وصول کریں" کا بٹن دبانا لازمی ہے۔ روزانہ کی تقسیم ایڈمن کی جانب سے درج کردہ حقیقی فارم کارکردگی (انڈوں کی فروخت، مارکیٹ قیمت اور حقیقی اخراجات) اور 50/50 شرعی مضاربہ کے مطابق کی جاتی ہے — کوئی مقررہ یا گارنٹی شدہ یومیہ ریٹ نہیں ہے۔`
+              : `Egg collection is strictly manual. Members must log in and click "Collect Daily Eggs" once every 24 hours. Daily wallet credits strictly reflect actual recorded farm performance (real egg sales at market price minus real farm expenses) distributed under 50/50 Shariah Mudarabah profit and loss sharing — there is no fixed or guaranteed daily rate.`}
           </p>
         </div>
 

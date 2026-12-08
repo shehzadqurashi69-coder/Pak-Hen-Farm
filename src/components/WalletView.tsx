@@ -18,6 +18,7 @@ import {
   Loader2,
   Egg,
   Gift,
+  Lock,
 } from 'lucide-react';
 
 interface WalletViewProps {
@@ -38,8 +39,15 @@ export const WalletView: React.FC<WalletViewProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
 
-  const initialNumber = user.paymentAccountNumber || user.easypaisaNumber || '';
-  const storedTitle = (user.paymentAccountTitle || user.easypaisaTitle || '').trim();
+  const lockedAccountNumber = (user.lockedPayoutAccountNumber || '').trim();
+  const isPersonalAccountLocked = lockedAccountNumber.length > 0;
+  const initialNumber = lockedAccountNumber || user.paymentAccountNumber || user.easypaisaNumber || '';
+  const storedTitle = (
+    user.lockedPayoutAccountTitle ||
+    user.paymentAccountTitle ||
+    user.easypaisaTitle ||
+    ''
+  ).trim();
   const initialSafeTitle =
     storedTitle && !/^\+?[\d\s\-()]{5,}$/.test(storedTitle) && storedTitle !== initialNumber && storedTitle !== (user.phone || '').trim()
       ? storedTitle
@@ -47,11 +55,11 @@ export const WalletView: React.FC<WalletViewProps> = ({
 
   // Payment method selection state
   const [selectedGateway, setSelectedGateway] = useState<string>(
-    user.paymentGateway || 'easypaisa'
+    (user.lockedPayoutGateway || user.paymentGateway || 'easypaisa').toLowerCase()
   );
   const [accountTitle, setAccountTitle] = useState(initialSafeTitle);
   const [accountNumber, setAccountNumber] = useState(initialNumber);
-  const [bankName, setBankName] = useState(user.paymentBankName || '');
+  const [bankName, setBankName] = useState(user.lockedPayoutBankName || user.paymentBankName || '');
 
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState('');
@@ -152,7 +160,6 @@ export const WalletView: React.FC<WalletViewProps> = ({
     user.packages && user.packages.length > 0
       ? calculateActiveHens(user.packages, new Date())
       : Math.max(0, Number(user.activeHens) || 0);
-  const dailyIncomePotential = liveActiveHens * 30;
   const recentCollections = collections.slice(0, 10);
   const totalCollectionsEarnings = collections.reduce((acc, c) => acc + (c.cashEarned || 0), 0);
   const totalShedDeductions = collections.reduce((acc, c) => acc + (c.shedLossDeduction || 0), 0);
@@ -197,8 +204,8 @@ export const WalletView: React.FC<WalletViewProps> = ({
             </div>
             <p className="text-xs text-[#143d24] font-bold mt-1">
               {isUr
-                ? `100% حقیقی نقد رقم • مساوی تقریباً ${Math.max(0, Math.floor(user.walletBalance / 30)).toLocaleString()} انڈے`
-                : `100% Real Cash Balance • Equivalent to ~${Math.max(0, Math.floor(user.walletBalance / 30)).toLocaleString()} Eggs`}
+                ? '100% حقیقی نقد رقم • 50/50 شرعی مضاربہ نفع و نقصان شراکت داری (کوئی مقررہ ریٹ نہیں)'
+                : '100% Real Cash Balance • 50/50 Shariah Mudarabah Profit & Loss Sharing'}
             </p>
           </div>
 
@@ -214,10 +221,10 @@ export const WalletView: React.FC<WalletViewProps> = ({
               </div>
               <div className="text-left sm:text-right">
                 <span className="text-[10px] font-bold uppercase text-[#143d24] block">
-                  {isUr ? 'متوقع یومیہ منافع:' : 'Daily Yield:'}
+                  {isUr ? 'منافع تقسیم:' : 'Profit Model:'}
                 </span>
                 <span className="text-base sm:text-lg font-black text-[#051a10]">
-                  +Rs. {dailyIncomePotential.toLocaleString()}/day
+                  {isUr ? '50/50 مضاربہ (حقیقی)' : '50/50 Mudarabah'}
                 </span>
               </div>
             </div>
@@ -279,6 +286,19 @@ export const WalletView: React.FC<WalletViewProps> = ({
         )}
 
         <form onSubmit={handleSaveAccount} className="space-y-4 max-w-2xl">
+          <div className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/80 p-3 text-[11px] text-[#f4efe6]/80 flex items-start gap-2">
+            <Lock className="h-4 w-4 shrink-0 text-[#d4af37] mt-0.5" />
+            <span>
+              {isPersonalAccountLocked
+                ? isUr
+                  ? `ایک صارف = ایک ذاتی اکاؤنٹ پالیسی: آپ کا ذاتی اکاؤنٹ (${lockedAccountNumber}) منسلک ہے۔ تبدیلی کے لیے فارم ایڈمن سے رابطہ کریں۔`
+                  : `One User = One Personal Account Policy: Bound personal account ${lockedAccountNumber}. Contact Farm Admin if you need an account number change.`
+                : isUr
+                ? 'ایک صارف = ایک ذاتی اکاؤنٹ پالیسی: محفوظ کرنے کے بعد یہ ذاتی اکاؤنٹ آپ کے نام منسلک ہو جائے گا۔'
+                : 'One User = One Personal Account Policy: Saving binds this personal bank/wallet account exclusively to your profile.'}
+            </span>
+          </div>
+
           {/* Gateway Selector Buttons */}
           <div>
             <label className="block text-xs font-bold text-[#f3df88] mb-2">
@@ -297,12 +317,13 @@ export const WalletView: React.FC<WalletViewProps> = ({
                   <button
                     key={gw.id}
                     type="button"
-                    onClick={() => setSelectedGateway(gw.id)}
-                    className={`flex flex-col items-center justify-center gap-2 rounded-2xl p-3 border transition-all cursor-pointer ${
+                    disabled={isPersonalAccountLocked}
+                    onClick={() => !isPersonalAccountLocked && setSelectedGateway(gw.id)}
+                    className={`flex flex-col items-center justify-center gap-2 rounded-2xl p-3 border transition-all ${
                       isSelected
                         ? 'border-[#d4af37] bg-[#d4af37]/25 shadow-lg shadow-[#d4af37]/20 scale-[1.02]'
                         : 'border-[#d4af37]/20 bg-[#051a10] hover:border-[#d4af37]/50'
-                    }`}
+                    } ${isPersonalAccountLocked ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}
                   >
                     <PaymentLogo method={gw.id} size="md" />
                     <span className="text-[11px] font-bold text-[#f4efe6] text-center">
@@ -337,10 +358,13 @@ export const WalletView: React.FC<WalletViewProps> = ({
               <input
                 type="text"
                 required
-                value={accountNumber}
-                onChange={(e) => setAccountNumber(e.target.value)}
+                readOnly={isPersonalAccountLocked}
+                value={isPersonalAccountLocked ? lockedAccountNumber : accountNumber}
+                onChange={(e) => !isPersonalAccountLocked && setAccountNumber(e.target.value)}
                 placeholder={currentGwConfig.numberPlaceholder}
-                className="w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] py-2.5 px-3 font-mono text-xs text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37]"
+                className={`w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] py-2.5 px-3 font-mono text-xs text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37] ${
+                  isPersonalAccountLocked ? 'opacity-75 cursor-not-allowed' : ''
+                }`}
               />
             </div>
           </div>
@@ -418,13 +442,13 @@ export const WalletView: React.FC<WalletViewProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div className="rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/80 p-4">
             <span className="text-[10px] font-bold text-[#f3df88] uppercase block mb-1">
-              {isUr ? 'یومیہ مجموعی منافع (1:1)' : 'Gross Daily Yield (1:1)'}
+              {isUr ? 'فعال فلاک اور 50/50 مضاربہ' : 'Active Flock (50/50 Mudarabah)'}
             </span>
             <div className="text-xl font-black font-mono text-[#f4efe6]">
-              Rs. {dailyIncomePotential.toLocaleString()}/day
+              {liveActiveHens.toLocaleString()} {isUr ? 'مرغیاں' : 'Hens'}
             </div>
             <span className="text-[11px] text-[#f4efe6]/60 block mt-0.5">
-              {user.activeHens || 0} {isUr ? 'مرغیاں' : 'Active Hens'} × Rs. 30
+              {isUr ? 'حقیقی فارم کارکردگی کے مطابق تقسیم (کوئی مقررہ ریٹ نہیں)' : 'Actual farm performance share (no fixed return)'}
             </span>
           </div>
 

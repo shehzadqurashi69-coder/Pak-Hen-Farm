@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { UserAccount, WithdrawalRequest } from '../types/farm';
+import { UserAccount, WithdrawalRequest, CapitalExitRequest } from '../types/farm';
 import {
   validateWithdrawal,
   validateWithdrawalRecipient,
@@ -12,11 +12,22 @@ import {
   isUserLocked,
 } from '../utils/farmRules';
 import {
+  calculateUserActivePrincipalCapital,
+  calculateCapitalExitNoticeSchedule,
+  validateCapitalExitRequest,
+  calculateCapitalExitSettlement,
+  MIN_CAPITAL_EXIT_PKR,
+} from '../utils/mudarabahRules';
+import {
   apiCreateWithdrawal,
   apiGetUserWithdrawals,
   apiGetUserById,
+  apiGetUserCapitalExits,
+  apiRequestCapitalExit,
+  apiCancelCapitalExit,
   getFriendlyErrorMessage,
 } from '../services/api';
+import { setCurrentUser } from '../services/storage';
 import { PaymentLogo } from './PaymentLogos';
 import { useActionLock } from '../utils/actionLock';
 import { t } from '../utils/translations';
@@ -29,24 +40,38 @@ import {
   ShieldAlert,
   Loader2,
   RefreshCw,
+  Lock,
+  CalendarClock,
+  ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 
 interface WithdrawViewProps {
   user: UserAccount;
   onWithdrawalRequested: (req: WithdrawalRequest, updatedUser: UserAccount) => void;
   lang: 'en' | 'ur';
+  onUserUpdated?: (updatedUser: UserAccount) => void;
 }
 
 export const WithdrawView: React.FC<WithdrawViewProps> = ({
   user,
   onWithdrawalRequested,
   lang,
+  onUserUpdated,
 }) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
 
-  const initialAccountNum = user.paymentAccountNumber || user.easypaisaNumber || '';
-  const storedAccountTitle = (user.paymentAccountTitle || user.easypaisaTitle || '').trim();
+  const lockedAccountNumber = (user.lockedPayoutAccountNumber || '').trim();
+  const isPersonalAccountLocked = lockedAccountNumber.length > 0;
+  const initialAccountNum =
+    lockedAccountNumber || user.paymentAccountNumber || user.easypaisaNumber || '';
+  const storedAccountTitle = (
+    user.lockedPayoutAccountTitle ||
+    user.paymentAccountTitle ||
+    user.easypaisaTitle ||
+    ''
+  ).trim();
   const safeInitialTitle =
     storedAccountTitle &&
     !/^\+?[\d\s\-()]{5,}$/.test(storedAccountTitle) &&
@@ -59,16 +84,34 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
   const [liveBalance, setLiveBalance] = useState<number>(Number(user.walletBalance) || 0);
   const [amountStr, setAmountStr] = useState('');
   const [selectedGateway, setSelectedGateway] = useState<string>(
-    user.paymentGateway || 'easypaisa'
+    (user.lockedPayoutGateway || user.paymentGateway || 'easypaisa').toLowerCase()
   );
   const [accountNumber, setAccountNumber] = useState(initialAccountNum);
   const [accountTitle, setAccountTitle] = useState(safeInitialTitle);
-  const [bankName, setBankName] = useState(user.paymentBankName || '');
+  const [bankName, setBankName] = useState(
+    user.lockedPayoutBankName || user.paymentBankName || ''
+  );
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [userWithdrawals, setUserWithdrawals] = useState<WithdrawalRequest[]>([]);
   const { isSubmitting, runLocked: runWithdrawLocked } = useActionLock();
   const [isRefreshing, setIsRefreshing] = useState(false);
+
+  // 2-Month Capital Exit Notice State
+  const [capitalExits, setCapitalExits] = useState<CapitalExitRequest[]>([]);
+  const [exitAmountStr, setExitAmountStr] = useState('');
+  const [exitNote, setExitNote] = useState('');
+  const [exitError, setExitError] = useState('');
+  const [exitSuccess, setExitSuccess] = useState('');
+  const { isSubmitting: isSubmittingExit, runLocked: runExitLocked } = useActionLock();
+  const [cancellingExitId, setCancellingExitId] = useState<string | null>(null);
+
+  const activePrincipalCapitalPkr = calculateUserActivePrincipalCapital(user, new Date());
+  const exitEligibilityPreview = validateCapitalExitRequest({
+    requestedCapitalPkr: Number(exitAmountStr) || MIN_CAPITAL_EXIT_PKR,
+    activePrincipalCapitalPkr,
+    existingExitRequests: capitalExits,
+  });
 
   const {
     availableBalance: verifiedAvailableBalance,
@@ -127,23 +170,39 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
   const parsedAmount = parseFloat(amountStr) || 0;
   const eggsEquiv = Math.floor(parsedAmount / EGG_PRICE_PKR);
 
-  // Keep balance synced with App.tsx's single authoritative user listener (0 extra listeners)
+  // Keep balance & locked personal account synced with App.tsx's single authoritative user listener
   useEffect(() => {
     setLiveBalance(Number(user.walletBalance) || 0);
   }, [user.walletBalance]);
+
+  useEffect(() => {
+    if (user.lockedPayoutAccountNumber) {
+      setAccountNumber(user.lockedPayoutAccountNumber);
+      if (user.lockedPayoutGateway) {
+        setSelectedGateway(user.lockedPayoutGateway.toLowerCase());
+      }
+      if (user.lockedPayoutBankName) {
+        setBankName(user.lockedPayoutBankName);
+      }
+    }
+  }, [user.lockedPayoutAccountNumber, user.lockedPayoutGateway, user.lockedPayoutBankName]);
 
   const loadWithdrawals = async (forceRefresh: boolean = false) => {
     if (forceRefresh && isRefreshing) return;
     if (forceRefresh) setIsRefreshing(true);
     try {
-      const [wRes, uRes] = await Promise.allSettled([
+      const [wRes, eRes, uRes] = await Promise.allSettled([
         apiGetUserWithdrawals(user.id, forceRefresh),
+        apiGetUserCapitalExits(user.id, forceRefresh),
         forceRefresh ? apiGetUserById(user.id, true) : Promise.resolve(null),
       ]);
       if (wRes.status === 'fulfilled') {
         setUserWithdrawals(wRes.value);
       } else if (forceRefresh) {
         setErrorMsg(getFriendlyErrorMessage(wRes.reason, lang));
+      }
+      if (eRes.status === 'fulfilled') {
+        setCapitalExits(eRes.value);
       }
       if (uRes.status === 'fulfilled' && uRes.value) {
         setLiveBalance(Number(uRes.value.walletBalance) || 0);
@@ -156,6 +215,84 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
   useEffect(() => {
     loadWithdrawals(false);
   }, [user.id]);
+
+  const handleSubmitCapitalExit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runExitLocked(async () => {
+      setExitError('');
+      setExitSuccess('');
+
+      if (isUserLocked(user)) {
+        setExitError(
+          isUr
+            ? 'آپ کا اکاؤنٹ معطل ہے۔ سرمایہ واپسی کی درخواست بند ہے۔'
+            : `Your account is ${user.status || 'suspended'}. Capital exit requests are locked.`
+        );
+        return;
+      }
+
+      const requestedCapitalPkr = Math.round(parseFloat(exitAmountStr) || 0);
+      const validation = validateCapitalExitRequest({
+        requestedCapitalPkr,
+        activePrincipalCapitalPkr,
+        existingExitRequests: capitalExits,
+      });
+      if (!validation.valid) {
+        setExitError(isUr ? validation.errorUr || validation.error || '' : validation.error || '');
+        return;
+      }
+
+      const cleanNum = (lockedAccountNumber || accountNumber).trim();
+      const cleanTitle = accountTitle.trim();
+      const recipientCheck = validateWithdrawalRecipient(cleanTitle, cleanNum, user.phone);
+      if (!recipientCheck.valid) {
+        setExitError(
+          isUr ? recipientCheck.errorUr || recipientCheck.error || '' : recipientCheck.error || ''
+        );
+        return;
+      }
+
+      try {
+        const res = await apiRequestCapitalExit(user, {
+          requestedCapitalPkr,
+          payoutGateway: currentGwConfig.name,
+          payoutAccountNumber: cleanNum,
+          payoutAccountTitle: cleanTitle,
+          payoutBankName: bankName.trim() || undefined,
+          userNote: exitNote.trim() || undefined,
+        });
+
+        setCapitalExits((prev) => [res.request, ...prev.filter((r) => r.id !== res.request.id)]);
+        setCurrentUser(res.updatedUser);
+        if (onUserUpdated) onUserUpdated(res.updatedUser);
+        setExitAmountStr('');
+        setExitNote('');
+        setExitSuccess(
+          isUr
+            ? `2 ماہ کا سرمایہ واپسی نوٹس (${res.request.id}) کامیابی سے درج ہو گیا۔ تصفیہ کی تاریخ: ${new Date(res.request.noticeEndsAt).toLocaleDateString('ur-PK')}`
+            : `2-month capital exit notice (${res.request.id}) submitted! Maturity date: ${new Date(res.request.noticeEndsAt).toLocaleDateString('en-US')}. Your capital remains subject to actual farm profit/loss until settlement.`
+        );
+      } catch (err: any) {
+        setExitError(getFriendlyErrorMessage(err, lang));
+      }
+    });
+  };
+
+  const handleCancelCapitalExit = async (requestId: string) => {
+    if (cancellingExitId) return;
+    setCancellingExitId(requestId);
+    setExitError('');
+    try {
+      await apiCancelCapitalExit(user, requestId, 'Cancelled by investor before settlement');
+      setCapitalExits((prev) =>
+        prev.map((item) => (item.id === requestId ? { ...item, status: 'cancelled' } : item))
+      );
+    } catch (err: any) {
+      setExitError(getFriendlyErrorMessage(err, lang));
+    } finally {
+      setCancellingExitId(null);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -251,8 +388,8 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
           </div>
           <p className="text-[11px] text-[#f4efe6]/60">
             {isUr
-              ? `برابر ہے: ${Math.floor(Math.max(0, verifiedAvailableBalance) / 30)} انڈے (شرح: 1 انڈا = 30 روپے)`
-              : `Equivalent to ${Math.floor(Math.max(0, verifiedAvailableBalance) / 30)} eggs (Rate: 1 Egg = Rs. 30)`}
+              ? 'حقیقی فارم کارکردگی پر مبنی تصدیق شدہ 50/50 مضاربہ بیلنس (کوئی مقررہ ریٹ گارنٹی نہیں)'
+              : 'Verified Mudarabah balance based on actual farm performance (no fixed return guarantee)'}
           </p>
           {pendingWithdrawalsTotal > 0 && (
             <p className="text-[11px] text-amber-300/90 mt-1 font-mono">
@@ -318,6 +455,33 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
             </div>
           )}
 
+          {/* One User = One Personal Bank/Wallet Account Policy Banner */}
+          <div
+            className={`rounded-2xl border p-3.5 text-xs flex items-start gap-2.5 ${
+              isPersonalAccountLocked
+                ? 'border-emerald-500/40 bg-emerald-950/50 text-emerald-100'
+                : 'border-[#d4af37]/30 bg-[#051a10]/80 text-[#f4efe6]/85'
+            }`}
+          >
+            <Lock className="h-4 w-4 shrink-0 text-[#d4af37] mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-bold text-[#f3df88]">
+                {isUr
+                  ? 'ایک صارف = ایک ذاتی بینک / والٹ اکاؤنٹ پالیسی'
+                  : 'One User = One Personal Bank / Wallet Account Policy'}
+              </div>
+              <p className="text-[11px] leading-relaxed text-[#f4efe6]/75">
+                {isPersonalAccountLocked
+                  ? isUr
+                    ? `آپ کا تصدیق شدہ ذاتی اکاؤنٹ (${lockedAccountNumber}) منسلک ہے۔ سیکیورٹی اور شرعی شفافیت کے تحت تمام رقوم صرف اسی اکاؤنٹ میں منتقل ہوں گی۔ تبدیلی کے لیے ایڈمن سے رابطہ کریں۔`
+                    : `Verified personal account bound: ${lockedAccountNumber}. All profit payouts and capital exits are sent strictly to your bound personal account. Contact Farm Admin if you need an account change.`
+                  : isUr
+                  ? 'آپ کی پہلی تصدیق شدہ نکلوائی پر یہ ذاتی اکاؤنٹ آپ کے پروفائل سے منسلک ہو جائے گا۔ کوئی دوسرا صارف یہ اکاؤنٹ نمبر استعمال نہیں کر سکتا۔'
+                  : 'Your first verified payout binds this personal account 1-to-1 with your profile. Shared or duplicate payout accounts across members are blocked.'}
+              </p>
+            </div>
+          </div>
+
           {/* Module 4: Payment Gateway Selector with Official Brand Logos */}
           <div>
             <label className="block text-xs font-bold text-[#f3df88] mb-2">
@@ -336,12 +500,13 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
                   <button
                     key={gw.id}
                     type="button"
-                    onClick={() => setSelectedGateway(gw.id)}
-                    className={`flex flex-col items-center justify-center gap-1.5 rounded-2xl p-2.5 border transition-all cursor-pointer ${
+                    disabled={isPersonalAccountLocked}
+                    onClick={() => !isPersonalAccountLocked && setSelectedGateway(gw.id)}
+                    className={`flex flex-col items-center justify-center gap-1.5 rounded-2xl p-2.5 border transition-all ${
                       isSelected
                         ? 'border-[#d4af37] bg-[#d4af37]/20 shadow-md shadow-[#d4af37]/20 scale-[1.02]'
                         : 'border-[#d4af37]/20 bg-[#051a10] hover:border-[#d4af37]/50'
-                    }`}
+                    } ${isPersonalAccountLocked ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'}`}
                   >
                     <PaymentLogo method={gw.id} size="sm" />
                     <span className="text-[10px] font-bold text-[#f4efe6]">{gw.label}</span>
@@ -421,11 +586,14 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
               <input
                 type="text"
                 required
+                readOnly={isPersonalAccountLocked}
                 disabled={isUserLocked(user)}
-                value={accountNumber}
-                onChange={(e) => setAccountNumber(e.target.value)}
+                value={isPersonalAccountLocked ? lockedAccountNumber : accountNumber}
+                onChange={(e) => !isPersonalAccountLocked && setAccountNumber(e.target.value)}
                 placeholder={currentGwConfig.numberPlaceholder}
-                className="w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] py-2.5 px-3 font-mono text-xs text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37] disabled:opacity-50"
+                className={`w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] py-2.5 px-3 font-mono text-xs text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37] disabled:opacity-50 ${
+                  isPersonalAccountLocked ? 'opacity-80 cursor-not-allowed' : ''
+                }`}
               />
             </div>
           </div>
@@ -468,6 +636,294 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
             )}
           </button>
         </form>
+      </div>
+
+      {/* 2-Month Principal / Capital Exit Notice (Shariah Mudarabah Option) */}
+      <div className="rounded-3xl border border-[#d4af37]/40 bg-gradient-to-br from-[#0a2618] via-[#0b2b1b] to-[#051a10] p-6 sm:p-7 shadow-2xl space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#d4af37]/25 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#d4af37]/20 border border-[#d4af37]/40 text-[#f3df88]">
+              <CalendarClock className="h-6 w-6" />
+            </div>
+            <div>
+              <h3 className="text-base sm:text-lg font-black text-[#f3df88]">
+                {isUr
+                  ? 'اصل سرمایہ واپسی (2 ماہ کا نوٹس پیریڈ)'
+                  : 'Principal / Capital Exit Request (2-Month Notice)'}
+              </h3>
+              <p className="text-xs text-[#f4efe6]/70">
+                {isUr
+                  ? 'مضاربہ اصولوں کے تحت اصل سرمایہ نکلوانے کے لیے 2 ماہ کا پیشگی نوٹس لازمی ہے۔'
+                  : 'Under 50/50 Shariah Mudarabah rules, principal capital exit requires a 2-month advance notice.'}
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1.5 self-start sm:self-center rounded-xl border border-[#d4af37]/40 bg-[#051a10]/80 px-3 py-1.5 text-[11px] font-bold text-[#f3df88]">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+            <span>{isUr ? 'شرعی مضاربہ 50/50' : '50/50 Mudarabah Policy'}</span>
+          </span>
+        </div>
+
+        {/* Principal Capital Summary Row */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/80 p-3.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#f3df88]/80 block">
+              {isUr ? 'فعال اصل سرمایہ' : 'Active Principal Capital'}
+            </span>
+            <span className="text-lg font-black font-mono text-[#f4efe6]">
+              Rs. {activePrincipalCapitalPkr.toLocaleString()}
+            </span>
+            {(user.capitalLossAdjustmentsTotal || 0) > 0 && (
+              <span className="block text-[10px] text-rose-300 mt-0.5">
+                {isUr
+                  ? `کل کاروباری نقصان کٹوتی: -Rs. ${(user.capitalLossAdjustmentsTotal || 0).toLocaleString()}`
+                  : `Net Mudarabah Loss Adj: -Rs. ${(user.capitalLossAdjustmentsTotal || 0).toLocaleString()}`}
+              </span>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-emerald-500/30 bg-[#051a10]/80 p-3.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300/80 block">
+              {isUr ? 'نوٹس کے لیے دستیاب سرمایہ' : 'Available for Exit Notice'}
+            </span>
+            <span className="text-lg font-black font-mono text-emerald-400">
+              Rs. {exitEligibilityPreview.availableCapitalForExitPkr.toLocaleString()}
+            </span>
+            {exitEligibilityPreview.alreadyRequestedCapitalPkr > 0 && (
+              <span className="block text-[10px] text-amber-300 mt-0.5">
+                {isUr
+                  ? `زیرِ نوٹس: Rs. ${exitEligibilityPreview.alreadyRequestedCapitalPkr.toLocaleString()}`
+                  : `Under Active Notice: Rs. ${exitEligibilityPreview.alreadyRequestedCapitalPkr.toLocaleString()}`}
+              </span>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-amber-500/30 bg-[#051a10]/80 p-3.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/80 block">
+              {isUr ? 'لازمی نوٹس مدت' : 'Mandatory Notice Period'}
+            </span>
+            <span className="text-lg font-black font-mono text-amber-300">
+              {isUr ? '2 ماہ' : '2 Calendar Months'}
+            </span>
+            <span className="block text-[10px] text-[#f4efe6]/60 mt-0.5">
+              {isUr
+                ? 'تصفیہ تک اصل نفع و نقصان لاگو رہے گا'
+                : 'Subject to actual farm P&L until settlement'}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-amber-500/30 bg-amber-950/30 p-3.5 text-[11px] text-amber-100/90 leading-relaxed">
+          {isUr
+            ? 'اہم شرعی وضاحت: سرمایہ واپسی کی درخواست کے بعد 2 ماہ کی نوٹس مدت کے دوران آپ کا سرمایہ فارم میں فعال رہے گا اور حتمی تصفیہ تک حقیقی فارم کے نفع یا نقصان (50/50 مضاربہ) کے تابع رہے گا۔'
+            : 'Mudarabah Settlement Rule: During the 2-month notice period, your capital remains active in farm operations and strictly subject to actual farm profit or loss until final settlement completes. Settlement is sent exclusively to your bound personal account.'}
+        </div>
+
+        <form onSubmit={handleSubmitCapitalExit} className="space-y-4 max-w-xl mx-auto">
+          {exitError && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-500/50 bg-rose-950/70 p-3 text-xs text-rose-200">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+              <span>{exitError}</span>
+            </div>
+          )}
+          {exitSuccess && (
+            <div className="flex items-start gap-2 rounded-xl border border-emerald-500/50 bg-emerald-950/70 p-3 text-xs text-emerald-200">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
+              <span>{exitSuccess}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-[#f3df88] mb-1">
+                {isUr ? 'واپسی سرمایہ رقم (PKR) *' : 'Principal Capital Exit Amount (PKR) *'}
+              </label>
+              <div
+                dir="ltr"
+                className="flex items-center rounded-xl border border-[#d4af37]/40 bg-[#051a10] focus-within:border-[#d4af37] overflow-hidden"
+              >
+                <input
+                  type="number"
+                  min={Math.min(
+                    MIN_CAPITAL_EXIT_PKR,
+                    Math.max(1, exitEligibilityPreview.availableCapitalForExitPkr)
+                  )}
+                  max={Math.max(1, exitEligibilityPreview.availableCapitalForExitPkr)}
+                  step="100"
+                  disabled={
+                    isUserLocked(user) || exitEligibilityPreview.availableCapitalForExitPkr <= 0
+                  }
+                  value={exitAmountStr}
+                  onChange={(e) => setExitAmountStr(e.target.value)}
+                  placeholder={isUr ? 'مثلاً 4000' : 'e.g. 4000'}
+                  className="w-full min-w-0 bg-transparent py-2.5 pl-3.5 pr-2 font-mono text-sm text-[#f4efe6] placeholder-[#f4efe6]/35 focus:outline-none disabled:opacity-50"
+                />
+                <span className="shrink-0 select-none border-l border-[#d4af37]/25 bg-[#0a2618]/90 px-3 py-2.5 text-[11px] font-black text-[#d4af37]">
+                  PKR
+                </span>
+              </div>
+              {exitEligibilityPreview.availableCapitalForExitPkr > 0 && !isUserLocked(user) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExitAmountStr(String(exitEligibilityPreview.availableCapitalForExitPkr))
+                  }
+                  className="mt-1 text-[11px] underline text-[#f3df88] hover:text-white cursor-pointer font-bold"
+                >
+                  {isUr ? 'مکمل فعال سرمایہ منتخب کریں' : 'Select Full Available Principal'}
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#f3df88] mb-1">
+                {isUr ? 'وضاحتی نوٹ (اختیاری)' : 'Optional Exit Reason / Note'}
+              </label>
+              <input
+                type="text"
+                disabled={
+                  isUserLocked(user) || exitEligibilityPreview.availableCapitalForExitPkr <= 0
+                }
+                value={exitNote}
+                onChange={(e) => setExitNote(e.target.value)}
+                placeholder={isUr ? 'مثلاً ذاتی ضرورت' : 'e.g. Personal family need'}
+                className="w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] py-2.5 px-3 text-xs text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none disabled:opacity-50"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={
+              isSubmittingExit ||
+              isUserLocked(user) ||
+              exitEligibilityPreview.availableCapitalForExitPkr <= 0
+            }
+            className={`w-full flex items-center justify-center gap-2 rounded-2xl border border-[#d4af37]/60 bg-[#051a10] py-3.5 text-xs sm:text-sm font-black text-[#f3df88] shadow-lg transition-all ${
+              isSubmittingExit ||
+              isUserLocked(user) ||
+              exitEligibilityPreview.availableCapitalForExitPkr <= 0
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-[#d4af37] hover:text-[#051a10] cursor-pointer'
+            }`}
+          >
+            {isSubmittingExit ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>{isUr ? 'نوٹس درج ہو رہا ہے...' : 'Submitting 2-Month Notice...'}</span>
+              </>
+            ) : (
+              <>
+                <CalendarClock className="h-4 w-4" />
+                <span>
+                  {isUr
+                    ? '2 ماہ کا سرمایہ واپسی نوٹس جمع کروائیں'
+                    : 'Submit 2-Month Capital Exit Notice'}
+                </span>
+              </>
+            )}
+          </button>
+        </form>
+
+        {/* User Capital Exit Notice History */}
+        {capitalExits.length > 0 && (
+          <div className="space-y-2.5 pt-2 border-t border-[#d4af37]/20">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-[#f3df88]">
+              {isUr ? 'آپ کے سرمایہ واپسی نوٹس' : 'Your Capital Exit Notices'}
+            </h4>
+            {capitalExits.map((req) => {
+              const schedule = calculateCapitalExitNoticeSchedule(req.requestedAt, new Date(), req.noticeMonths || 2);
+              const settlementPreview = calculateCapitalExitSettlement(
+                req.requestedCapitalPkr,
+                req.cumulativePnLAdjustmentDuringNoticePkr
+              );
+              const isActiveNotice =
+                req.status === 'notice_active' || req.status === 'ready_for_settlement';
+
+              return (
+                <div
+                  key={req.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/80 p-3.5 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-bold text-[#f3df88]">
+                        Rs. {req.requestedCapitalPkr.toLocaleString()}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-lg border font-mono font-bold text-[10px] uppercase ${
+                          req.status === 'settled'
+                            ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'
+                            : req.status === 'cancelled'
+                            ? 'border-rose-500/40 bg-rose-500/20 text-rose-300'
+                            : 'border-amber-500/40 bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {req.status === 'notice_active' && schedule.isMaturedForSettlement
+                          ? 'READY FOR SETTLEMENT'
+                          : req.status.replace(/_/g, ' ')}
+                      </span>
+                      <span className="text-[10px] font-mono text-[#f4efe6]/50">{req.id}</span>
+                    </div>
+                    <div className="text-[11px] text-[#f4efe6]/70">
+                      {isUr ? 'نوٹس اختتام:' : '2-Month Maturity:'}{' '}
+                      <span className="font-semibold text-[#f3df88]">
+                        {new Date(req.noticeEndsAt).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                      </span>
+                      {isActiveNotice && (
+                        <span>
+                          {' '}
+                          •{' '}
+                          {schedule.isMaturedForSettlement
+                            ? isUr
+                              ? 'تصفیہ کے لیے تیار'
+                              : 'Matured — Awaiting Admin Settlement'
+                            : isUr
+                            ? `${schedule.daysRemaining} دن باقی`
+                            : `${schedule.daysRemaining} days remaining`}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[#f4efe6]/60">
+                      {isUr ? 'نوٹس دوران P&L ایڈجسٹمنٹ:' : 'P&L Adjustment During Notice:'}{' '}
+                      <span
+                        className={
+                          settlementPreview.netPnLAdjustmentDuringNoticePkr < 0
+                            ? 'text-rose-300 font-mono font-bold'
+                            : 'text-emerald-300 font-mono font-bold'
+                        }
+                      >
+                        {settlementPreview.netPnLAdjustmentDuringNoticePkr >= 0 ? '+' : ''}Rs.{' '}
+                        {settlementPreview.netPnLAdjustmentDuringNoticePkr.toLocaleString()}
+                      </span>{' '}
+                      • {isUr ? 'متوقع/حتمی تصفیہ:' : 'Est./Final Settlement:'}{' '}
+                      <span className="font-mono font-bold text-[#f3df88]">
+                        Rs.{' '}
+                        {(req.finalSettlementPkr ?? settlementPreview.finalSettlementPkr).toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+
+                  {isActiveNotice && (
+                    <button
+                      type="button"
+                      disabled={cancellingExitId === req.id}
+                      onClick={() => handleCancelCapitalExit(req.id)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-[11px] font-bold text-rose-200 hover:bg-rose-900/60 cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {cancellingExitId === req.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <XCircle className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isUr ? 'نوٹس منسوخ کریں' : 'Cancel Notice'}</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* User Withdrawal Requests History */}

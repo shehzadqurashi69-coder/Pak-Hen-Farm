@@ -44,6 +44,13 @@ import {
   FarmBanner,
   FarmGalleryItem,
   FarmProfileSettings,
+  MudarabahPeriodInput,
+  MudarabahPeriodRecord,
+  MudarabahReserveState,
+  CapitalExitRequest,
+  PayoutAccountLock,
+  DailyFarmRecordInput,
+  DailyFarmRecord,
 } from '../types/farm';
 import {
   PACKAGE_VALIDITY_DAYS,
@@ -101,6 +108,18 @@ import {
   buildDailyDateKey,
   buildDailyEggCollectDocId,
 } from '../utils/actionLock';
+import {
+  calculateMudarabahDistribution,
+  calculateUserActivePrincipalCapital,
+  normalizePayoutAccountKey,
+  validatePersonalPayoutAccountBinding,
+  calculateCapitalExitNoticeSchedule,
+  validateCapitalExitRequest,
+  calculateCapitalExitSettlement,
+  CAPITAL_EXIT_NOTICE_MONTHS,
+  calculateDailyFarmRecordFinancials,
+  calculateUserDailyCollectionFromFarmRecord,
+} from '../utils/mudarabahRules';
 
 // --------------------------------------------------------------------------------------
 // FIREBASE CONFIG PLACEHOLDER (PASTE YOUR KEYS HERE IF USING YOUR OWN PROJECT)
@@ -452,6 +471,93 @@ export async function cloudUpdateUserProfile(
       cleanUpdates[k] = v;
     }
   }
+
+  // Enforce One User = One Personal Bank/Wallet Account whenever a payout account number is updated
+  const requestedAccountNum = String(
+    cleanUpdates.paymentAccountNumber ?? cleanUpdates.easypaisaNumber ?? ''
+  ).trim();
+
+  if (requestedAccountNum) {
+    const accountKey = normalizePayoutAccountKey(requestedAccountNum);
+    if (!accountKey || accountKey.length < 7) {
+      throw new Error('Please enter a valid personal Bank / Wallet account number or IBAN.');
+    }
+    const lockRef = doc(db, 'payoutAccountLocks', accountKey);
+    const nowIso = new Date().toISOString();
+    let updatedUser: UserAccount | null = null;
+
+    await runTransaction(db, async (transaction) => {
+      const [userSnap, lockSnap] = await Promise.all([
+        transaction.get(userRef),
+        transaction.get(lockRef),
+      ]);
+      if (!userSnap.exists()) {
+        throw new Error('User account not found.');
+      }
+      const existingUser = userSnap.data() as UserAccount;
+      const existingLockOwner = lockSnap.exists()
+        ? String((lockSnap.data() as PayoutAccountLock).userId || '')
+        : null;
+
+      const bindingCheck = validatePersonalPayoutAccountBinding({
+        userId,
+        requestedAccountNumber: requestedAccountNum,
+        userLockedAccountKey: existingUser.lockedPayoutAccountKey,
+        userLockedAccountNumber: existingUser.lockedPayoutAccountNumber,
+        existingLockOwnerUserId: existingLockOwner,
+      });
+      if (!bindingCheck.valid) {
+        throw new Error(bindingCheck.error || 'Personal payout account policy violation.');
+      }
+
+      const resolvedTitle = String(
+        cleanUpdates.paymentAccountTitle ||
+          cleanUpdates.easypaisaTitle ||
+          existingUser.lockedPayoutAccountTitle ||
+          existingUser.fullName ||
+          ''
+      ).trim();
+      const resolvedGateway = String(
+        cleanUpdates.paymentGateway || existingUser.lockedPayoutGateway || 'Easypaisa'
+      ).trim();
+      const resolvedBankName = String(
+        cleanUpdates.paymentBankName || existingUser.lockedPayoutBankName || ''
+      ).trim();
+
+      const lockPayload: PayoutAccountLock = {
+        accountKey: bindingCheck.normalizedKey,
+        userId,
+        userEmail: existingUser.email || '',
+        userName: existingUser.fullName || '',
+        accountNumberDisplay: requestedAccountNum,
+        accountTitle: resolvedTitle || undefined,
+        gateway: resolvedGateway || undefined,
+        bankName: resolvedBankName || undefined,
+        lockedAt: existingUser.lockedPayoutAccountSetAt || nowIso,
+      };
+
+      const userPatch: Record<string, any> = {
+        ...cleanUpdates,
+        lockedPayoutAccountKey: bindingCheck.normalizedKey,
+        lockedPayoutAccountNumber: existingUser.lockedPayoutAccountNumber || requestedAccountNum,
+        lockedPayoutAccountTitle: resolvedTitle || existingUser.lockedPayoutAccountTitle || '',
+        lockedPayoutGateway: resolvedGateway,
+        lockedPayoutBankName: resolvedBankName,
+        lockedPayoutAccountSetAt: existingUser.lockedPayoutAccountSetAt || nowIso,
+      };
+
+      transaction.set(lockRef, sanitizeFirestorePayload(lockPayload), { merge: true });
+      transaction.update(userRef, sanitizeFirestorePayload(userPatch));
+
+      updatedUser = {
+        ...existingUser,
+        ...userPatch,
+      } as UserAccount;
+    });
+
+    if (updatedUser) return updatedUser;
+  }
+
   await updateDoc(userRef, cleanUpdates);
   const updatedSnap = await getDoc(userRef);
   return updatedSnap.data() as UserAccount;
@@ -1249,6 +1355,11 @@ export async function cloudRequestWithdrawal(
   const userRef = doc(db, 'users', user.id);
   const wId = 'WDR-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
   const wRef = doc(db, 'withdrawals', wId);
+  const normalizedPayoutKey = normalizePayoutAccountKey(cleanNum);
+  if (!normalizedPayoutKey || normalizedPayoutKey.length < 7) {
+    throw new Error('Please enter a valid personal Bank / Wallet account number or IBAN.');
+  }
+  const lockRef = doc(db, 'payoutAccountLocks', normalizedPayoutKey);
 
   const nowStr = new Date().toISOString();
 
@@ -1256,8 +1367,12 @@ export async function cloudRequestWithdrawal(
   let finalUpdatedUser: UserAccount | null = null;
 
   // Atomic transaction to ensure authoritative Firestore balance deduction
+  // AND strict One User = One Personal Bank/Wallet Account enforcement
   await runTransaction(db, async (transaction) => {
-    const userDoc = await transaction.get(userRef);
+    const [userDoc, lockDoc] = await Promise.all([
+      transaction.get(userRef),
+      transaction.get(lockRef),
+    ]);
     if (!userDoc.exists()) {
       throw new Error('User account not found');
     }
@@ -1265,6 +1380,21 @@ export async function cloudRequestWithdrawal(
     const userData = userDoc.data() as UserAccount;
     if (isUserLocked(userData)) {
       throw new Error(`Your account is ${userData.status || 'suspended'}. Withdrawals are locked. Please contact Admin.`);
+    }
+
+    const existingLockOwner = lockDoc.exists()
+      ? String((lockDoc.data() as PayoutAccountLock).userId || '')
+      : null;
+
+    const bindingCheck = validatePersonalPayoutAccountBinding({
+      userId: user.id,
+      requestedAccountNumber: cleanNum,
+      userLockedAccountKey: userData.lockedPayoutAccountKey,
+      userLockedAccountNumber: userData.lockedPayoutAccountNumber,
+      existingLockOwnerUserId: existingLockOwner,
+    });
+    if (!bindingCheck.valid) {
+      throw new Error(bindingCheck.error || 'Personal payout account policy violation.');
     }
 
     const balanceStats = calculateVerifiedAvailableBalance(
@@ -1282,9 +1412,35 @@ export async function cloudRequestWithdrawal(
     // Immediately deduct the exact requested amount from active wallet balance
     const newBalance = deductWithdrawalBalance(currentBalance, amount);
 
-    transaction.update(userRef, {
+    // Bind personal payout account on first verified withdrawal (additive fields only; never alters existing history/packages)
+    const userUpdatePayload: Record<string, any> = {
       walletBalance: newBalance,
-    });
+    };
+    if (!userData.lockedPayoutAccountKey) {
+      userUpdatePayload.lockedPayoutAccountKey = bindingCheck.normalizedKey;
+      userUpdatePayload.lockedPayoutAccountNumber = cleanNum;
+      userUpdatePayload.lockedPayoutAccountTitle = baseReceiverName || cleanTitle;
+      userUpdatePayload.lockedPayoutGateway = userData.paymentGateway || 'Easypaisa';
+      userUpdatePayload.lockedPayoutBankName = userData.paymentBankName || '';
+      userUpdatePayload.lockedPayoutAccountSetAt = nowStr;
+    }
+
+    transaction.update(userRef, userUpdatePayload);
+
+    if (!lockDoc.exists()) {
+      const lockPayload: PayoutAccountLock = {
+        accountKey: bindingCheck.normalizedKey,
+        userId: user.id,
+        userEmail: userData.email || user.email,
+        userName: userData.fullName || user.fullName,
+        accountNumberDisplay: cleanNum,
+        accountTitle: baseReceiverName || cleanTitle,
+        gateway: userData.paymentGateway || 'Easypaisa',
+        bankName: userData.paymentBankName || undefined,
+        lockedAt: nowStr,
+      };
+      transaction.set(lockRef, sanitizeFirestorePayload(lockPayload));
+    }
 
     const withdrawal: WithdrawalRequest = {
       id: wId,
@@ -1305,6 +1461,7 @@ export async function cloudRequestWithdrawal(
     createdWithdrawal = withdrawal;
     finalUpdatedUser = {
       ...userData,
+      ...userUpdatePayload,
       walletBalance: newBalance,
     };
   });
@@ -1398,15 +1555,18 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
   const userRef = doc(db, 'users', user.id);
   const dailyLockRef = doc(db, 'collections', dailyLockDocId);
 
+  const latestFarmRecordRef = doc(db, 'dailyFarmRecords', 'latest');
+
   // 2. Atomic Firestore Transaction using deterministic daily document ID:
   //    `collections/eggCollect_${userId}_${dateKey}`
-  //    Guarantees strictly once-per-day crediting even under slow internet, retries, or rapid clicks.
+  //    Guarantees strictly once-per-day crediting even under slow internet, retries, or rapid clicks,
+  //    and calculates the payout strictly from actual recorded farm performance (50/50 Mudarabah).
   const txResult = await runTransaction(db, async (tx) => {
     // All reads must execute before any writes inside a Firestore transaction
-    const [userSnap, dailyLockSnap, ...shedSnaps] = await Promise.all([
+    const [userSnap, dailyLockSnap, latestFarmSnap] = await Promise.all([
       tx.get(userRef),
       tx.get(dailyLockRef),
-      ...INITIAL_SHEDS.map((s) => tx.get(doc(db, 'sheds', s.id))),
+      tx.get(latestFarmRecordRef),
     ]);
 
     if (dailyLockSnap.exists()) {
@@ -1458,23 +1618,22 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
       throw new Error('Your active package must complete its first 24-hour cycle after activation before daily egg collection unlocks.');
     }
 
-    const rawSheds: FarmShed[] = [];
-    shedSnaps.forEach((d) => {
-      if (d.exists()) rawSheds.push(d.data() as FarmShed);
-    });
-    const mergedSheds = mergeAllSheds(rawSheds);
+    // Strictly require actual recorded farm performance (NO fixed guaranteed Rs. 30/egg payout)
+    const latestFarmRecord = latestFarmSnap.exists()
+      ? (latestFarmSnap.data() as DailyFarmRecord)
+      : null;
+    if (!latestFarmRecord || !latestFarmRecord.id) {
+      throw new Error(
+        'Actual daily farm performance has not been recorded by Farm Admin yet. Under 50/50 Shariah Mudarabah rules, daily distributions reflect actual farm revenue and expenses (no fixed guaranteed payout).'
+      );
+    }
 
-    // Strictly single-cycle payout using ONLY cycle-eligible packages/hens (never backfilled from accountCreatedAt)
-    const yieldInputUser = {
-      activeHens: cycleSplit.eligibleHens,
-      packages:
-        cycleSplit.eligiblePackages.length > 0
-          ? cycleSplit.eligiblePackages
-          : userWithSyncedExpiry.packages,
-    };
-    const lossCalc = calculateMultiShedCollectionYield(yieldInputUser, mergedSheds, now);
-    const eggs = cycleSplit.eligibleHens;
-    const finalCreditPerDay = lossCalc.finalWalletCredit;
+    const actualShare = calculateUserDailyCollectionFromFarmRecord(
+      cycleSplit.eligibleHens,
+      latestFarmRecord
+    );
+    const eggs = actualShare.eggsShare;
+    const finalCreditPerDay = actualShare.finalWalletCreditPkr;
     const nowIso = now.toISOString();
 
     const record: EggCollectionRecord = {
@@ -1485,20 +1644,26 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
       hensCount: cycleSplit.eligibleHens,
       eggsCollected: eggs,
       cashEarned: finalCreditPerDay,
-      crackedDeduction: lossCalc.userShareOfLoss,
-      crackedEggsLost: lossCalc.totalCrackedEggsLost,
-      normalIncome: lossCalc.normalIncome,
-      shedLossDeduction: lossCalc.userShareOfLoss,
+      crackedDeduction: 0,
+      crackedEggsLost: 0,
+      normalIncome: finalCreditPerDay,
+      shedLossDeduction: actualShare.proportionalFarmLossPkr,
       finalCredit: finalCreditPerDay,
-      totalShedLossRs: lossCalc.totalShedLossRs,
-      lossPerHen: lossCalc.lossPerHen,
-      shedDeadHens: lossCalc.totalShedDeadHens,
-      shedCrackedEggs: lossCalc.totalShedCrackedEggs,
-      shedBreakdown: lossCalc.perShedBreakdown,
+      dailyFarmRecordId: latestFarmRecord.id,
+      dailyFarmRecordDate: latestFarmRecord.recordDate,
+      farmOutcome: latestFarmRecord.outcome,
+      farmGrossRevenuePkr: latestFarmRecord.grossRevenuePkr,
+      farmTotalExpensesPkr: latestFarmRecord.totalExpensesPkr,
+      farmNetProfitOrLossPkr: latestFarmRecord.netProfitOrLossPkr,
+      farmEggMarketPricePkr: latestFarmRecord.eggMarketPricePkr,
+      mudarabahInvestorPoolPkr: latestFarmRecord.investorPoolSharePkr,
+      mudarabahMudaribSharePkr: latestFarmRecord.mudaribSharePkr,
+      mudarabahBasis: 'actual_farm_record',
     };
 
     tx.set(doc(db, 'collections', dailyLockDocId), sanitizeFirestorePayload(record));
 
+    // Preserve existing user wallet balance intact; strictly add actual profit share (>= 0)
     const newBalance = (Number(currentUser.walletBalance) || 0) + finalCreditPerDay;
 
     const userUpdatePayload: Record<string, any> = {
@@ -2579,6 +2744,613 @@ export async function cloudGetUserOrders(userId: string, limitCount = 50): Promi
   return list;
 }
 
+// ---------------- PART 1: 50/50 MUDARABAH LEDGER, RESERVE & 2-MONTH CAPITAL EXIT ----------------
+
+export async function cloudAdminUnlockPayoutAccount(
+  adminUser: UserAccount,
+  targetUserId: string
+): Promise<void> {
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Admin can unlock a bound personal payout account.');
+  }
+  const userRef = doc(db, 'users', targetUserId);
+  const userSnap = await getDoc(userRef);
+  if (!userSnap.exists()) {
+    throw new Error('Target user account not found.');
+  }
+  const userData = userSnap.data() as UserAccount;
+  const oldKey = userData.lockedPayoutAccountKey
+    ? normalizePayoutAccountKey(userData.lockedPayoutAccountKey)
+    : userData.lockedPayoutAccountNumber
+    ? normalizePayoutAccountKey(userData.lockedPayoutAccountNumber)
+    : '';
+
+  const batch = writeBatch(db);
+  batch.update(userRef, {
+    lockedPayoutAccountKey: '',
+    lockedPayoutAccountNumber: '',
+    lockedPayoutAccountTitle: '',
+    lockedPayoutGateway: '',
+    lockedPayoutBankName: '',
+    lockedPayoutAccountSetAt: '',
+  });
+  if (oldKey) {
+    batch.delete(doc(db, 'payoutAccountLocks', oldKey));
+  }
+  await batch.commit();
+}
+
+export async function cloudGetMudarabahReserve(): Promise<MudarabahReserveState> {
+  const ref = doc(db, 'mudarabahReserve', 'default');
+  const snap = await getDoc(ref);
+  if (snap.exists()) {
+    return snap.data() as MudarabahReserveState;
+  }
+  return {
+    id: 'default',
+    balancePkr: 0,
+    totalContributionsPkr: 0,
+    totalLossOffsetsPkr: 0,
+    lastUpdatedAt: new Date().toISOString(),
+  };
+}
+
+export async function cloudAdjustMudarabahReserve(
+  adminUser: UserAccount,
+  deltaPkr: number,
+  note?: string
+): Promise<MudarabahReserveState> {
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Admin can adjust the Mudarabah Profit Reserve.');
+  }
+  const cleanDelta = Math.round(Number(deltaPkr) || 0);
+  if (!Number.isFinite(cleanDelta) || cleanDelta === 0) {
+    throw new Error('Please enter a non-zero reserve adjustment amount in PKR.');
+  }
+
+  const ref = doc(db, 'mudarabahReserve', 'default');
+  const nowIso = new Date().toISOString();
+  let nextState: MudarabahReserveState | null = null;
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    const current: MudarabahReserveState = snap.exists()
+      ? (snap.data() as MudarabahReserveState)
+      : {
+          id: 'default',
+          balancePkr: 0,
+          totalContributionsPkr: 0,
+          totalLossOffsetsPkr: 0,
+          lastUpdatedAt: nowIso,
+        };
+
+    const nextBalance = Math.max(0, Math.round((Number(current.balancePkr) || 0) + cleanDelta));
+    nextState = {
+      id: 'default',
+      balancePkr: nextBalance,
+      totalContributionsPkr:
+        (Number(current.totalContributionsPkr) || 0) + (cleanDelta > 0 ? cleanDelta : 0),
+      totalLossOffsetsPkr:
+        (Number(current.totalLossOffsetsPkr) || 0) + (cleanDelta < 0 ? Math.abs(cleanDelta) : 0),
+      lastUpdatedAt: nowIso,
+      lastUpdatedBy: adminUser.email || adminUser.fullName,
+      notes: note?.trim() || current.notes,
+    };
+
+    tx.set(ref, sanitizeFirestorePayload(nextState));
+  });
+
+  if (!nextState) throw new Error('Failed to update Mudarabah reserve.');
+  return nextState;
+}
+
+export async function cloudGetMudarabahPeriods(limitCount = 40): Promise<MudarabahPeriodRecord[]> {
+  const ref = collection(db, 'mudarabahPeriods');
+  let snap;
+  try {
+    snap = await getDocs(query(ref, orderBy('settledAt', 'desc'), limit(limitCount)));
+  } catch {
+    snap = await getDocs(query(ref, limit(limitCount)));
+  }
+  const list: MudarabahPeriodRecord[] = [];
+  snap.forEach((d) => list.push(d.data() as MudarabahPeriodRecord));
+  list.sort((a, b) => new Date(b.settledAt).getTime() - new Date(a.settledAt).getTime());
+  return list;
+}
+
+/**
+ * Settles a Real Farm 50/50 Mudarabah Period:
+ * - Strictly preserves all existing user packages, activeHens, referrals, and history.
+ * - On Net Profit > 0: credits each eligible investor's proportional 50% pool share to walletBalance.
+ * - On Net Loss < 0 (normal business loss): offsets reserve first, then records proportional capital
+ *   loss in additive `capitalLossAdjustmentsTotal` (and updates active 2-month Capital Exit notices
+ *   so capital under notice stays subject to actual farm P&L). Pak Hen Farm takes Rs. 0 fee.
+ * - On Negligence/Breach: records Mudarib liability; investors and reserve remain untouched.
+ */
+export async function cloudSettleMudarabahPeriod(
+  adminUser: UserAccount,
+  input: MudarabahPeriodInput
+): Promise<{ record: MudarabahPeriodRecord; reserve: MudarabahReserveState }> {
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Admin can settle a Mudarabah accounting period.');
+  }
+  if (!input.periodLabel?.trim()) {
+    throw new Error('Please enter a period label (e.g. April 2026 - Cycle 1).');
+  }
+  if (!input.periodStart || !input.periodEnd || new Date(input.periodEnd) <= new Date(input.periodStart)) {
+    throw new Error('Period end date must be after period start date.');
+  }
+  if (input.mudaribNegligenceRecorded && !input.negligenceNote?.trim()) {
+    throw new Error('Please record a brief audit note when marking Mudarib negligence/breach.');
+  }
+
+  const [reserve, users, activeExitsSnap] = await Promise.all([
+    cloudGetMudarabahReserve(),
+    cloudGetAdminUsers(500),
+    getDocs(
+      query(
+        collection(db, 'capitalExitRequests'),
+        where('status', 'in', ['notice_active', 'ready_for_settlement']),
+        limit(200)
+      )
+    ),
+  ]);
+
+  const activeExitRequests: CapitalExitRequest[] = [];
+  activeExitsSnap.forEach((d) => activeExitRequests.push(d.data() as CapitalExitRequest));
+
+  const distribution = calculateMudarabahDistribution(input, users, reserve.balancePkr);
+  const nowIso = new Date().toISOString();
+  const periodId =
+    'MUD-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
+
+  const record: MudarabahPeriodRecord = {
+    id: periodId,
+    periodLabel: input.periodLabel.trim(),
+    periodStart: input.periodStart,
+    periodEnd: input.periodEnd,
+    eggsSold: Math.max(0, Number(input.eggsSold) || 0),
+    actualMarketPricePkr: Math.max(0, Number(input.actualMarketPricePkr) || 0),
+    eggRevenuePkr: distribution.financials.eggRevenuePkr,
+    otherFarmIncomePkr: distribution.financials.otherFarmIncomePkr,
+    totalRevenuePkr: distribution.financials.totalRevenuePkr,
+    feedCostPkr: distribution.financials.feedCostPkr,
+    medicineVaccinesCostPkr: distribution.financials.medicineVaccinesCostPkr,
+    staffSalariesCostPkr: distribution.financials.staffSalariesCostPkr,
+    otherOperationalExpensesPkr: distribution.financials.otherOperationalExpensesPkr,
+    naturalMortalityLossAdjustmentPkr: distribution.financials.naturalMortalityLossAdjustmentPkr,
+    totalExpensesPkr: distribution.financials.totalExpensesPkr,
+    netProfitOrLossPkr: distribution.financials.netProfitOrLossPkr,
+    outcome: distribution.financials.outcome,
+    reserveBeforePkr: distribution.reserveBeforePkr,
+    reserveContributionPkr: distribution.reserveContributionPkr,
+    reserveOffsetUsedPkr: distribution.reserveOffsetUsedPkr,
+    reserveAfterPkr: distribution.reserveAfterPkr,
+    distributableNetProfitPkr: distribution.distributableNetProfitPkr,
+    mudaribSharePkr: distribution.mudaribSharePkr,
+    mudaribManagementFeePkr: distribution.mudaribManagementFeePkr,
+    mudaribLiabilityPkr: distribution.mudaribLiabilityPkr,
+    investorPoolSharePkr: distribution.investorPoolSharePkr,
+    investorCapitalLossPoolPkr: distribution.investorCapitalLossPoolPkr,
+    mudaribNegligenceRecorded: !!input.mudaribNegligenceRecorded,
+    negligenceNote: input.negligenceNote?.trim() || undefined,
+    notes: input.notes?.trim() || undefined,
+    totalActiveCapitalPkr: distribution.totalActiveCapitalPkr,
+    eligibleInvestorCount: distribution.allocations.length,
+    allocations: distribution.allocations,
+    settledAt: nowIso,
+    settledBy: adminUser.email || adminUser.fullName,
+  };
+
+  const nextReserve: MudarabahReserveState = {
+    id: 'default',
+    balancePkr: distribution.reserveAfterPkr,
+    totalContributionsPkr:
+      (Number(reserve.totalContributionsPkr) || 0) + distribution.reserveContributionPkr,
+    totalLossOffsetsPkr:
+      (Number(reserve.totalLossOffsetsPkr) || 0) + distribution.reserveOffsetUsedPkr,
+    lastUpdatedAt: nowIso,
+    lastUpdatedBy: adminUser.email || adminUser.fullName,
+    notes: `Updated by period ${record.periodLabel}`,
+  };
+
+  // Index users by id for exact additive writes
+  const userMap = new Map<string, UserAccount>();
+  users.forEach((u) => userMap.set(u.id, u));
+
+  // Index active exit requests by userId so capital under 2-month notice reflects actual farm loss
+  const exitsByUser = new Map<string, CapitalExitRequest[]>();
+  activeExitRequests.forEach((req) => {
+    const arr = exitsByUser.get(req.userId) || [];
+    arr.push(req);
+    exitsByUser.set(req.userId, arr);
+  });
+
+  // Collect write operations and commit in safe batches (< 400 ops per Firestore batch)
+  type BatchOp = (batch: ReturnType<typeof writeBatch>) => void;
+  const ops: BatchOp[] = [];
+
+  ops.push((b) => b.set(doc(db, 'mudarabahPeriods', periodId), sanitizeFirestorePayload(record)));
+  ops.push((b) => b.set(doc(db, 'mudarabahReserve', 'default'), sanitizeFirestorePayload(nextReserve)));
+
+  for (const alloc of distribution.allocations) {
+    const userDoc = userMap.get(alloc.userId);
+    if (!userDoc) continue;
+
+    if (alloc.profitCreditPkr > 0) {
+      const nextWallet = Math.round((Number(userDoc.walletBalance) || 0) + alloc.profitCreditPkr);
+      ops.push((b) =>
+        b.update(doc(db, 'users', alloc.userId), {
+          walletBalance: nextWallet,
+        })
+      );
+
+      const alertId = `ALT-MUD-${periodId}-${alloc.userId.slice(-6)}`;
+      const titleEn = `50/50 Mudarabah Profit Credited (${record.periodLabel})`;
+      const titleUr = `50/50 مضاربہ منافع شامل کر دیا گیا (${record.periodLabel})`;
+      const messageEn = `Your proportional investor pool profit share of Rs. ${alloc.profitCreditPkr.toLocaleString()} (based on Rs. ${alloc.activeCapitalPkr.toLocaleString()} active capital over ${alloc.activeDaysInPeriod} active days) has been credited to your wallet. Farm Net Profit: Rs. ${record.netProfitOrLossPkr.toLocaleString()} (50% Mudarib / 50% Investors).`;
+      const messageUr = `آپ کے فعال سرمایہ (${alloc.activeCapitalPkr.toLocaleString()} روپے) اور ${alloc.activeDaysInPeriod} فعال دنوں کے تناسب سے ${alloc.profitCreditPkr.toLocaleString()} روپے مضاربہ منافع آپ کے والٹ میں شامل کر دیا گیا ہے۔ فارم کا خالص منافع: ${record.netProfitOrLossPkr.toLocaleString()} روپے (50/50 مضاربہ)۔`;
+      const alert: UserAlert = {
+        id: alertId,
+        userId: alloc.userId,
+        shedId: 'FARM-MUDARABAH',
+        type: 'admin_message',
+        titleEn,
+        titleUr,
+        messageEn,
+        messageUr,
+        title: titleEn,
+        titleUrdu: titleUr,
+        message: messageEn,
+        messageUrdu: messageUr,
+        createdAt: nowIso,
+        read: false,
+      };
+      ops.push((b) => b.set(doc(db, 'alerts', alertId), sanitizeFirestorePayload(alert)));
+    } else if (alloc.capitalLossDeductionPkr > 0) {
+      const nextCapitalLoss = Math.round(
+        (Number(userDoc.capitalLossAdjustmentsTotal) || 0) + alloc.capitalLossDeductionPkr
+      );
+      ops.push((b) =>
+        b.update(doc(db, 'users', alloc.userId), {
+          capitalLossAdjustmentsTotal: nextCapitalLoss,
+        })
+      );
+
+      // Keep active 2-month capital exit requests subject to actual farm P&L during notice
+      const userActiveExits = exitsByUser.get(alloc.userId) || [];
+      if (userActiveExits.length > 0 && alloc.activeCapitalPkr > 0) {
+        const lossRate = alloc.capitalLossDeductionPkr / alloc.activeCapitalPkr;
+        for (const exitReq of userActiveExits) {
+          const exitShareLoss = Math.round(exitReq.requestedCapitalPkr * lossRate);
+          if (exitShareLoss > 0) {
+            const nextCumAdj =
+              Math.round(Number(exitReq.cumulativePnLAdjustmentDuringNoticePkr) || 0) - exitShareLoss;
+            ops.push((b) =>
+              b.update(doc(db, 'capitalExitRequests', exitReq.id), {
+                cumulativePnLAdjustmentDuringNoticePkr: nextCumAdj,
+              })
+            );
+          }
+        }
+      }
+
+      const alertId = `ALT-MUDL-${periodId}-${alloc.userId.slice(-6)}`;
+      const titleEn = `Mudarabah Business Loss Sharing Notice (${record.periodLabel})`;
+      const titleUr = `مضاربہ کاروباری نقصان شراکت داری نوٹس (${record.periodLabel})`;
+      const messageEn = `Real farm period recorded a Net Loss of Rs. ${Math.abs(record.netProfitOrLossPkr).toLocaleString()}. Reserve offset used: Rs. ${record.reserveOffsetUsedPkr.toLocaleString()}. Your proportional capital loss share is Rs. ${alloc.capitalLossDeductionPkr.toLocaleString()}. Per Shariah Mudarabah rules, Pak Hen Farm received Rs. 0 profit and Rs. 0 management fee.`;
+      const messageUr = `اس دورانیے میں فارم کا حقیقی خالص نقصان ${Math.abs(record.netProfitOrLossPkr).toLocaleString()} روپے رہا۔ ریزرو سے ${record.reserveOffsetUsedPkr.toLocaleString()} روپے پورا کیا گیا اور آپ کے سرمایہ کا متناسب حصہ ${alloc.capitalLossDeductionPkr.toLocaleString()} روپے رہا۔ شرعی مضاربہ کے مطابق پاک ہین فارم نے 0 منافع اور 0 فیس لی۔`;
+      const alert: UserAlert = {
+        id: alertId,
+        userId: alloc.userId,
+        shedId: 'FARM-MUDARABAH',
+        type: 'mortality',
+        titleEn,
+        titleUr,
+        messageEn,
+        messageUr,
+        title: titleEn,
+        titleUrdu: titleUr,
+        message: messageEn,
+        messageUrdu: messageUr,
+        financialLossDeducted: alloc.capitalLossDeductionPkr,
+        amountDeducted: alloc.capitalLossDeductionPkr,
+        createdAt: nowIso,
+        read: false,
+      };
+      ops.push((b) => b.set(doc(db, 'alerts', alertId), sanitizeFirestorePayload(alert)));
+    }
+  }
+
+  const BATCH_CHUNK = 350;
+  for (let i = 0; i < ops.length; i += BATCH_CHUNK) {
+    const batch = writeBatch(db);
+    const slice = ops.slice(i, i + BATCH_CHUNK);
+    slice.forEach((op) => op(batch));
+    await batch.commit();
+  }
+
+  return { record, reserve: nextReserve };
+}
+
+export async function cloudGetUserCapitalExits(
+  userId: string,
+  limitCount = 40
+): Promise<CapitalExitRequest[]> {
+  const snap = await getDocs(
+    query(collection(db, 'capitalExitRequests'), where('userId', '==', userId), limit(limitCount))
+  );
+  const list: CapitalExitRequest[] = [];
+  snap.forEach((d) => list.push(d.data() as CapitalExitRequest));
+  list.sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+  return list;
+}
+
+export async function cloudGetAdminCapitalExits(limitCount = 100): Promise<CapitalExitRequest[]> {
+  const ref = collection(db, 'capitalExitRequests');
+  let snap;
+  try {
+    snap = await getDocs(query(ref, orderBy('requestedAt', 'desc'), limit(limitCount)));
+  } catch {
+    snap = await getDocs(query(ref, limit(limitCount)));
+  }
+  const list: CapitalExitRequest[] = [];
+  snap.forEach((d) => list.push(d.data() as CapitalExitRequest));
+  list.sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+  return list;
+}
+
+export async function cloudRequestCapitalExit(
+  user: UserAccount,
+  details: {
+    requestedCapitalPkr: number;
+    payoutGateway: string;
+    payoutAccountNumber: string;
+    payoutAccountTitle: string;
+    payoutBankName?: string;
+    userNote?: string;
+  }
+): Promise<{ request: CapitalExitRequest; updatedUser: UserAccount }> {
+  const cleanNum = (details.payoutAccountNumber || '').trim();
+  const cleanTitle = (details.payoutAccountTitle || '').trim();
+  const cleanGateway = (details.payoutGateway || 'Easypaisa').trim();
+  const cleanBankName = (details.payoutBankName || '').trim();
+
+  const recipientCheck = validateWithdrawalRecipient(cleanTitle, cleanNum, user.phone);
+  if (!recipientCheck.valid) {
+    throw new Error(recipientCheck.error || 'Please enter a valid personal receiver name and account number.');
+  }
+
+  const accountKey = normalizePayoutAccountKey(cleanNum);
+  if (!accountKey || accountKey.length < 7) {
+    throw new Error('Please enter a valid personal Bank / Wallet account number or IBAN.');
+  }
+
+  const existingExits = await cloudGetUserCapitalExits(user.id, 40);
+  const userRef = doc(db, 'users', user.id);
+  const lockRef = doc(db, 'payoutAccountLocks', accountKey);
+  const reqId =
+    'CEXIT-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
+  const reqRef = doc(db, 'capitalExitRequests', reqId);
+
+  const now = new Date();
+  const schedule = calculateCapitalExitNoticeSchedule(now, now, CAPITAL_EXIT_NOTICE_MONTHS);
+
+  let createdRequest: CapitalExitRequest | null = null;
+  let updatedUser: UserAccount | null = null;
+
+  await runTransaction(db, async (tx) => {
+    const [userSnap, lockSnap] = await Promise.all([tx.get(userRef), tx.get(lockRef)]);
+    if (!userSnap.exists()) {
+      throw new Error('User account not found.');
+    }
+    const userData = userSnap.data() as UserAccount;
+    if (isUserLocked(userData)) {
+      throw new Error(`Your account is ${userData.status || 'suspended'}. Capital exit requests are locked.`);
+    }
+
+    const existingLockOwner = lockSnap.exists()
+      ? String((lockSnap.data() as PayoutAccountLock).userId || '')
+      : null;
+
+    const bindingCheck = validatePersonalPayoutAccountBinding({
+      userId: user.id,
+      requestedAccountNumber: cleanNum,
+      userLockedAccountKey: userData.lockedPayoutAccountKey,
+      userLockedAccountNumber: userData.lockedPayoutAccountNumber,
+      existingLockOwnerUserId: existingLockOwner,
+    });
+    if (!bindingCheck.valid) {
+      throw new Error(bindingCheck.error || 'Personal payout account policy violation.');
+    }
+
+    const activePrincipalCapitalPkr = calculateUserActivePrincipalCapital(userData, now);
+    const exitCheck = validateCapitalExitRequest({
+      requestedCapitalPkr: details.requestedCapitalPkr,
+      activePrincipalCapitalPkr,
+      existingExitRequests: existingExits,
+    });
+    if (!exitCheck.valid) {
+      throw new Error(exitCheck.error || 'Invalid capital exit request.');
+    }
+
+    const userPatch: Record<string, any> = {};
+    if (!userData.lockedPayoutAccountKey) {
+      userPatch.lockedPayoutAccountKey = bindingCheck.normalizedKey;
+      userPatch.lockedPayoutAccountNumber = cleanNum;
+      userPatch.lockedPayoutAccountTitle = cleanTitle;
+      userPatch.lockedPayoutGateway = cleanGateway;
+      userPatch.lockedPayoutBankName = cleanBankName;
+      userPatch.lockedPayoutAccountSetAt = schedule.requestedAtIso;
+      tx.update(userRef, userPatch);
+    }
+
+    if (!lockSnap.exists()) {
+      const lockPayload: PayoutAccountLock = {
+        accountKey: bindingCheck.normalizedKey,
+        userId: user.id,
+        userEmail: userData.email || user.email,
+        userName: userData.fullName || user.fullName,
+        accountNumberDisplay: cleanNum,
+        accountTitle: cleanTitle,
+        gateway: cleanGateway,
+        bankName: cleanBankName || undefined,
+        lockedAt: schedule.requestedAtIso,
+      };
+      tx.set(lockRef, sanitizeFirestorePayload(lockPayload));
+    }
+
+    const exitRequest: CapitalExitRequest = {
+      id: reqId,
+      userId: user.id,
+      userName: userData.fullName || user.fullName,
+      userEmail: userData.email || user.email,
+      requestedCapitalPkr: Math.round(details.requestedCapitalPkr),
+      activeCapitalAtRequestPkr: activePrincipalCapitalPkr,
+      noticeMonths: CAPITAL_EXIT_NOTICE_MONTHS,
+      requestedAt: schedule.requestedAtIso,
+      noticeEndsAt: schedule.noticeEndsAtIso,
+      status: 'notice_active',
+      subjectToActualFarmPnL: true,
+      cumulativePnLAdjustmentDuringNoticePkr: 0,
+      payoutGateway: cleanGateway,
+      payoutAccountNumber: cleanNum,
+      payoutAccountTitle: cleanTitle,
+      payoutBankName: cleanBankName || undefined,
+      userNote: details.userNote?.trim() || undefined,
+    };
+
+    tx.set(reqRef, sanitizeFirestorePayload(exitRequest));
+
+    createdRequest = exitRequest;
+    updatedUser = {
+      ...userData,
+      ...userPatch,
+    };
+  });
+
+  if (!createdRequest || !updatedUser) {
+    throw new Error('Failed to submit 2-month capital exit notice.');
+  }
+
+  return { request: createdRequest, updatedUser };
+}
+
+export async function cloudCancelCapitalExit(
+  actorUser: UserAccount,
+  requestId: string,
+  reason?: string
+): Promise<void> {
+  const reqRef = doc(db, 'capitalExitRequests', requestId);
+  const nowIso = new Date().toISOString();
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(reqRef);
+    if (!snap.exists()) {
+      throw new Error('Capital exit notice not found.');
+    }
+    const req = snap.data() as CapitalExitRequest;
+    if (actorUser.role !== 'admin' && req.userId !== actorUser.id) {
+      throw new Error('You do not have permission to cancel this capital exit notice.');
+    }
+    if (req.status === 'settled' || req.status === 'cancelled') {
+      throw new Error(`This capital exit notice is already ${req.status}.`);
+    }
+
+    tx.update(reqRef, {
+      status: 'cancelled',
+      cancelledAt: nowIso,
+      adminNote: reason?.trim() || req.adminNote || `Cancelled by ${actorUser.role}`,
+    });
+  });
+}
+
+export async function cloudSettleCapitalExit(
+  adminUser: UserAccount,
+  requestId: string,
+  options?: {
+    pnlAdjustmentOverridePkr?: number;
+    adminNote?: string;
+    allowEarlySettlement?: boolean;
+  }
+): Promise<CapitalExitRequest> {
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Admin can settle a capital exit notice.');
+  }
+  const reqRef = doc(db, 'capitalExitRequests', requestId);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  let settledReq: CapitalExitRequest | null = null;
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(reqRef);
+    if (!snap.exists()) {
+      throw new Error('Capital exit notice not found.');
+    }
+    const req = snap.data() as CapitalExitRequest;
+    if (req.status === 'settled' || req.status === 'cancelled') {
+      throw new Error(`This capital exit notice is already ${req.status}.`);
+    }
+
+    const isMatured = now.getTime() >= new Date(req.noticeEndsAt).getTime();
+    if (!isMatured && !options?.allowEarlySettlement) {
+      throw new Error(
+        `2-month notice period ends on ${new Date(req.noticeEndsAt).toLocaleDateString()}. Capital remains active and subject to farm P&L until maturity.`
+      );
+    }
+
+    const pnlAdj =
+      typeof options?.pnlAdjustmentOverridePkr === 'number' && Number.isFinite(options.pnlAdjustmentOverridePkr)
+        ? Math.round(options.pnlAdjustmentOverridePkr)
+        : Math.round(Number(req.cumulativePnLAdjustmentDuringNoticePkr) || 0);
+
+    const settlement = calculateCapitalExitSettlement(req.requestedCapitalPkr, pnlAdj);
+
+    const updatedFields: Partial<CapitalExitRequest> = {
+      status: 'settled',
+      cumulativePnLAdjustmentDuringNoticePkr: settlement.netPnLAdjustmentDuringNoticePkr,
+      finalSettlementPkr: settlement.finalSettlementPkr,
+      settledAt: nowIso,
+      settledBy: adminUser.email || adminUser.fullName,
+      adminNote: options?.adminNote?.trim() || req.adminNote,
+    };
+
+    tx.update(reqRef, sanitizeFirestorePayload(updatedFields));
+
+    const alertId = `ALT-CEXIT-${req.id.slice(-8)}`;
+    const titleEn = '2-Month Capital Exit Notice Settled';
+    const titleUr = '2 ماہ کا سرمایہ واپسی نوٹس مکمل ہو گیا';
+    const messageEn = `Your capital exit request (${req.id}) for Rs. ${req.requestedCapitalPkr.toLocaleString()} has been settled at Rs. ${settlement.finalSettlementPkr.toLocaleString()} (actual farm P&L adjustment during notice: ${settlement.netPnLAdjustmentDuringNoticePkr >= 0 ? '+' : ''}Rs. ${settlement.netPnLAdjustmentDuringNoticePkr.toLocaleString()}) to your personal account ${req.payoutAccountNumber}.`;
+    const messageUr = `آپ کی ${req.requestedCapitalPkr.toLocaleString()} روپے سرمایہ واپسی کی درخواست (${req.id}) حقیقی فارم نفع/نقصان ایڈجسٹمنٹ (${settlement.netPnLAdjustmentDuringNoticePkr >= 0 ? '+' : ''}Rs. ${settlement.netPnLAdjustmentDuringNoticePkr.toLocaleString()}) کے بعد ${settlement.finalSettlementPkr.toLocaleString()} روپے پر آپ کے ذاتی اکاؤنٹ ${req.payoutAccountNumber} میں سیٹل کر دی گئی ہے۔`;
+    const alert: UserAlert = {
+      id: alertId,
+      userId: req.userId,
+      shedId: 'FARM-MUDARABAH',
+      type: 'admin_message',
+      titleEn,
+      titleUr,
+      messageEn,
+      messageUr,
+      title: titleEn,
+      titleUrdu: titleUr,
+      message: messageEn,
+      messageUrdu: messageUr,
+      createdAt: nowIso,
+      read: false,
+    };
+    tx.set(doc(db, 'alerts', alertId), sanitizeFirestorePayload(alert));
+
+    settledReq = {
+      ...req,
+      ...updatedFields,
+    } as CapitalExitRequest;
+  });
+
+  if (!settledReq) throw new Error('Failed to settle capital exit notice.');
+  return settledReq;
+}
+
+
 export async function cloudGetAdminOrders(limitCount = 100): Promise<HenOrder[]> {
   const ordersRef = collection(db, 'orders');
   let snap;
@@ -2698,6 +3470,123 @@ export async function cloudGetAdminMedicalPayments(limitCount = 100): Promise<Me
   list.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
   return list;
 }
+
+// ---------------- PART 2: ADMIN DAILY / PERIODIC FARM RECORDS ----------------
+
+export async function cloudGetLatestDailyFarmRecord(): Promise<DailyFarmRecord | null> {
+  const snap = await getDoc(doc(db, 'dailyFarmRecords', 'latest'));
+  if (!snap.exists()) return null;
+  const data = snap.data() as DailyFarmRecord;
+  return data && data.id ? data : null;
+}
+
+export async function cloudGetDailyFarmRecords(limitCount = 45): Promise<DailyFarmRecord[]> {
+  const ref = collection(db, 'dailyFarmRecords');
+  let snap;
+  try {
+    snap = await getDocs(query(ref, orderBy('recordedAt', 'desc'), limit(limitCount + 1)));
+  } catch {
+    snap = await getDocs(query(ref, limit(limitCount + 1)));
+  }
+  const list: DailyFarmRecord[] = [];
+  snap.forEach((d) => {
+    if (d.id === 'latest') return;
+    list.push(d.data() as DailyFarmRecord);
+  });
+  list.sort((a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime());
+  return list.slice(0, limitCount);
+}
+
+/**
+ * Records an actual daily or periodic farm performance entry from Admin Portal.
+ * Saves both an immutable historical log doc and updates the fast `dailyFarmRecords/latest`
+ * pointer used by the User Dashboard and Collect Daily Eggs transaction.
+ * Strictly preserves all existing user balances, active hens, and transaction history.
+ */
+export async function cloudSaveDailyFarmRecord(
+  adminUser: UserAccount,
+  input: DailyFarmRecordInput
+): Promise<DailyFarmRecord> {
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Admin can record daily/periodic farm figures.');
+  }
+  if (!input.recordDate?.trim()) {
+    throw new Error('Please select a record date.');
+  }
+  if ((Number(input.aliveHensCount) || 0) <= 0) {
+    throw new Error('Alive hens count must be greater than 0.');
+  }
+
+  const calc = calculateDailyFarmRecordFinancials(input);
+  const nowIso = new Date().toISOString();
+  const cleanDate = input.recordDate.trim().slice(0, 10);
+  const recordId =
+    `DFR-${cleanDate}-` + Date.now().toString(36).toUpperCase().slice(-5);
+
+  const record: DailyFarmRecord = {
+    id: recordId,
+    recordDate: cleanDate,
+    periodType: input.periodType === 'periodic' ? 'periodic' : 'daily',
+    periodLabel: input.periodLabel?.trim() || `${cleanDate} (${input.periodType === 'periodic' ? 'Periodic' : 'Daily'} Farm Record)`,
+    aliveHensCount: calc.aliveHensCount,
+    naturalMortalityCount: calc.naturalMortalityCount,
+    eggsProduced: calc.eggsProduced,
+    eggsSold: calc.eggsSold,
+    eggMarketPricePkr: calc.eggMarketPricePkr,
+    otherFarmIncomePkr: calc.otherFarmIncomePkr,
+    eggSalesRevenuePkr: calc.eggSalesRevenuePkr,
+    grossRevenuePkr: calc.grossRevenuePkr,
+    feedCostPkr: calc.feedCostPkr,
+    medicineVaccineCostPkr: calc.medicineVaccineCostPkr,
+    staffSalariesPkr: calc.staffSalariesPkr,
+    otherFarmExpensesPkr: calc.otherFarmExpensesPkr,
+    totalExpensesPkr: calc.totalExpensesPkr,
+    netProfitOrLossPkr: calc.netProfitOrLossPkr,
+    outcome: calc.outcome,
+    mudaribSharePkr: calc.mudaribSharePkr,
+    investorPoolSharePkr: calc.investorPoolSharePkr,
+    investorProfitPerAliveHenPkr: calc.investorProfitPerAliveHenPkr,
+    eggsProducedPerAliveHen: calc.eggsProducedPerAliveHen,
+    notes: input.notes?.trim() || undefined,
+    recordedAt: nowIso,
+    recordedBy: adminUser.email || adminUser.fullName,
+  };
+
+  const payload = sanitizeFirestorePayload(record);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'dailyFarmRecords', recordId), payload);
+  batch.set(doc(db, 'dailyFarmRecords', 'latest'), payload);
+  await batch.commit();
+
+  return record;
+}
+
+// ---------------- PART 3: MUDARABAH AGREEMENT ACCEPTANCE (ADDITIVE ONLY) ----------------
+
+/**
+ * Records a user's acceptance of the Shariah 50/50 Mudarabah Agreement.
+ * Strictly uses targeted updateDoc — NEVER overwrites walletBalance, activeHens, or packages.
+ */
+export async function cloudAcceptMudarabahAgreement(
+  userId: string,
+  version: string
+): Promise<{ acceptedAt: string; version: string }> {
+  const cleanUserId = (userId || '').trim();
+  const cleanVersion = (version || '').trim();
+  if (!cleanUserId) throw new Error('User ID is required to record agreement acceptance.');
+  if (!cleanVersion) throw new Error('Agreement version is required.');
+
+  const acceptedAt = new Date().toISOString();
+  const userRef = doc(db, 'users', cleanUserId);
+  await updateDoc(userRef, {
+    mudarabahAgreementAcceptedAt: acceptedAt,
+    mudarabahAgreementVersion: cleanVersion,
+  });
+
+  return { acceptedAt, version: cleanVersion };
+}
+
+
 
 
 

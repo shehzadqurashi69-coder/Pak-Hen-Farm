@@ -1,5 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { UserAccount, EggCollectionRecord, FarmShed, ShedCollectionBreakdown } from '../types/farm';
+import {
+  UserAccount,
+  EggCollectionRecord,
+  FarmShed,
+  DailyFarmRecord,
+} from '../types/farm';
 import {
   checkCollectionEligibility,
   calculateCycleEligibleHens,
@@ -7,16 +12,28 @@ import {
   getEarliestActivePackageStartIso,
   isUserLocked,
   INITIAL_SHEDS,
-  calculateMultiShedCollectionYield,
 } from '../utils/farmRules';
+import { calculateUserDailyCollectionFromFarmRecord } from '../utils/mudarabahRules';
 import { apiCollectEggs } from '../services/api';
 import { useActionLock } from '../utils/actionLock';
 import { t } from '../utils/translations';
-import { Egg, Clock, Sparkles, CheckCircle2, AlertCircle, ShieldAlert, Loader2 } from 'lucide-react';
+import {
+  Egg,
+  Clock,
+  Sparkles,
+  CheckCircle2,
+  AlertCircle,
+  ShieldAlert,
+  Loader2,
+  Scale,
+  TrendingUp,
+  TrendingDown,
+} from 'lucide-react';
 
 interface CollectEggCardProps {
   user: UserAccount;
   sheds?: FarmShed[];
+  latestFarmRecord?: DailyFarmRecord | null;
   onCollected: (record: EggCollectionRecord, updatedUser: UserAccount) => void;
   onExplorePackages: () => void;
   lang: 'en' | 'ur';
@@ -27,7 +44,7 @@ interface CollectEggCardProps {
 
 export const CollectEggCard: React.FC<CollectEggCardProps> = ({
   user,
-  sheds = INITIAL_SHEDS,
+  latestFarmRecord = null,
   onCollected,
   onExplorePackages,
   lang,
@@ -42,12 +59,12 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
   const [successInfo, setSuccessInfo] = useState<{
     eggs: number;
     cash: number;
-    normalIncome?: number;
-    shedLossDeduction?: number;
-    crackedEggsLost?: number;
-    shedBreakdown?: ShedCollectionBreakdown[];
-    missedDays?: number;
-    totalProfit?: number;
+    farmRecordDate?: string;
+    farmOutcome?: 'profit' | 'loss' | 'breakeven';
+    farmNetProfitOrLossPkr?: number;
+    farmEggMarketPricePkr?: number;
+    mudarabahInvestorPoolPkr?: number;
+    proportionalLossNotePkr?: number;
   } | null>(null);
   const [collectError, setCollectError] = useState<string | null>(null);
   const { isSubmitting: collecting, runLocked: runCollectLocked } = useActionLock();
@@ -68,7 +85,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
       : Math.max(0, Number(user.activeHens) || 0);
   const earliestPkgStartIso = getEarliestActivePackageStartIso(user.packages || [], now);
 
-  const { eligibleHens, midCycleHens, eligiblePackages } = calculateCycleEligibleHens(
+  const { eligibleHens, midCycleHens } = calculateCycleEligibleHens(
     user.packages || [],
     liveActiveHens,
     user.lastEggCollectionAt,
@@ -83,20 +100,17 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
   );
   const canCollectNow = eligibility.canCollect && eligibleHens > 0;
 
-  // Multi-Shed Mudarabah proportional yield preview strictly for matured/eligible hens
-  const multiShedYield = calculateMultiShedCollectionYield(
-    {
-      activeHens: eligibleHens,
-      packages: eligiblePackages.length > 0 ? eligiblePackages : user.packages,
-    },
-    sheds,
-    now
+  // Actual 50/50 Mudarabah farm performance share (NEVER fixed Rs. 30/egg)
+  const actualShare = calculateUserDailyCollectionFromFarmRecord(
+    eligibleHens > 0 ? eligibleHens : liveActiveHens,
+    latestFarmRecord
   );
-  const effectiveEggs = eligibleHens;
-  const effectiveNetCash = multiShedYield.finalWalletCredit;
+  const hasFarmRecord = actualShare.hasFarmRecord && !!latestFarmRecord;
+  const effectiveEggs = actualShare.eggsShare;
+  const effectiveNetCash = actualShare.finalWalletCreditPkr;
 
   const handleCollect = async () => {
-    if (!canCollectNow || userLocked) return;
+    if (!canCollectNow || userLocked || !hasFarmRecord) return;
 
     await runCollectLocked(async () => {
       try {
@@ -105,21 +119,21 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
         setSuccessInfo({
           eggs: res.record.eggsCollected,
           cash: res.record.cashEarned,
-          normalIncome: res.record.normalIncome,
-          shedLossDeduction: res.record.shedLossDeduction,
-          crackedEggsLost: res.record.crackedEggsLost,
-          shedBreakdown: res.record.shedBreakdown,
-          missedDays: res.missedDays,
-          totalProfit: res.totalProfit,
+          farmRecordDate: res.record.dailyFarmRecordDate,
+          farmOutcome: res.record.farmOutcome,
+          farmNetProfitOrLossPkr: res.record.farmNetProfitOrLossPkr,
+          farmEggMarketPricePkr: res.record.farmEggMarketPricePkr,
+          mudarabahInvestorPoolPkr: res.record.mudarabahInvestorPoolPkr,
+          proportionalLossNotePkr: res.record.shedLossDeduction,
         });
         onCollected(res.record, res.updatedUser);
 
         setTimeout(() => {
           setSuccessInfo(null);
-        }, 8000);
+        }, 9000);
       } catch (err: any) {
-        setCollectError(err.message || 'Error collecting eggs');
-        setTimeout(() => setCollectError(null), 6000);
+        setCollectError(err.message || 'Error collecting daily farm share');
+        setTimeout(() => setCollectError(null), 7000);
       }
     });
   };
@@ -146,25 +160,140 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
               <h2 className="text-lg sm:text-xl font-extrabold text-[#f4efe6]">
                 {strings.collectDailyEggsBtn}
               </h2>
-              <p className="text-xs text-[#f3df88]/80 font-medium">
-                {isUr ? '1 انڈا = 30 روپے نقد رقم | ہر 24 گھنٹے بعد دستی وصولی' : '1 Egg = Rs. 30 Cash | 24-Hour Manual Collection'}
+              <p className="text-xs text-[#f3df88]/85 font-medium">
+                {isUr
+                  ? 'حقیقی فارم کارکردگی کے مطابق 50/50 مضاربہ نفع و نقصان شراکت داری (کوئی مقررہ یا گارنٹی شدہ منافع نہیں) | 24 گھنٹے دستی وصولی'
+                  : 'Actual Farm Performance • 50/50 Mudarabah Profit & Loss Sharing (No Guaranteed Fixed Return) | 24-Hour Collection'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 rounded-xl border border-[#d4af37]/30 bg-[#051a10]/80 px-3 py-1.5 text-xs font-bold text-[#f3df88]">
-            <Sparkles className="h-4 w-4 text-[#d4af37]" />
+            <Scale className="h-4 w-4 text-[#d4af37]" />
             <span>
               {midCycleHens > 0
                 ? strings.midCycleHensNotice
                     .replace('{eligible}', String(eligibleHens))
                     .replace('{midCycle}', String(midCycleHens))
+                : hasFarmRecord && latestFarmRecord
+                ? isUr
+                  ? `${liveActiveHens} فعال مرغیاں • فارم ریکارڈ: ${latestFarmRecord.recordDate}`
+                  : `${liveActiveHens} Active Hens • Farm Log: ${latestFarmRecord.recordDate}`
                 : isUr
-                ? `${liveActiveHens} مرغیاں = اندازاً ${liveActiveHens} انڈے روزانہ`
-                : `${liveActiveHens} Hens = Estimated Daily ${liveActiveHens} Eggs (Andazan)`}
+                ? `${liveActiveHens} فعال مرغیاں • 50/50 مضاربہ`
+                : `${liveActiveHens} Active Hens • 50/50 Mudarabah`}
             </span>
           </div>
         </div>
+
+        {/* Transparent Actual Farm Performance Summary Strip */}
+        {!userLocked && liveActiveHens > 0 && (
+          hasFarmRecord && latestFarmRecord ? (
+            <div
+              className={`rounded-2xl border p-3.5 text-xs space-y-2.5 ${
+                actualShare.farmOutcome === 'loss'
+                  ? 'border-rose-500/40 bg-rose-950/35'
+                  : 'border-[#d4af37]/30 bg-[#051a10]/75'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#d4af37]/15 pb-2">
+                <div className="flex items-center gap-2 font-bold text-[#f3df88]">
+                  {actualShare.farmOutcome === 'loss' ? (
+                    <TrendingDown className="h-4 w-4 text-rose-400" />
+                  ) : (
+                    <TrendingUp className="h-4 w-4 text-emerald-400" />
+                  )}
+                  <span>
+                    {isUr
+                      ? `تازہ ترین حقیقی فارم رپورٹ (${latestFarmRecord.recordDate})`
+                      : `Latest Recorded Farm Performance (${latestFarmRecord.recordDate})`}
+                  </span>
+                </div>
+                <span
+                  className={`rounded-lg px-2 py-0.5 text-[10px] font-black uppercase ${
+                    actualShare.farmOutcome === 'profit'
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                      : actualShare.farmOutcome === 'loss'
+                      ? 'bg-rose-500/20 text-rose-300 border border-rose-500/35'
+                      : 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
+                  }`}
+                >
+                  {actualShare.farmOutcome === 'profit'
+                    ? isUr
+                      ? 'خالص منافع • 50/50 تقسیم'
+                      : 'Net Profit • 50/50 Split'
+                    : actualShare.farmOutcome === 'loss'
+                    ? isUr
+                      ? 'خالص نقصان • کوئی مقررہ ادائیگی نہیں'
+                      : 'Net Loss Day • Rs. 0 Credit'
+                    : isUr
+                    ? 'برابر (Break-Even)'
+                    : 'Break-Even Day'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/15 p-2">
+                  <span className="text-[10px] text-[#f4efe6]/60 block">
+                    {isUr ? 'زندہ مرغیاں / اموات' : 'Alive / Mortality'}
+                  </span>
+                  <span className="font-mono font-bold text-[#f4efe6]">
+                    {latestFarmRecord.aliveHensCount.toLocaleString()}
+                    {latestFarmRecord.naturalMortalityCount > 0 && (
+                      <span className="text-rose-300"> / -{latestFarmRecord.naturalMortalityCount}</span>
+                    )}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/15 p-2">
+                  <span className="text-[10px] text-[#f4efe6]/60 block">
+                    {isUr ? 'انڈے فروخت @ مارکیٹ ریٹ' : 'Eggs Sold @ Market Price'}
+                  </span>
+                  <span className="font-mono font-bold text-[#f3df88]">
+                    {latestFarmRecord.eggsSold.toLocaleString()} @ Rs. {latestFarmRecord.eggMarketPricePkr}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/15 p-2">
+                  <span className="text-[10px] text-[#f4efe6]/60 block">
+                    {isUr ? 'فارم خالص نفع/نقصان' : 'Farm Net P&L'}
+                  </span>
+                  <span
+                    className={`font-mono font-bold ${
+                      latestFarmRecord.netProfitOrLossPkr > 0
+                        ? 'text-emerald-300'
+                        : latestFarmRecord.netProfitOrLossPkr < 0
+                        ? 'text-rose-300'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {latestFarmRecord.netProfitOrLossPkr >= 0 ? '+' : '-'}Rs.{' '}
+                    {Math.abs(latestFarmRecord.netProfitOrLossPkr).toLocaleString()}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/25 p-2">
+                  <span className="text-[10px] text-[#f3df88]/80 block">
+                    {isUr ? 'آپ کا 50% انویسٹر حصہ' : 'Your 50% Pool Share'}
+                  </span>
+                  <span
+                    className={`font-mono font-black ${
+                      effectiveNetCash > 0 ? 'text-emerald-300' : 'text-amber-300'
+                    }`}
+                  >
+                    Rs. {effectiveNetCash.toLocaleString()}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-amber-500/35 bg-amber-950/35 px-4 py-3 text-xs text-amber-200/90 flex items-start gap-2.5">
+              <Scale className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                {isUr
+                  ? 'ایڈمن کی جانب سے آج کا حقیقی فارم ریکارڈ (انڈوں کی فروخت، مارکیٹ قیمت اور اخراجات) درج ہونے کا انتظار ہے۔ شرعی 50/50 مضاربہ کے تحت کوئی مقررہ یا گارنٹی شدہ یومیہ رقم نہیں دی جاتی۔'
+                  : "Awaiting Admin's actual daily farm record (eggs sold, market price & real farm expenses). Under 50/50 Shariah Mudarabah, daily distributions strictly reflect actual farm profit/loss with no fixed guaranteed payout."}
+              </span>
+            </div>
+          )
+        )}
 
         {/* Error Alert (Inline, No window.alert) */}
         {collectError && (
@@ -179,53 +308,29 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
           <div className="flex items-start gap-3 rounded-2xl border border-emerald-500/50 bg-emerald-950/90 p-4 text-emerald-200 animate-in fade-in slide-in-from-top-2 shadow-xl">
             <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-400 mt-0.5" />
             <div className="space-y-1.5 flex-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <p className="text-sm font-bold text-emerald-300">
-                  {isUr
-                    ? `مبارک ہو! آپ نے ${successInfo.eggs} انڈے وصول کر لیے ہیں۔`
-                    : `Success! You collected ${successInfo.eggs} Eggs.`}
-                </p>
-              </div>
-
-              {successInfo.shedLossDeduction && successInfo.shedLossDeduction > 0 ? (
-                <div className="text-xs space-y-1 bg-emerald-900/40 p-2.5 rounded-xl border border-emerald-500/30">
-                  <div className="flex items-center justify-between text-[#f4efe6]/80">
-                    <span>{isUr ? 'معمول کی آمدن (1:1 شرح):' : 'Normal Gross Income (1:1):'}</span>
-                    <span className="font-semibold text-emerald-300">Rs. {successInfo.normalIncome?.toLocaleString()}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-amber-300/90">
-                    <span>
-                      {isUr
-                        ? `شیڈ کے ٹوٹے انڈوں میں متناسب کٹوتی${successInfo.crackedEggsLost ? ` (${successInfo.crackedEggsLost} انڈے)` : ''}:`
-                        : `Proportional Cracked-Egg Loss${successInfo.crackedEggsLost ? ` (${successInfo.crackedEggsLost} eggs)` : ''}:`}
-                    </span>
-                    <span className="font-semibold text-rose-300">-Rs. {successInfo.shedLossDeduction.toLocaleString()}</span>
-                  </div>
-                  {successInfo.shedBreakdown && successInfo.shedBreakdown.length > 0 && (
-                    <div className="pt-1 border-t border-emerald-500/20 space-y-0.5 text-[11px] text-[#f3df88]/80">
-                      {successInfo.shedBreakdown.map((sb) => (
-                        <div key={sb.shedId} className="flex items-center justify-between font-mono">
-                          <span>{sb.shedId} ({sb.userHensInShed}/{sb.shedTotalHens} hens)</span>
-                          <span>
-                            {sb.lossDeductionRs > 0
-                              ? `-${sb.userCrackedEggsLost} eggs (-Rs. ${sb.lossDeductionRs.toLocaleString()})`
-                              : '0 loss'}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between border-t border-emerald-500/30 pt-1 font-bold text-white">
-                    <span>{isUr ? 'والٹ میں شامل حتمی رقم:' : 'Final Net Credited to Wallet:'}</span>
-                    <span className="text-[#f3df88] text-sm font-black">+Rs. {((successInfo.totalProfit || successInfo.cash)).toLocaleString()}</span>
-                  </div>
+              <p className="text-sm font-bold text-emerald-300">
+                {successInfo.farmOutcome === 'loss' || successInfo.cash === 0
+                  ? isUr
+                    ? `آج کا فارم ریکارڈ (${successInfo.farmRecordDate || ''}) محفوظ ہو گیا — ${successInfo.eggs} انڈے (خالص نقصان/برابر دن، Rs. 0 کریڈٹ)`
+                    : `Daily farm cycle logged (${successInfo.farmRecordDate || ''}) — ${successInfo.eggs} Eggs Share (Rs. 0 wallet credit on Net Loss / Break-Even day).`
+                  : isUr
+                  ? `مبارک ہو! حقیقی فارم کارکردگی (${successInfo.farmRecordDate || ''}) کے مطابق ${successInfo.eggs} انڈوں کا 50/50 مضاربہ منافع (+Rs. ${successInfo.cash.toLocaleString()}) آپ کے والٹ میں شامل کر دیا گیا ہے۔`
+                  : `Success! Based on actual farm performance (${successInfo.farmRecordDate || ''}), your 50/50 Mudarabah share for ${successInfo.eggs} Eggs (+Rs. ${successInfo.cash.toLocaleString()}) has been credited to your wallet.`}
+              </p>
+              {typeof successInfo.farmNetProfitOrLossPkr === 'number' && (
+                <div className="text-[11px] text-emerald-200/80 font-mono">
+                  {isUr ? 'فارم خالص نفع/نقصان:' : 'Farm Net P&L:'}{' '}
+                  {successInfo.farmNetProfitOrLossPkr >= 0 ? '+' : '-'}Rs.{' '}
+                  {Math.abs(successInfo.farmNetProfitOrLossPkr).toLocaleString()}
+                  {typeof successInfo.mudarabahInvestorPoolPkr === 'number' &&
+                    successInfo.mudarabahInvestorPoolPkr > 0 && (
+                      <>
+                        {' '}
+                        • {isUr ? '50% انویسٹر پول:' : '50% Investor Pool:'} Rs.{' '}
+                        {successInfo.mudarabahInvestorPoolPkr.toLocaleString()}
+                      </>
+                    )}
                 </div>
-              ) : (
-                <p className="text-xs text-emerald-300/80">
-                  {isUr
-                    ? `کل رقم +Rs. ${((successInfo.totalProfit || successInfo.cash)).toLocaleString()} براہِ راست آپ کے والٹ بیلنس میں شامل کر دی گئی ہے۔`
-                    : `+Rs. ${((successInfo.totalProfit || successInfo.cash)).toLocaleString()} cash immediately deposited into your visible wallet.`}
-                </p>
               )}
             </div>
           </div>
@@ -237,7 +342,14 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
             <div className="flex items-center justify-center gap-2 text-rose-300 font-bold text-sm">
               <ShieldAlert className="h-5 w-5 text-rose-400" />
               <span>
-                {strings.accountLockedBanner.replace('{status}', strings[`status${(user.status || 'suspended').charAt(0).toUpperCase() + (user.status || 'suspended').slice(1)}` as keyof typeof strings] || user.status || 'Suspended')}
+                {strings.accountLockedBanner.replace(
+                  '{status}',
+                  strings[
+                    `status${(user.status || 'suspended').charAt(0).toUpperCase() + (user.status || 'suspended').slice(1)}` as keyof typeof strings
+                  ] ||
+                    user.status ||
+                    'Suspended'
+                )}
               </span>
             </div>
             <p className="text-xs text-rose-200/70">
@@ -301,49 +413,47 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
             <button
               type="button"
               onClick={handleCollect}
-              disabled={collecting}
+              disabled={collecting || !hasFarmRecord}
               className="w-full relative group overflow-hidden rounded-2xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] p-4 sm:p-5 text-[#051a10] shadow-xl shadow-[#d4af37]/30 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer font-black text-base sm:text-lg flex items-center justify-center gap-3 border-2 border-[#fff2b2] disabled:opacity-60 disabled:cursor-not-allowed disabled:active:scale-100"
             >
               {collecting ? (
                 <>
                   <Loader2 className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10] animate-spin" />
                   <span>
-                    {isUr ? 'انڈے وصول کیے جا رہے ہیں...' : 'Collecting Daily Eggs...'}
+                    {isUr ? 'مضاربہ حصہ وصول کیا جا رہا ہے...' : 'Collecting Daily Mudarabah Share...'}
                   </span>
                 </>
-              ) : (
+              ) : !hasFarmRecord ? (
+                <>
+                  <Clock className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10]" />
+                  <span>
+                    {isUr
+                      ? 'روزانہ فارم رپورٹ زیرِ انتظار (50/50 مضاربہ)'
+                      : 'Awaiting Daily Farm Report (50/50 Mudarabah)'}
+                  </span>
+                </>
+              ) : actualShare.farmOutcome === 'profit' ? (
                 <>
                   <Egg className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10] group-hover:scale-110 transition-transform" />
                   <span>
                     {isUr
-                      ? `ابھی ${effectiveEggs} انڈے وصول کریں (+Rs. ${effectiveNetCash.toLocaleString()})`
-                      : `Collect Now: ${effectiveEggs} Eggs (+Rs. ${effectiveNetCash.toLocaleString()})`}
+                      ? `آج کا 50/50 حصہ وصول کریں: ${effectiveEggs} انڈے (+Rs. ${effectiveNetCash.toLocaleString()})`
+                      : `Collect Daily Share: ${effectiveEggs} Eggs (+Rs. ${effectiveNetCash.toLocaleString()})`}
                   </span>
                   <Sparkles className="h-5 w-5 text-[#051a10] group-hover:rotate-12 transition-transform" />
                 </>
-              )}
-            </button>
-            {multiShedYield.hasLoss && (
-              <div className="rounded-xl border border-amber-500/35 bg-[#051a10]/80 px-3.5 py-2.5 text-[11px] space-y-1">
-                <div className="flex items-center justify-between text-amber-300 font-bold">
+              ) : (
+                <>
+                  <Egg className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10]" />
                   <span>
                     {isUr
-                      ? 'شرعی مضاربہ متناسب کٹوتی (ٹوٹے انڈے):'
-                      : 'Mudarabah Proportional Cracked-Egg Adjustment:'}
+                      ? `آج کا فارم ریکارڈ درج کریں (${effectiveEggs} انڈے • Rs. 0 — خالص نقصان/برابر دن)`
+                      : `Log Daily Farm Share (${effectiveEggs} Eggs • Rs. 0 — Net Loss / Break-Even)`}
                   </span>
-                  <span className="font-mono text-rose-300">
-                    -{multiShedYield.totalCrackedEggsLost} {isUr ? 'انڈے' : 'Eggs'} (-Rs. {multiShedYield.userShareOfLoss.toLocaleString()})
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-2 text-[10px] text-[#f4efe6]/70 font-mono">
-                  {multiShedYield.perShedBreakdown.map((sb) => (
-                    <span key={sb.shedId} className="rounded-md bg-[#0a2618] border border-[#d4af37]/20 px-2 py-0.5">
-                      {sb.shedId}: {sb.userHensInShed}/{sb.shedTotalHens} hens → Net Rs. {sb.netCreditRs.toLocaleString()}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
+                </>
+              )}
+            </button>
+
             {midCycleHens > 0 && (
               <p className="text-center text-[11px] text-[#f3df88]/80 font-medium">
                 {strings.midCycleHensNoteFooter}
@@ -360,12 +470,16 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
               <span>{strings.nextCollectionIn}:</span>
             </div>
             <div className="text-2xl sm:text-3xl font-mono font-black tracking-wider text-[#d4af37] drop-shadow-md min-h-[36px] flex items-center justify-center tabular-nums">
-              {formatTimer(eligibility.remainingHours, eligibility.remainingMinutes, eligibility.remainingSeconds)}
+              {formatTimer(
+                eligibility.remainingHours,
+                eligibility.remainingMinutes,
+                eligibility.remainingSeconds
+              )}
             </div>
             <p className="text-xs text-[#f4efe6]/60">
               {isUr
-                ? 'قاعدہ: چونکہ انڈے روزانہ 24 گھنٹے بعد تیار ہوتے ہیں، اگلا بٹن وقت پورا ہونے پر خود بخود فعال ہو جائے گا۔'
-                : 'Rule: Hen egg cycle is strictly 24 hours. The collection button unlocks when timer reaches zero.'}
+                ? 'قاعدہ: ہر 24 گھنٹے بعد حقیقی فارم ریکارڈ کے مطابق 50/50 مضاربہ حصہ وصول کرنے کا بٹن خود بخود فعال ہو جائے گا۔'
+                : 'Rule: Collection unlocks every 24 hours and distributes strictly from actual recorded farm performance under 50/50 Mudarabah.'}
             </p>
             {midCycleHens > 0 && (
               <p className="text-[11px] text-[#f3df88]/80 font-medium pt-1 border-t border-[#d4af37]/20">

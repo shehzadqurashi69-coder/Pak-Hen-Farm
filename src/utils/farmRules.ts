@@ -692,7 +692,10 @@ export function calculateActiveHens(packages: PurchasedPackage[], now: Date = ne
   if (!packages || !Array.isArray(packages)) return 0;
   return packages
     .filter((pkg) => isPackageActive(pkg, now))
-    .reduce((total, pkg) => total + pkg.hens, 0);
+    .reduce((total, pkg) => {
+      const count = Number(pkg?.hens);
+      return total + (Number.isFinite(count) && count > 0 ? count : 0);
+    }, 0);
 }
 
 /**

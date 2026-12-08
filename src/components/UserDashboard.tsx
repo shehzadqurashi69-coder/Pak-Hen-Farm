@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { UserAccount, EggCollectionRecord, GlobalFarmStats, UserAlert, FarmShed, FarmBanner } from '../types/farm';
+import { UserAccount, EggCollectionRecord, GlobalFarmStats, UserAlert, FarmShed, FarmBanner, DailyFarmRecord } from '../types/farm';
 import {
-  EGG_PRICE_PKR,
   isUserLocked,
   INITIAL_SHEDS,
   calculateMedicalFee,
@@ -17,13 +16,18 @@ import {
   mergeAllSheds,
   SHED_CAPACITY,
 } from '../utils/farmRules';
-import { apiGetSheds, getFriendlyErrorMessage } from '../services/api';
+import {
+  calculateUserDailyCollectionFromFarmRecord,
+  hasAcceptedCurrentMudarabahAgreement,
+} from '../utils/mudarabahRules';
+import { apiGetSheds, apiGetLatestDailyFarmRecord, getFriendlyErrorMessage } from '../services/api';
 import { t } from '../utils/translations';
 import { TrustBadge } from './TrustBadge';
 import { BannerSlider } from './BannerSlider';
 import { CollectEggCard } from './CollectEggCard';
 import { YieldChart } from './YieldChart';
 import { MedicalPaymentModal } from './MedicalPaymentModal';
+import { MudarabahAgreementModal } from './MudarabahAgreementModal';
 import {
   Wallet,
   Feather,
@@ -48,6 +52,8 @@ import {
   ArrowRight,
   RefreshCw,
   Clock,
+  Scale,
+  FileCheck2,
 } from 'lucide-react';
 
 interface UserDashboardProps {
@@ -57,6 +63,7 @@ interface UserDashboardProps {
   alerts?: UserAlert[];
   onNavigate: (screen: string) => void;
   onCollectedEggs: (record: EggCollectionRecord, updatedUser: UserAccount) => void;
+  onUserUpdated?: (updatedUser: UserAccount) => void;
   onRefreshDashboard?: () => Promise<void>;
   isRefreshingDashboard?: boolean;
   lang: 'en' | 'ur';
@@ -71,6 +78,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   alerts = [],
   onNavigate,
   onCollectedEggs,
+  onUserUpdated,
   onRefreshDashboard,
   isRefreshingDashboard = false,
   lang,
@@ -91,27 +99,28 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     ? calculateActiveHens(allUserPackages, now)
     : user.activeHens;
 
-  // Strict 1:1 Egg Yield Math: 1 active hen yields exactly 1 egg per day
-  // Once 90 days are completed, Est. Daily Income & egg generation stop automatically:
-  const dailyEggs = liveActiveHens;
-  const dailyIncome = dailyEggs * EGG_PRICE_PKR;
-
   const userLocked = isUserLocked(user);
 
-  // Cached one-time shed fetch (reused across navigation; zero continuous onSnapshot listeners)
+  // Cached one-time shed & latest daily farm record fetch (zero continuous onSnapshot listeners)
   const [sheds, setSheds] = useState<FarmShed[]>(INITIAL_SHEDS);
+  const [latestFarmRecord, setLatestFarmRecord] = useState<DailyFarmRecord | null>(null);
   const [activeMedicalAlert, setActiveMedicalAlert] = useState<UserAlert | null>(null);
+  const [showAgreementModal, setShowAgreementModal] = useState(false);
   const [isRefreshingSheds, setIsRefreshingSheds] = useState(false);
+  const agreementAccepted = hasAcceptedCurrentMudarabahAgreement(user);
   const [alertError, setAlertError] = useState<string | null>(null);
   const [alertSuccess, setAlertSuccess] = useState<string | null>(null);
 
   useEffect(() => {
     if (!user?.id) return;
     let cancelled = false;
-    apiGetSheds(false)
-      .then((cachedSheds) => {
-        if (!cancelled && cachedSheds.length > 0) {
-          setSheds(cachedSheds);
+    Promise.all([apiGetSheds(false), apiGetLatestDailyFarmRecord(false)])
+      .then(([cachedSheds, latestRecord]) => {
+        if (!cancelled) {
+          if (cachedSheds.length > 0) {
+            setSheds(cachedSheds);
+          }
+          setLatestFarmRecord(latestRecord);
         }
       })
       .catch((err) => {
@@ -132,13 +141,15 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     setAlertSuccess(null);
     setIsRefreshingSheds(true);
     try {
-      const [freshSheds] = await Promise.all([
+      const [freshSheds, freshFarmRecord] = await Promise.all([
         apiGetSheds(true),
+        apiGetLatestDailyFarmRecord(true),
         onRefreshDashboard ? onRefreshDashboard() : Promise.resolve(),
       ]);
       if (freshSheds && freshSheds.length > 0) {
         setSheds(freshSheds);
       }
+      setLatestFarmRecord(freshFarmRecord);
     } catch (err: any) {
       setAlertError(getFriendlyErrorMessage(err, lang));
     } finally {
@@ -146,7 +157,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     }
   };
 
-  // Extract assigned shed numbers & multi-shed proportional loss breakdown
+  // Transparent 50/50 Mudarabah actual farm performance calculation (NEVER fixed Rs. 30/egg)
+  const actualDailyShare = calculateUserDailyCollectionFromFarmRecord(
+    liveActiveHens,
+    latestFarmRecord
+  );
+  const dailyEggs = actualDailyShare.hasFarmRecord ? actualDailyShare.eggsShare : 0;
+
+  // Extract assigned shed numbers & multi-shed tracking
   const userHensByShed = getUserActiveHensByShed({ activeHens: liveActiveHens, packages: allUserPackages }, now);
   const assignedShedIds = Object.keys(userHensByShed).filter((id) => userHensByShed[id] > 0).sort();
   if (assignedShedIds.length === 0 && liveActiveHens > 0) {
@@ -177,16 +195,39 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         <div className="flex-1 min-w-0">
           <TrustBadge lang={lang} />
         </div>
-        <button
-          type="button"
-          onClick={handleManualRefresh}
-          disabled={isRefreshing}
-          aria-label={isUr ? 'ڈیش بورڈ ریفریش کریں' : 'Refresh Dashboard'}
-          className="self-end sm:self-center inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/45 bg-[#0a2618] px-3.5 py-2 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] hover:bg-[#0f3422] active:scale-95 transition-all cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed shrink-0 shadow-md"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 text-[#d4af37] ${isRefreshing ? 'animate-spin' : ''}`} />
-          <span>{isRefreshing ? (isUr ? 'اپڈیٹ ہو رہا ہے...' : 'Refreshing...') : isUr ? 'ریفریش کریں' : 'Refresh'}</span>
-        </button>
+        <div className="self-end sm:self-center flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowAgreementModal(true)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold active:scale-95 transition-all cursor-pointer shadow-md ${
+              agreementAccepted
+                ? 'border-emerald-500/45 bg-emerald-950/70 text-emerald-300 hover:border-emerald-400'
+                : 'border-[#d4af37]/50 bg-[#0a2618] text-[#f3df88] hover:border-[#d4af37] hover:bg-[#0f3422]'
+            }`}
+          >
+            <Scale className="h-3.5 w-3.5 text-[#d4af37]" />
+            <span>
+              {agreementAccepted
+                ? isUr
+                  ? 'مضاربہ معاہدہ ✓'
+                  : 'Mudarabah ✓'
+                : isUr
+                ? 'مضاربہ معاہدہ'
+                : 'Mudarabah Agreement'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            disabled={isRefreshing}
+            aria-label={isUr ? 'ڈیش بورڈ ریفریش کریں' : 'Refresh Dashboard'}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/45 bg-[#0a2618] px-3.5 py-2 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] hover:bg-[#0f3422] active:scale-95 transition-all cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed shrink-0 shadow-md"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-[#d4af37] ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span>{isRefreshing ? (isUr ? 'اپڈیٹ ہو رہا ہے...' : 'Refreshing...') : isUr ? 'ریفریش کریں' : 'Refresh'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Admin Image Banner Slider (Ads System - Auto-Scrolling Carousel) */}
@@ -290,10 +331,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
               <div className="text-right border-l border-[#d4af37]/25 pl-3">
                 <span className="text-[10px] text-emerald-300/75 block">
-                  {strings.netDailyCreditLabel}
+                  {isUr ? 'مضاربہ 50/50 حصہ' : '50/50 Mudarabah Share'}
                 </span>
                 <span className="font-black text-emerald-300 font-mono">
-                  Rs. {userYieldPreview.finalWalletCredit.toLocaleString()}
+                  {actualDailyShare.hasFarmRecord
+                    ? `Rs. ${actualDailyShare.finalWalletCreditPkr.toLocaleString()}`
+                    : isUr
+                    ? 'رپورٹ زیرِ انتظار'
+                    : 'Pending Report'}
                 </span>
               </div>
             </div>
@@ -339,19 +384,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] pt-1">
-                    {sb.lossDeductionRs > 0 ? (
-                      <span className="text-rose-300 font-semibold">
-                        {isUr
-                          ? `متناسب کٹوتی: -${sb.userCrackedEggsLost} انڈے (-Rs. ${sb.lossDeductionRs.toLocaleString()})`
-                          : `Loss Share: -${sb.userCrackedEggsLost} eggs (-Rs. ${sb.lossDeductionRs.toLocaleString()})`}
-                      </span>
-                    ) : (
-                      <span className="text-emerald-300/80">
-                        {isUr ? 'کوئی کریک کٹوتی نہیں' : '0 Cracked Loss Deduction'}
-                      </span>
-                    )}
+                    <span className="text-emerald-300/80">
+                      {isUr
+                        ? 'حقیقی فارم نفع و نقصان (50/50 مضاربہ)'
+                        : 'Actual Farm P&L (50/50 Mudarabah)'}
+                    </span>
                     <span className="font-black text-[#d4af37] font-mono">
-                      {strings.netDailyCreditLabel}: Rs. {sb.netCreditRs.toLocaleString()}
+                      {sb.userHensInShed.toLocaleString()} {isUr ? 'مرغیاں' : 'Hens'}
                     </span>
                   </div>
                 </div>
@@ -594,7 +633,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           </button>
         )}
 
-        {/* 5. Daily Egg Yield (Current active egg production) */}
+        {/* 5. Daily Egg Yield (Actual Recorded Farm Performance Share) */}
         <button
           onClick={() => onNavigate('profit')}
           className="group relative overflow-hidden rounded-3xl p-3.5 sm:p-5 bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] text-[#051a10] border-2 border-[#fff2b2] shadow-xl shadow-[#d4af37]/35 hover:shadow-2xl hover:shadow-[#d4af37]/50 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer flex flex-col justify-between min-h-[135px] sm:min-h-[155px] text-left min-w-0"
@@ -609,7 +648,16 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             </div>
             <div className="text-lg sm:text-2xl lg:text-3xl font-black text-[#051a10] font-mono tracking-tight">
-              {dailyEggs} <span className="text-xs sm:text-sm font-bold text-[#143d24]">{strings.eggsPerDay}</span>
+              {actualDailyShare.hasFarmRecord ? (
+                <>
+                  {dailyEggs.toLocaleString()}{' '}
+                  <span className="text-xs sm:text-sm font-bold text-[#143d24]">{strings.eggsPerDay}</span>
+                </>
+              ) : (
+                <span className="text-sm sm:text-lg font-black text-[#051a10]">
+                  {isUr ? 'رپورٹ زیرِ انتظار' : 'Pending Entry'}
+                </span>
+              )}
             </div>
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] font-bold text-[#143d24] w-full">
@@ -618,15 +666,21 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 <span className="text-rose-950 font-black">
                   {isUr ? 'مدت ختم • پیداوار بند ہے' : '90-Day Ended • Yield Stopped'}
                 </span>
+              ) : actualDailyShare.hasFarmRecord && latestFarmRecord ? (
+                isUr
+                  ? `${liveActiveHens} مرغیاں • ریکارڈ ${latestFarmRecord.recordDate}`
+                  : `${liveActiveHens} Active Hens • Farm Log ${latestFarmRecord.recordDate}`
               ) : (
-                `${liveActiveHens} ${isUr ? 'فعال مرغیاں (1:1 تناسب)' : 'Active Hens (1:1 Yield)'}`
+                isUr
+                  ? `${liveActiveHens} مرغیاں • حقیقی فارم پیداوار`
+                  : `${liveActiveHens} Active Hens • Actual Farm Output`
               )}
             </span>
             <span className="text-[#051a10] font-black text-xs shrink-0 group-hover:translate-x-1 transition-transform">→</span>
           </div>
         </button>
 
-        {/* 6. Est. Daily Income (Estimated earnings calculation) */}
+        {/* 6. Est. Daily Income (Actual 50/50 Mudarabah Farm Performance — No Fixed Guarantee) */}
         <button
           onClick={() => onNavigate('profit')}
           className="group relative overflow-hidden rounded-3xl p-3.5 sm:p-5 bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] text-[#051a10] border-2 border-[#fff2b2] shadow-xl shadow-[#d4af37]/35 hover:shadow-2xl hover:shadow-[#d4af37]/50 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer flex flex-col justify-between min-h-[135px] sm:min-h-[155px] text-left min-w-0"
@@ -641,17 +695,29 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             </div>
             <div className="text-lg sm:text-2xl lg:text-3xl font-black text-[#051a10] font-mono tracking-tight">
-              Rs. {dailyIncome.toLocaleString()}
+              {actualDailyShare.hasFarmRecord ? (
+                `Rs. ${actualDailyShare.finalWalletCreditPkr.toLocaleString()}`
+              ) : (
+                <span className="text-sm sm:text-lg font-black text-[#051a10]">
+                  {isUr ? 'رپورٹ زیرِ انتظار' : 'Pending Report'}
+                </span>
+              )}
             </div>
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] font-bold text-[#143d24] w-full">
             <span className="truncate">
               {liveActiveHens === 0 && expiredPackages.length > 0 ? (
                 <span className="text-rose-950 font-black">
-                  {isUr ? 'تجدید پر روزانہ آمدنی بحال ہوگی' : 'Renew to Resume Daily Income'}
+                  {isUr ? 'تجدید پر روزانہ حصہ بحال ہوگا' : 'Renew to Resume Daily Share'}
+                </span>
+              ) : !actualDailyShare.hasFarmRecord ? (
+                isUr ? '50/50 مضاربہ • کوئی مقررہ منافع نہیں' : '50/50 Mudarabah • No Fixed Return'
+              ) : actualDailyShare.farmOutcome === 'loss' ? (
+                <span className="text-rose-950 font-black">
+                  {isUr ? 'خالص نقصان کا دن • 50/50 مضاربہ' : 'Net Loss Day • No Fixed Guarantee'}
                 </span>
               ) : (
-                isUr ? '1 انڈا = 30 روپے نقد' : 'Rate: 1 Egg = Rs. 30'
+                isUr ? '50/50 مضاربہ • حقیقی فارم منافع حصہ' : '50/50 Mudarabah • Actual Farm Share'
               )}
             </span>
             <span className="text-[#051a10] font-black text-xs shrink-0 group-hover:translate-x-1 transition-transform">→</span>
@@ -663,6 +729,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       <CollectEggCard
         user={{ ...user, activeHens: liveActiveHens }}
         sheds={sheds}
+        latestFarmRecord={latestFarmRecord}
         onCollected={onCollectedEggs}
         onExplorePackages={() => onNavigate('packages')}
         lang={lang}
@@ -844,21 +911,53 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         </div>
       </div>
 
-      {/* Terms & Helpline quick bar */}
+      {/* Terms, Mudarabah Agreement & Transparency Ledger quick bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/80 p-3.5 text-xs">
         <div className="flex items-center gap-2 text-[#f4efe6]/70">
           <ShieldCheck className="h-4 w-4 text-[#d4af37]" />
           <span>{isUr ? '100% مصدقہ حقیقی فزیکل پولٹری فارمنگ' : '100% Verified Physical Poultry Farming'}</span>
         </div>
 
-        <button
-          onClick={() => onNavigate('terms')}
-          className="flex items-center gap-1.5 text-[#f3df88] font-bold hover:underline cursor-pointer"
-        >
-          <FileText className="h-3.5 w-3.5" />
-          <span>{strings.navTerms}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => onNavigate('profit')}
+            className="flex items-center gap-1.5 text-emerald-300 font-bold hover:underline cursor-pointer"
+          >
+            <Scale className="h-3.5 w-3.5" />
+            <span>{isUr ? 'شفافیت لیجر' : 'Transparency Ledger'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAgreementModal(true)}
+            className="flex items-center gap-1.5 text-[#f3df88] font-bold hover:underline cursor-pointer"
+          >
+            <FileCheck2 className="h-3.5 w-3.5" />
+            <span>{isUr ? 'مضاربہ معاہدہ' : 'Mudarabah Agreement'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('terms')}
+            className="flex items-center gap-1.5 text-[#f3df88] font-bold hover:underline cursor-pointer"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            <span>{strings.navTerms}</span>
+          </button>
+        </div>
       </div>
+
+      {/* Part 3: Accessible Bilingual Mudarabah Agreement Modal */}
+      <MudarabahAgreementModal
+        isOpen={showAgreementModal}
+        onClose={() => setShowAgreementModal(false)}
+        user={user}
+        lang={lang}
+        onAccepted={(updatedUser) => {
+          if (onUserUpdated) onUserUpdated(updatedUser);
+        }}
+      />
 
       {/* Medical Payment Modal (Phase 3: Tiered Bulk Discounts + Low-Wallet JazzCash/USDT TID) */}
       {activeMedicalAlert && (

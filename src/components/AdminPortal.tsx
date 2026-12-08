@@ -12,6 +12,10 @@ import {
   FarmBanner,
   FarmGalleryItem,
   FarmProfileSettings,
+  MudarabahPeriodRecord,
+  MudarabahReserveState,
+  CapitalExitRequest,
+  DailyFarmRecord,
 } from '../types/farm';
 import {
   apiGetAdminOrders,
@@ -53,8 +57,16 @@ import {
   cloudToggleTicketRead,
   cleanFakeUsers,
   apiUploadMedia,
+  apiGetMudarabahReserve,
+  apiGetMudarabahPeriods,
+  apiGetAdminCapitalExits,
+  apiAdminUnlockPayoutAccount,
+  apiGetDailyFarmRecords,
   getFriendlyErrorMessage,
 } from '../services/api';
+import { AdminMudarabahPanel } from './AdminMudarabahPanel';
+import { AdminDailyFarmRecordPanel } from './AdminDailyFarmRecordPanel';
+import { AdminTransparencyLedger } from './AdminTransparencyLedger';
 import {
   INITIAL_SHEDS,
   SHED_CAPACITY,
@@ -129,6 +141,9 @@ import {
   Video,
   Play,
   Loader2,
+  Scale,
+  Unlock,
+  ClipboardList,
 } from 'lucide-react';
 
 interface AdminPortalProps {
@@ -146,6 +161,8 @@ type AdminTabId =
   | 'sos_inbox'
   | 'medical'
   | 'sheds'
+  | 'daily_farm_entry'
+  | 'mudarabah'
   | 'users'
   | 'stats';
 
@@ -300,6 +317,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const [approvingMedId, setApprovingMedId] = useState<Record<string, boolean>>({});
   const [medicalActionMessage, setMedicalActionMessage] = useState<string | null>(null);
 
+  // Part 1: 50/50 Mudarabah Ledger, Profit Reserve & 2-Month Capital Exits (Lazy-loaded on tab open)
+  const [mudarabahReserve, setMudarabahReserve] = useState<MudarabahReserveState>({
+    id: 'default',
+    balancePkr: 0,
+    totalContributionsPkr: 0,
+    totalLossOffsetsPkr: 0,
+    lastUpdatedAt: new Date().toISOString(),
+  });
+  const [mudarabahPeriods, setMudarabahPeriods] = useState<MudarabahPeriodRecord[]>([]);
+  const [capitalExits, setCapitalExits] = useState<CapitalExitRequest[]>([]);
+  // Part 2: Admin Daily Farm Record (Actual Revenue, Mortality & Expenses)
+  const [dailyFarmRecords, setDailyFarmRecords] = useState<DailyFarmRecord[]>([]);
+  // Part 3: Admin Mudarabah Sub-View ('settlement' | 'transparency_ledger')
+  const [mudarabahSubTab, setMudarabahSubTab] = useState<'settlement' | 'transparency_ledger'>(
+    'settlement'
+  );
+
   const selectedShedIdRef = useRef(selectedShedId);
   selectedShedIdRef.current = selectedShedId;
 
@@ -376,6 +410,44 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
               setCrackedRateInput(String(getShedCrackedEggsCount(current)));
               setDailyEggCollectionInput(String(current.dailyEggCollection ?? current.totalHens ?? 0));
             }
+            break;
+          }
+          case 'daily_farm_entry': {
+            const [liveRecords, liveSheds] = await Promise.all([
+              apiGetDailyFarmRecords(45, forceRefresh),
+              apiGetSheds(forceRefresh),
+            ]);
+            setDailyFarmRecords(liveRecords);
+            if (liveSheds.length > 0) {
+              setSheds(liveSheds);
+            }
+            break;
+          }
+          case 'mudarabah': {
+            const [
+              liveReserve,
+              livePeriods,
+              liveExits,
+              liveUsers,
+              liveDailyRecords,
+              liveWithdrawals,
+              liveOrders,
+            ] = await Promise.all([
+              apiGetMudarabahReserve(forceRefresh),
+              apiGetMudarabahPeriods(40, forceRefresh),
+              apiGetAdminCapitalExits(100, forceRefresh),
+              apiGetAdminUsers(200, forceRefresh),
+              apiGetDailyFarmRecords(45, forceRefresh),
+              apiGetAdminWithdrawals(120, forceRefresh),
+              apiGetAdminOrders(120, forceRefresh),
+            ]);
+            setMudarabahReserve(liveReserve);
+            setMudarabahPeriods(livePeriods);
+            setCapitalExits(liveExits);
+            setUsersList(liveUsers);
+            setDailyFarmRecords(liveDailyRecords);
+            setWithdrawals(liveWithdrawals);
+            setOrders(liveOrders);
             break;
           }
           case 'users': {
@@ -1600,8 +1672,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </div>
       </div>
 
-      {/* Admin Tabs (Balanced 2x5 Dedicated Control Tabs) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-5 gap-2 rounded-2xl bg-[#0a2618] p-1.5 border border-[#d4af37]/30">
+      {/* Admin Tabs (Balanced 2-Row Dedicated Control Tabs) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 rounded-2xl bg-[#0a2618] p-1.5 border border-[#d4af37]/30">
         <button
           onClick={() => setActiveTab('orders')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
@@ -1750,6 +1822,34 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
+          onClick={() => setActiveTab('daily_farm_entry')}
+          className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'daily_farm_entry'
+              ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+              : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
+          }`}
+        >
+          <span className="flex items-center justify-center gap-1">
+            <ClipboardList className="h-3.5 w-3.5" />
+            <span>{isUr ? 'روزانہ فارم ریکارڈ' : 'Daily Farm Entry'}</span>
+          </span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('mudarabah')}
+          className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'mudarabah'
+              ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+              : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
+          }`}
+        >
+          <span className="flex items-center justify-center gap-1">
+            <Scale className="h-3.5 w-3.5" />
+            <span>{isUr ? 'مضاربہ 50/50' : 'Mudarabah 50/50'}</span>
+          </span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('users')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'users'
@@ -1774,6 +1874,110 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           <span>{strings.adminNavStats}</span>
         </button>
       </div>
+
+      {/* TAB: PART 2 ADMIN DAILY FARM ENTRY (ACTUAL REVENUE, EXPENSES & 50/50 MUDARABAH) */}
+      {activeTab === 'daily_farm_entry' && (
+        <AdminDailyFarmRecordPanel
+          adminUser={adminUser}
+          lang={lang}
+          records={dailyFarmRecords}
+          suggestedAliveHens={aggregateGlobalStatsFromSheds(mergeAllSheds(sheds)).totalActiveHens}
+          isRefreshing={isRefreshingTab}
+          onRefresh={() => loadTabData('daily_farm_entry', true)}
+          onRecordSaved={(savedRecord) => {
+            setDailyFarmRecords((prev) => [
+              savedRecord,
+              ...prev.filter((r) => r.id !== savedRecord.id),
+            ]);
+          }}
+        />
+      )}
+
+      {/* TAB: 50/50 MUDARABAH LEDGER, PROFIT RESERVE, 2-MONTH CAPITAL EXITS & ADMIN TRANSPARENCY LEDGER */}
+      {activeTab === 'mudarabah' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-2">
+            <div className="grid grid-cols-2 gap-2 w-full sm:w-auto">
+              <button
+                type="button"
+                onClick={() => setMudarabahSubTab('settlement')}
+                className={`rounded-xl px-4 py-2 text-xs font-black transition-all cursor-pointer ${
+                  mudarabahSubTab === 'settlement'
+                    ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+                    : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
+                }`}
+              >
+                {isUr ? '50/50 سیٹلمنٹ اور سرمایہ ایگزٹ' : '50/50 Settlement & Capital Exits'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMudarabahSubTab('transparency_ledger')}
+                className={`rounded-xl px-4 py-2 text-xs font-black transition-all cursor-pointer ${
+                  mudarabahSubTab === 'transparency_ledger'
+                    ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+                    : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
+                }`}
+              >
+                {isUr ? 'مکمل ایڈمن شفافیت لیجر' : 'Admin Transparency Ledger'}
+              </button>
+            </div>
+            <span className="hidden md:inline-block px-3 text-[11px] font-semibold text-[#f3df88]/75">
+              {isUr
+                ? 'کل انویسٹر پول • فی صارف ریکارڈ • فارم خلاصہ • پے آؤٹس'
+                : 'Total Pool • Per-Investor Ledger • Farm Summary • Payouts & Settlements'}
+            </span>
+          </div>
+
+          {mudarabahSubTab === 'settlement' ? (
+            <AdminMudarabahPanel
+              adminUser={adminUser}
+              lang={lang}
+              usersList={usersList}
+              reserve={mudarabahReserve}
+              periods={mudarabahPeriods}
+              capitalExits={capitalExits}
+              isRefreshing={isRefreshingTab}
+              onRefresh={() => loadTabData('mudarabah', true)}
+              onDataChanged={(updated) => {
+                if (updated?.reserve) setMudarabahReserve(updated.reserve);
+                if (updated?.newPeriod) {
+                  setMudarabahPeriods((prev) => [updated.newPeriod!, ...prev]);
+                  loadTabData('mudarabah', true);
+                }
+                if (updated?.updatedExit) {
+                  setCapitalExits((prev) =>
+                    prev.map((x) => (x.id === updated.updatedExit!.id ? updated.updatedExit! : x))
+                  );
+                }
+                if (updated?.cancelledExitId) {
+                  setCapitalExits((prev) =>
+                    prev.map((x) =>
+                      x.id === updated.cancelledExitId
+                        ? { ...x, status: 'cancelled', cancelledAt: new Date().toISOString() }
+                        : x
+                    )
+                  );
+                }
+              }}
+            />
+          ) : (
+            <AdminTransparencyLedger
+              lang={lang}
+              usersList={usersList}
+              dailyFarmRecords={dailyFarmRecords}
+              mudarabahPeriods={mudarabahPeriods}
+              withdrawals={withdrawals}
+              orders={orders}
+              capitalExits={capitalExits}
+              reserve={mudarabahReserve}
+              isRefreshing={isRefreshingTab}
+              onRefresh={() => loadTabData('mudarabah', true)}
+              onJumpToTab={(tab) => setActiveTab(tab)}
+              onOpenSettlementView={() => setMudarabahSubTab('settlement')}
+            />
+          )}
+        </div>
+      )}
 
       {/* TAB: USER MANAGEMENT (REQUIREMENT 3: Ban, Suspend, Search) */}
       {activeTab === 'users' && (
@@ -1952,6 +2156,55 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                         </div>
 
                         <div className="flex items-center gap-2 flex-wrap">
+                          {/* Reset Personal Payout Account Lock (One User = One Personal Account Governance) */}
+                          {u.lockedPayoutAccountNumber && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (updatingUserId) return;
+                                setUpdatingUserId(u.id);
+                                setUserActionMessage(null);
+                                try {
+                                  await apiAdminUnlockPayoutAccount(adminUser, u.id);
+                                  setUsersList((prev) =>
+                                    prev.map((item) =>
+                                      item.id === u.id
+                                        ? {
+                                            ...item,
+                                            lockedPayoutAccountKey: '',
+                                            lockedPayoutAccountNumber: '',
+                                            lockedPayoutAccountTitle: '',
+                                            lockedPayoutGateway: '',
+                                            lockedPayoutBankName: '',
+                                            lockedPayoutAccountSetAt: '',
+                                          }
+                                        : item
+                                    )
+                                  );
+                                  setUserActionMessage(
+                                    isUr
+                                      ? `${u.fullName} کا ذاتی پے آؤٹ اکاؤنٹ لاک ری سیٹ کر دیا گیا ہے۔`
+                                      : `Personal payout account lock reset for ${u.fullName}.`
+                                  );
+                                } catch (err: any) {
+                                  setTabError(getFriendlyErrorMessage(err, lang));
+                                } finally {
+                                  setUpdatingUserId(null);
+                                }
+                              }}
+                              disabled={isUpdating}
+                              className="admin-btn text-xs text-emerald-300 border-emerald-500/40 hover:bg-emerald-950/40 disabled:opacity-50"
+                              title={`Locked Payout Account: ${u.lockedPayoutAccountNumber}`}
+                            >
+                              <Unlock className="h-3 w-3" />
+                              <span>
+                                {isUr
+                                  ? `اکاؤنٹ لاک ری سیٹ (${u.lockedPayoutAccountNumber})`
+                                  : `Reset Payout Lock (${u.lockedPayoutAccountNumber})`}
+                              </span>
+                            </button>
+                          )}
+
                           {/* Send Official Farm Message button */}
                           <button
                             type="button"

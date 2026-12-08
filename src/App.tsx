@@ -387,6 +387,10 @@ export default function App() {
                   setCurrentUser(updatedUser);
                   setCollections((prev) => [record, ...prev]);
                 }}
+                onUserUpdated={(updatedUser) => {
+                  setCurrentUserState(updatedUser);
+                  setCurrentUser(updatedUser);
+                }}
                 lang={lang}
               />
             )}
@@ -410,6 +414,10 @@ export default function App() {
                 collections={collections}
                 lang={lang}
                 onNavigate={handleNavigate}
+                onUserUpdated={(updatedUser) => {
+                  setCurrentUserState(updatedUser);
+                  setCurrentUser(updatedUser);
+                }}
               />
             )}
 
@@ -431,6 +439,10 @@ export default function App() {
                     setCurrentUserState(updatedUser);
                     setCurrentUser(updatedUser);
                   }
+                }}
+                onUserUpdated={(updatedUser) => {
+                  setCurrentUserState(updatedUser);
+                  setCurrentUser(updatedUser);
                 }}
                 lang={lang}
               />
@@ -460,7 +472,14 @@ export default function App() {
             )}
 
             {activeScreen === 'terms' && (
-              <TermsView lang={lang} />
+              <TermsView
+                lang={lang}
+                user={currentUser}
+                onUserUpdated={(updatedUser) => {
+                  setCurrentUserState(updatedUser);
+                  setCurrentUser(updatedUser);
+                }}
+              />
             )}
 
             {activeScreen === 'notifications' && (

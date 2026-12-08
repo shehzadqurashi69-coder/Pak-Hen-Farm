@@ -15,7 +15,9 @@
         "walletBalance": { "type": "number" },
         "activeHens": { "type": "number" },
         "referralCode": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "mudarabahAgreementAcceptedAt": { "type": "string", "format": "date-time" },
+        "mudarabahAgreementVersion": { "type": "string" }
       },
       "required": ["id", "email", "fullName", "role"]
     },
@@ -82,6 +84,88 @@
         "lastUpdated": { "type": "string", "format": "date-time" }
       },
       "required": ["totalCollected", "cracked", "netFresh"]
+    },
+    "MudarabahPeriod": {
+      "title": "MudarabahPeriod",
+      "description": "Settled 50/50 Mudarabah accounting period with real revenue, expenses, reserve, and investor allocations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "periodLabel": { "type": "string" },
+        "periodStart": { "type": "string", "format": "date-time" },
+        "periodEnd": { "type": "string", "format": "date-time" },
+        "totalRevenuePkr": { "type": "number" },
+        "totalExpensesPkr": { "type": "number" },
+        "netProfitOrLossPkr": { "type": "number" },
+        "outcome": { "type": "string", "enum": ["profit", "loss", "breakeven"] },
+        "mudaribSharePkr": { "type": "number" },
+        "investorPoolSharePkr": { "type": "number" },
+        "investorCapitalLossPoolPkr": { "type": "number" },
+        "settledAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "periodLabel", "netProfitOrLossPkr", "outcome", "settledAt"]
+    },
+    "MudarabahReserve": {
+      "title": "MudarabahReserve",
+      "description": "Undistributed Mudarabah profit reserve used first to offset normal business losses",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "balancePkr": { "type": "number" },
+        "totalContributionsPkr": { "type": "number" },
+        "totalLossOffsetsPkr": { "type": "number" },
+        "lastUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "balancePkr", "lastUpdatedAt"]
+    },
+    "CapitalExitRequest": {
+      "title": "CapitalExitRequest",
+      "description": "2-month notice principal/capital exit request subject to actual farm P&L until settlement",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "requestedCapitalPkr": { "type": "number" },
+        "noticeMonths": { "type": "number" },
+        "requestedAt": { "type": "string", "format": "date-time" },
+        "noticeEndsAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["notice_active", "ready_for_settlement", "settled", "cancelled"] }
+      },
+      "required": ["id", "userId", "requestedCapitalPkr", "noticeEndsAt", "status"]
+    },
+    "PayoutAccountLock": {
+      "title": "PayoutAccountLock",
+      "description": "One User = One Personal Bank/Wallet Account registry",
+      "type": "object",
+      "properties": {
+        "accountKey": { "type": "string" },
+        "userId": { "type": "string" },
+        "accountNumberDisplay": { "type": "string" },
+        "lockedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["accountKey", "userId", "accountNumberDisplay", "lockedAt"]
+    },
+    "DailyFarmRecord": {
+      "title": "DailyFarmRecord",
+      "description": "Actual daily or periodic farm production, mortality, revenue, expenses, net P&L, and 50/50 Mudarabah shares recorded by Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "recordDate": { "type": "string" },
+        "periodType": { "type": "string", "enum": ["daily", "periodic"] },
+        "aliveHensCount": { "type": "number" },
+        "naturalMortalityCount": { "type": "number" },
+        "eggsProduced": { "type": "number" },
+        "eggsSold": { "type": "number" },
+        "eggMarketPricePkr": { "type": "number" },
+        "grossRevenuePkr": { "type": "number" },
+        "totalExpensesPkr": { "type": "number" },
+        "netProfitOrLossPkr": { "type": "number" },
+        "mudaribSharePkr": { "type": "number" },
+        "investorPoolSharePkr": { "type": "number" },
+        "recordedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recordDate", "aliveHensCount", "eggsProduced", "eggsSold", "eggMarketPricePkr", "grossRevenuePkr", "totalExpensesPkr", "netProfitOrLossPkr", "recordedAt"]
     }
   },
   "firestore": {
@@ -104,6 +188,26 @@
     "stats": {
       "entity": "FarmStats",
       "description": "Global farm statistics"
+    },
+    "mudarabahPeriods": {
+      "entity": "MudarabahPeriod",
+      "description": "Settled 50/50 Mudarabah farm accounting periods"
+    },
+    "mudarabahReserve": {
+      "entity": "MudarabahReserve",
+      "description": "Undistributed Mudarabah profit reserve state"
+    },
+    "capitalExitRequests": {
+      "entity": "CapitalExitRequest",
+      "description": "Investor 2-month principal capital exit notices"
+    },
+    "payoutAccountLocks": {
+      "entity": "PayoutAccountLock",
+      "description": "One User = One Personal Bank/Wallet Account locks"
+    },
+    "dailyFarmRecords": {
+      "entity": "DailyFarmRecord",
+      "description": "Actual daily and periodic farm records driving transparent 50/50 Mudarabah distributions"
     }
   }
 }

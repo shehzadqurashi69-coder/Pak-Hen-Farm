@@ -60,6 +60,17 @@ export interface EggCollectionRecord {
   shedDeadHens?: number;
   shedCrackedEggs?: number;
   shedBreakdown?: ShedCollectionBreakdown[];
+  // Part 2: Actual Farm Performance Mudarabah Audit Fields (strictly additive)
+  dailyFarmRecordId?: string;
+  dailyFarmRecordDate?: string;
+  farmOutcome?: 'profit' | 'loss' | 'breakeven';
+  farmGrossRevenuePkr?: number;
+  farmTotalExpensesPkr?: number;
+  farmNetProfitOrLossPkr?: number;
+  farmEggMarketPricePkr?: number;
+  mudarabahInvestorPoolPkr?: number;
+  mudarabahMudaribSharePkr?: number;
+  mudarabahBasis?: 'actual_farm_record';
 }
 
 export type UserStatus = 'active' | 'suspended' | 'banned';
@@ -89,6 +100,17 @@ export interface UserAccount {
   packages: PurchasedPackage[];
   claimedMilestoneTargets?: string[]; // e.g. ['target_a', 'target_b', 'target_c', 'target_d']
   milestoneBonusesEarned?: number; // Total extra PKR milestone bonuses credited
+  // Part 1 Mudarabah Additive Fields (never alters existing walletBalance/activeHens/packages)
+  lockedPayoutAccountNumber?: string; // Canonical One User = One Personal Bank/Wallet Account
+  lockedPayoutAccountKey?: string; // Normalized unique lookup key for payoutAccountLocks
+  lockedPayoutAccountTitle?: string;
+  lockedPayoutGateway?: string;
+  lockedPayoutBankName?: string;
+  lockedPayoutAccountSetAt?: string;
+  capitalLossAdjustmentsTotal?: number; // Cumulative Mudarabah net capital loss deductions (when loss > reserve)
+  // Part 3 Mudarabah Agreement Acceptance Audit Fields (strictly additive)
+  mudarabahAgreementAcceptedAt?: string; // ISO timestamp when user accepted the Mudarabah Agreement
+  mudarabahAgreementVersion?: string; // e.g. 'v1.0-shariah-50-50'
 }
 
 export interface FarmBanner {
@@ -324,3 +346,147 @@ export interface ShedPerformancePoint {
   capacity: number;
   efficiencyPercent: number;
 }
+
+// ---------------- PART 1: 50/50 MUDARABAH LEDGER, RESERVE & 2-MONTH CAPITAL EXIT ----------------
+
+export interface MudarabahPeriodInput {
+  periodLabel: string; // e.g. 'Dec 2026 Settlement'
+  periodStart: string; // ISO string
+  periodEnd: string; // ISO string
+  eggsSold: number;
+  actualMarketPricePkr: number; // Real market price per egg in PKR
+  otherFarmIncomePkr: number; // Manure, culled birds, misc farm income
+  feedCostPkr: number;
+  medicineVaccinesCostPkr: number;
+  staffSalariesCostPkr: number;
+  otherOperationalExpensesPkr: number;
+  naturalMortalityLossAdjustmentPkr: number;
+  reserveAllocationPercent?: number; // Optional % of Net Profit retained in undistributed profit reserve (default 0)
+  mudaribNegligenceRecorded?: boolean; // Only if negligence/breach is recorded does Mudarib bear capital loss
+  negligenceNote?: string;
+  notes?: string;
+}
+
+export interface MudarabahInvestorAllocation {
+  userId: string;
+  userName: string;
+  userEmail: string;
+  activeCapitalPkr: number;
+  activeDaysInPeriod: number;
+  capitalTimeWeight: number;
+  shareRatio: number; // 0..1
+  profitCreditPkr: number; // Credited to wallet when Net Profit > 0
+  capitalLossDeductionPkr: number; // Deducted from active capital when Net Loss > Reserve (and no negligence)
+}
+
+export interface MudarabahPeriodRecord extends MudarabahPeriodInput {
+  id: string;
+  eggRevenuePkr: number;
+  totalRevenuePkr: number;
+  totalExpensesPkr: number;
+  netProfitOrLossPkr: number; // totalRevenuePkr - totalExpensesPkr
+  outcome: 'profit' | 'loss' | 'breakeven';
+  reserveBeforePkr: number;
+  reserveContributionPkr: number;
+  reserveOffsetUsedPkr: number;
+  reserveAfterPkr: number;
+  distributableNetProfitPkr: number;
+  mudaribSharePkr: number; // 50% when Net Profit > 0; 0 during normal loss
+  mudaribManagementFeePkr: number; // Strictly 0 during normal business loss
+  mudaribLiabilityPkr: number; // > 0 only when negligence/breach is recorded on a loss
+  investorPoolSharePkr: number; // 50% of distributable net profit when Net Profit > 0
+  investorCapitalLossPoolPkr: number; // Remaining loss after reserve offset when Net Loss < 0
+  totalActiveCapitalPkr: number;
+  eligibleInvestorCount: number;
+  allocations: MudarabahInvestorAllocation[];
+  settledAt: string;
+  settledBy: string;
+}
+
+export interface MudarabahReserveState {
+  id: 'default';
+  balancePkr: number;
+  totalContributionsPkr: number;
+  totalLossOffsetsPkr: number;
+  lastUpdatedAt: string;
+  lastUpdatedBy?: string;
+  notes?: string;
+}
+
+export type CapitalExitStatus = 'notice_active' | 'ready_for_settlement' | 'settled' | 'cancelled';
+
+export interface CapitalExitRequest {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  requestedCapitalPkr: number;
+  activeCapitalAtRequestPkr: number;
+  requestedAt: string; // ISO string
+  noticeEndsAt: string; // ISO string (strictly 2 calendar months from requestedAt)
+  noticeMonths: number; // 2
+  status: CapitalExitStatus;
+  payoutGateway: string;
+  payoutAccountNumber: string;
+  payoutAccountTitle: string;
+  payoutBankName?: string;
+  subjectToActualFarmPnL: true;
+  cumulativePnLAdjustmentDuringNoticePkr: number; // Net capital adjustment (+profit / -loss) accrued during 2-month notice
+  finalSettlementPkr?: number;
+  settledAt?: string;
+  settledBy?: string;
+  cancelledAt?: string;
+  adminNote?: string;
+  userNote?: string;
+}
+
+export interface PayoutAccountLock {
+  accountKey: string; // Normalized account key (Firestore doc ID)
+  userId: string;
+  userEmail: string;
+  userName: string;
+  gateway?: string;
+  accountNumberDisplay: string;
+  accountTitle?: string;
+  bankName?: string;
+  lockedAt: string;
+  updatedAt?: string;
+}
+
+// ---------------- PART 2: ADMIN DAILY / PERIODIC REAL FARM RECORD ----------------
+
+export type DailyFarmRecordType = 'daily' | 'periodic';
+
+export interface DailyFarmRecordInput {
+  recordDate: string; // YYYY-MM-DD (or period end date)
+  periodType: DailyFarmRecordType; // 'daily' | 'periodic'
+  periodLabel?: string; // Optional custom label e.g. 'Dec 8, 2026 Daily Farm Log'
+  aliveHensCount: number; // Actual alive hens on farm
+  naturalMortalityCount: number; // Dead hens (natural mortality)
+  eggsProduced: number; // Total physical eggs produced
+  eggsSold: number; // Total physical eggs sold
+  eggMarketPricePkr: number; // Actual market price per egg in PKR
+  otherFarmIncomePkr?: number; // Optional misc farm income
+  feedCostPkr: number; // Actual feed cost
+  medicineVaccineCostPkr: number; // Actual medicine/vaccine cost
+  staffSalariesPkr: number; // Actual staff salaries
+  otherFarmExpensesPkr: number; // Actual other operational farm expenses
+  notes?: string;
+}
+
+export interface DailyFarmRecord extends DailyFarmRecordInput {
+  id: string; // e.g. 'DFR-2026-12-08-...'
+  eggSalesRevenuePkr: number; // eggsSold * eggMarketPricePkr
+  grossRevenuePkr: number; // eggSalesRevenuePkr + otherFarmIncomePkr
+  totalExpensesPkr: number; // feed + medicine/vaccines + staff salaries + other farm expenses
+  netProfitOrLossPkr: number; // grossRevenuePkr - totalExpensesPkr
+  outcome: 'profit' | 'loss' | 'breakeven';
+  mudaribSharePkr: number; // 50% of Net Profit when > 0; Rs. 0 on loss/break-even
+  investorPoolSharePkr: number; // 50% of Net Profit when > 0; Rs. 0 on loss/break-even
+  investorProfitPerAliveHenPkr: number; // investorPoolSharePkr / aliveHensCount (exact float rounded to 2 decimals)
+  eggsProducedPerAliveHen: number; // eggsProduced / aliveHensCount
+  recordedAt: string; // ISO string
+  recordedBy: string; // Admin email/name
+}
+
+

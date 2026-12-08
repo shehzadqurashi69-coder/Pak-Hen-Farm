@@ -38,5 +38,20 @@ service cloud.firestore {
     match /settings/{id} {
       allow read, write: if true;
     }
+    match /mudarabahPeriods/{periodId} {
+      allow read, write: if true;
+    }
+    match /mudarabahReserve/{docId} {
+      allow read, write: if true;
+    }
+    match /capitalExitRequests/{requestId} {
+      allow read, write: if true;
+    }
+    match /payoutAccountLocks/{accountKey} {
+      allow read, write: if true;
+    }
+    match /dailyFarmRecords/{recordId} {
+      allow read, write: if true;
+    }
   }
 }
