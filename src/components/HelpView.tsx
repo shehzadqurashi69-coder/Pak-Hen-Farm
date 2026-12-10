@@ -1,6 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { UserAccount, SupportTicket } from '../types/farm';
-import { OFFICIAL_INFO } from '../utils/farmRules';
+import {
+  ensureStaticBundlesInLocalStorage,
+  readCachedHelpTickets,
+  writeCachedHelpTickets,
+} from '../utils/smartConfigCache';
 import { apiCreateTicket, apiGetUserTickets, getFriendlyErrorMessage } from '../services/api';
 import { t } from '../utils/translations';
 import {
@@ -40,30 +44,33 @@ const TikTokBrandIcon: React.FC<{ className?: string }> = ({ className = 'h-5 w-
 export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
+  const cachedHelp = useMemo(() => ensureStaticBundlesInLocalStorage().helpBundle, []);
 
   const [subject, setSubject] = useState('');
   const [message, setMessage] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
-  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>(() => readCachedHelpTickets(user.id));
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  // Sync local cached tickets when switching accounts (0 Firestore reads on open/refresh)
+  useEffect(() => {
+    setTickets(readCachedHelpTickets(user.id));
+  }, [user.id]);
+
   const loadTickets = async (forceRefresh: boolean = false) => {
-    if (forceRefresh && isRefreshing) return;
-    if (forceRefresh) setIsRefreshing(true);
+    if (isRefreshing) return;
+    setIsRefreshing(true);
     try {
       const list = await apiGetUserTickets(user.id, forceRefresh);
       setTickets(list);
+      writeCachedHelpTickets(user.id, list);
     } catch (err: any) {
       if (forceRefresh) setErrorMsg(getFriendlyErrorMessage(err, lang));
     } finally {
-      if (forceRefresh) setIsRefreshing(false);
+      setIsRefreshing(false);
     }
   };
-
-  useEffect(() => {
-    loadTickets(false);
-  }, [user.id]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,7 +87,11 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
 
     try {
       const created = await apiCreateTicket(user, cleanSubject, cleanMsg);
-      setTickets((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      setTickets((prev) => {
+        const next = [created, ...prev.filter((item) => item.id !== created.id)];
+        writeCachedHelpTickets(user.id, next);
+        return next;
+      });
       setSuccessMsg(strings.ticketSubmittedSuccess);
       setSubject('');
       setMessage('');
@@ -116,10 +127,10 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
                 {isUr ? 'سرکاری فارم کسٹمر سپورٹ و ہیلپ ڈیسک' : 'Official Customer Support & SOS Helpdesk'}
               </div>
               <div className="text-xl sm:text-2xl font-black text-white">
-                {isUr ? '24/7 فارم کسٹمر ہیلپ ڈیسک' : '24/7 Farm Customer Helpdesk'}
+                {isUr ? cachedHelp.helpdeskTitleUr : cachedHelp.helpdeskTitleEn}
               </div>
               <p className="text-xs text-[#f4efe6]/70">
-                {isUr ? 'پورے پاکستان میں حقیقی فزیکل پولٹری فارم کسٹمر سروسز' : 'Physical poultry farm customer care across Pakistan'}
+                {isUr ? cachedHelp.helpdeskSubtitleUr : cachedHelp.helpdeskSubtitleEn}
               </p>
             </div>
           </div>
@@ -158,7 +169,7 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
           {/* 1. Prominent WhatsApp Support Button */}
           <a
-            href={OFFICIAL_INFO.whatsappSupportUrl}
+            href={cachedHelp.whatsappSupportUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="group flex items-center justify-between gap-3 rounded-2xl border-2 border-[#d4af37] bg-gradient-to-br from-[#12452b] via-[#0a2c1b] to-[#051a10] p-4 shadow-lg shadow-[#d4af37]/15 hover:border-[#f3df88] hover:shadow-[#d4af37]/30 active:scale-[0.99] transition-all"
@@ -172,7 +183,7 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
                   {isUr ? 'براہِ راست واٹس ایپ سپورٹ' : 'WhatsApp Support'}
                 </span>
                 <span dir="ltr" className="block text-sm sm:text-base font-black font-mono text-white truncate">
-                  {OFFICIAL_INFO.whatsappSupportPhone}
+                  {cachedHelp.whatsappSupportPhone}
                 </span>
                 <span className="block text-[11px] font-semibold text-emerald-300/90">
                   {isUr ? 'ابھی چیٹ کریں' : 'Direct Chat Support'}
@@ -186,7 +197,7 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
 
           {/* 2. Official Facebook Page Button */}
           <a
-            href={OFFICIAL_INFO.facebookUrl}
+            href={cachedHelp.facebookUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="group flex items-center justify-between gap-3 rounded-2xl border border-[#d4af37]/45 bg-[#051a10]/90 p-4 shadow-md hover:border-[#f3df88] hover:bg-[#0d3420]/70 active:scale-[0.99] transition-all"
@@ -214,7 +225,7 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
 
           {/* 3. Official TikTok Account Button */}
           <a
-            href={OFFICIAL_INFO.tiktokUrl}
+            href={cachedHelp.tiktokUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="group flex items-center justify-between gap-3 rounded-2xl border border-[#d4af37]/45 bg-[#051a10]/90 p-4 shadow-md hover:border-[#f3df88] hover:bg-[#0d3420]/70 active:scale-[0.99] transition-all"

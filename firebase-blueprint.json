@@ -151,6 +151,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string" },
+        "shedId": { "type": "string" },
         "recordDate": { "type": "string" },
         "periodType": { "type": "string", "enum": ["daily", "periodic"] },
         "aliveHensCount": { "type": "number" },
@@ -163,9 +164,44 @@
         "netProfitOrLossPkr": { "type": "number" },
         "mudaribSharePkr": { "type": "number" },
         "investorPoolSharePkr": { "type": "number" },
+        "autoCreditedInvestorsCount": { "type": "number" },
+        "totalAutoCreditedPkr": { "type": "number" },
+        "autoCreditedAt": { "type": "string", "format": "date-time" },
         "recordedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "recordDate", "aliveHensCount", "eggsProduced", "eggsSold", "eggMarketPricePkr", "grossRevenuePkr", "totalExpensesPkr", "netProfitOrLossPkr", "recordedAt"]
+    },
+    "AdminNotification": {
+      "title": "AdminNotification",
+      "description": "Real-time persistent admin alert for capital exit submissions, cancellations, and profit withdrawal requests",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["capital_exit_submitted", "capital_exit_cancelled", "withdrawal_submitted"] },
+        "referenceId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userPhone": { "type": "string" },
+        "amountPkr": { "type": "number" },
+        "noticeEndsAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "read": { "type": "boolean" }
+      },
+      "required": ["id", "type", "referenceId", "userId", "userName", "amountPkr", "createdAt", "read"]
+    },
+    "AppConfigVersion": {
+      "title": "AppConfigVersion",
+      "description": "Single version document (app_config/version) used by clients to check whether non-financial localStorage cache should refresh",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "last_updated": { "type": "string", "format": "date-time" },
+        "last_updated_ms": { "type": "number" },
+        "updatedBy": { "type": "string" },
+        "updatedSection": { "type": "string" }
+      },
+      "required": ["version", "last_updated", "last_updated_ms"]
     }
   },
   "firestore": {
@@ -208,6 +244,14 @@
     "dailyFarmRecords": {
       "entity": "DailyFarmRecord",
       "description": "Actual daily and periodic farm records driving transparent 50/50 Mudarabah distributions"
+    },
+    "adminAlerts": {
+      "entity": "AdminNotification",
+      "description": "Persistent real-time admin alerts queue for capital exit notices and withdrawal requests"
+    },
+    "app_config": {
+      "entity": "AppConfigVersion",
+      "description": "Single config version/timestamp document (app_config/version) for smart non-financial localStorage caching"
     }
   }
 }

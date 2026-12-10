@@ -534,27 +534,14 @@ export function calculatePackagePrice(quantity: number): number {
 }
 
 /**
- * Calculates whether a package is currently active based on its 90-day validity window from purchase date.
+ * Ongoing Shariah Mudarabah participation check (NO fixed 90-day expiry limit).
+ * Any package with `active !== false` and positive hens remains active indefinitely
+ * until settled via the 2-month capital exit process or explicitly closed by admin.
  */
-export function isPackageActive(pkg: PurchasedPackage, now: Date = new Date()): boolean {
-  if (pkg.active === false) return false;
-  
-  // Calculate expiry based on expiresAt or exactly 90 days from purchasedAt/approvedAt
-  let expiryTime: number;
-  if (pkg.expiresAt) {
-    expiryTime = new Date(pkg.expiresAt).getTime();
-  } else {
-    const purchaseDate = pkg.purchasedAt || pkg.approvedAt;
-    expiryTime = purchaseDate
-      ? new Date(purchaseDate).getTime() + PACKAGE_VALIDITY_DAYS * 24 * 60 * 60 * 1000
-      : 0;
-  }
-
-  if (isNaN(expiryTime) || expiryTime <= 0) {
-    return false;
-  }
-
-  return now.getTime() < expiryTime;
+export function isPackageActive(pkg: PurchasedPackage, _now: Date = new Date()): boolean {
+  if (!pkg || pkg.active === false) return false;
+  const hens = Number(pkg.hens);
+  return Number.isFinite(hens) && hens > 0;
 }
 
 export interface PackageExpiryDetails {
@@ -583,7 +570,6 @@ export function getPackageActivationTimestamp(
 
 /**
  * Returns the earliest activation ISO timestamp among currently active packages.
- * Used to enforce the first 24-hour earning cycle after package activation.
  */
 export function getEarliestActivePackageStartIso(
   packages: PurchasedPackage[],
@@ -602,40 +588,30 @@ export function getEarliestActivePackageStartIso(
 }
 
 /**
- * Returns comprehensive 90-day countdown & expiry calculations for a purchased package.
+ * Returns ongoing Mudarabah participation duration details for a purchased package
+ * (NO 90-day expiry or countdown).
  */
 export function getPackageExpiryDetails(pkg: PurchasedPackage, now: Date = new Date()): PackageExpiryDetails {
   const purchaseDate = new Date(pkg.activatedAt || pkg.approvedAt || pkg.purchasedAt || now.toISOString());
-  const expiryTime = pkg.expiresAt
-    ? new Date(pkg.expiresAt).getTime()
-    : purchaseDate.getTime() + PACKAGE_VALIDITY_DAYS * 24 * 60 * 60 * 1000;
-  
-  const isExpired = now.getTime() >= expiryTime || pkg.active === false;
-  const totalDurationMs = PACKAGE_VALIDITY_DAYS * 24 * 60 * 60 * 1000;
+  const isExpired = pkg.active === false || (Number(pkg.hens) || 0) <= 0;
   const elapsedMs = Math.max(0, now.getTime() - purchaseDate.getTime());
-  const diffMs = Math.max(0, expiryTime - now.getTime());
-  
-  const daysElapsed = Math.min(PACKAGE_VALIDITY_DAYS, Math.floor(elapsedMs / (24 * 60 * 60 * 1000)));
-  const daysRemaining = isExpired ? 0 : Math.floor(diffMs / (24 * 60 * 60 * 1000));
-  const hoursRemaining = isExpired ? 0 : Math.floor((diffMs % (24 * 60 * 60 * 1000)) / (60 * 60 * 1000));
-  const percentElapsed = isExpired ? 100 : Math.min(100, Math.round((elapsedMs / totalDurationMs) * 100));
+  const daysElapsed = Math.floor(elapsedMs / (24 * 60 * 60 * 1000));
 
   return {
     isExpired,
     purchaseDate,
-    expiryDate: new Date(expiryTime),
-    daysRemaining,
-    hoursRemaining,
+    expiryDate: purchaseDate,
+    daysRemaining: 0,
+    hoursRemaining: 0,
     daysElapsed,
-    percentElapsed,
+    percentElapsed: 0,
     statusText: isExpired ? 'Expired' : 'Active',
   };
 }
 
 /**
- * Evaluates all user packages against the 90-day validity window.
- * Automatically switches any completed packages from 'active: true' to 'active: false' (Expired),
- * recalculates total active hens, and preserves the user's wallet balance completely untouched.
+ * Evaluates active packages under ongoing Mudarabah (never auto-expires after 90 days)
+ * and preserves the user's wallet balance completely untouched.
  */
 export function syncUserPackagesExpiry(
   user: UserAccount,

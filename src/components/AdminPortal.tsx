@@ -10,12 +10,12 @@ import {
   PaymentMethodType,
   SupportTicket,
   FarmBanner,
-  FarmGalleryItem,
   FarmProfileSettings,
   MudarabahPeriodRecord,
   MudarabahReserveState,
   CapitalExitRequest,
   DailyFarmRecord,
+  AdminNotification,
 } from '../types/farm';
 import {
   apiGetAdminOrders,
@@ -34,7 +34,9 @@ import {
   apiGetPaymentSettings,
   apiGetAdminTickets,
   apiGetBanners,
-  apiGetGallery,
+  apiGetFarmProfile,
+  apiGetAppConfigVersion,
+  apiBumpAppConfigVersion,
   apiAddPaymentMethod,
   apiUpdatePaymentMethod,
   apiDeletePaymentMethod,
@@ -49,10 +51,6 @@ import {
   apiSendAdminCustomMessage,
   cloudSaveBanners,
   cloudUpdateBanner,
-  cloudSaveGallery,
-  cloudAddGalleryItem,
-  cloudDeleteGalleryItem,
-  cloudToggleGalleryItemActive,
   cloudSaveFarmProfile,
   cloudToggleTicketRead,
   cleanFakeUsers,
@@ -62,11 +60,21 @@ import {
   apiGetAdminCapitalExits,
   apiAdminUnlockPayoutAccount,
   apiGetDailyFarmRecords,
+  apiSubscribeAdminAlerts,
+  apiSubscribeAdminCapitalExits,
+  apiMarkAdminAlertRead,
+  apiMarkAllAdminAlertsRead,
   getFriendlyErrorMessage,
 } from '../services/api';
+import { AppConfigVersionDoc } from '../utils/smartConfigCache';
 import { AdminMudarabahPanel } from './AdminMudarabahPanel';
 import { AdminDailyFarmRecordPanel } from './AdminDailyFarmRecordPanel';
 import { AdminTransparencyLedger } from './AdminTransparencyLedger';
+import { AdminCapitalExitNoticesPanel } from './AdminCapitalExitNoticesPanel';
+import {
+  mergeAndHydrateAdminNotifications,
+  summarizeCapitalExitNotices,
+} from '../utils/adminAlertRules';
 import {
   INITIAL_SHEDS,
   SHED_CAPACITY,
@@ -81,7 +89,6 @@ import {
   calculateProportionalFinancialLoss,
   calculateMortalityFinancialDeduction,
   DEFAULT_BANNERS,
-  DEFAULT_GALLERY_ITEMS,
   DEFAULT_FARM_PROFILE,
   validateMediaUploadFile,
 } from '../utils/farmRules';
@@ -136,14 +143,12 @@ import {
   CheckCheck,
   Filter,
   RotateCcw,
-  Images,
-  Film,
-  Video,
-  Play,
   Loader2,
   Scale,
   Unlock,
   ClipboardList,
+  Bell,
+  CalendarClock,
 } from 'lucide-react';
 
 interface AdminPortalProps {
@@ -155,9 +160,10 @@ interface AdminPortalProps {
 type AdminTabId =
   | 'orders'
   | 'withdrawals'
+  | 'capital_exits'
   | 'payment_methods'
   | 'banners'
-  | 'gallery'
+  | 'farm_profile'
   | 'sos_inbox'
   | 'medical'
   | 'sheds'
@@ -214,21 +220,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const [bannerFeedbackMsg, setBannerFeedbackMsg] = useState<string | null>(null);
   const [editingBannerId, setEditingBannerId] = useState<string | null>(null);
 
-  // Farm Gallery Management State (Requirement 2: Admin Media & Video Management)
-  const [galleryList, setGalleryList] = useState<FarmGalleryItem[]>(DEFAULT_GALLERY_ITEMS);
-  const [isSavingGallery, setIsSavingGallery] = useState(false);
-  const [galleryFeedbackMsg, setGalleryFeedbackMsg] = useState<string | null>(null);
-  const [galleryFilterTab, setGalleryFilterTab] = useState<'all' | 'photo' | 'video'>('all');
-  const [newGalleryType, setNewGalleryType] = useState<'photo' | 'video'>('photo');
-  const [newGalleryTitle, setNewGalleryTitle] = useState('');
-  const [newGalleryTitleUr, setNewGalleryTitleUr] = useState('');
-  const [newGalleryMediaUrl, setNewGalleryMediaUrl] = useState('');
-  const [newGalleryThumbnailUrl, setNewGalleryThumbnailUrl] = useState('');
-  const [newGalleryCaption, setNewGalleryCaption] = useState('');
-  const [newGalleryCaptionUr, setNewGalleryCaptionUr] = useState('');
-  const [newGalleryDuration, setNewGalleryDuration] = useState('');
-  const [newGalleryLocation, setNewGalleryLocation] = useState('Islamabad Physical Farm (Shed-101)');
-  const [isUploadingGalleryFile, setIsUploadingGalleryFile] = useState(false);
+  // Smart Local Cache Version Control State (app_config/version)
+  const [appConfigVersion, setAppConfigVersion] = useState<AppConfigVersionDoc | null>(null);
+  const [isBumpingConfigVersion, setIsBumpingConfigVersion] = useState(false);
+  const [cacheVersionMsg, setCacheVersionMsg] = useState<string | null>(null);
 
   // Farm Profile & Header State (Requirement 1: Fully Manual Admin Profile - No Forced Sargodha)
   const [profileFarmName, setProfileFarmName] = useState(farmProfile?.farmName || 'Pak Hen Farm');
@@ -333,6 +328,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const [mudarabahSubTab, setMudarabahSubTab] = useState<'settlement' | 'transparency_ledger'>(
     'settlement'
   );
+  // Real-Time Admin Notifications Queue (Capital Exit Notices + Withdrawal Requests)
+  const [adminAlerts, setAdminAlerts] = useState<AdminNotification[]>([]);
+  const [dismissedSyntheticAlertIds, setDismissedSyntheticAlertIds] = useState<string[]>([]);
+  const [showAlertsDrawer, setShowAlertsDrawer] = useState(false);
+  const [liveAlertToast, setLiveAlertToast] = useState<AdminNotification | null>(null);
+  const [highlightedExitId, setHighlightedExitId] = useState<string | null>(null);
+  const knownAlertIdsRef = useRef<Set<string> | null>(null);
 
   const selectedShedIdRef = useRef(selectedShedId);
   selectedShedIdRef.current = selectedShedId;
@@ -365,6 +367,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             setWithdrawals(fetchedWithdrawals);
             break;
           }
+          case 'capital_exits': {
+            const [liveExits, liveUsers] = await Promise.all([
+              apiGetAdminCapitalExits(120, forceRefresh),
+              apiGetAdminUsers(200, forceRefresh),
+            ]);
+            setCapitalExits(liveExits);
+            setUsersList(liveUsers);
+            break;
+          }
           case 'payment_methods': {
             const [methods, settings] = await Promise.all([
               apiGetPaymentMethods(forceRefresh),
@@ -384,11 +395,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             }
             break;
           }
-          case 'gallery': {
-            const liveItems = await apiGetGallery(forceRefresh);
-            if (liveItems && liveItems.length > 0) {
-              setGalleryList(liveItems);
+          case 'farm_profile': {
+            const [liveProfile, versionDoc] = await Promise.all([
+              apiGetFarmProfile(forceRefresh),
+              apiGetAppConfigVersion(),
+            ]);
+            if (liveProfile) {
+              setProfileFarmName(liveProfile.farmName || 'Pak Hen Farm');
+              setProfileBio(liveProfile.farmBio || '');
+              setProfileBioUr(liveProfile.farmBioUr || '');
+              setProfileLocation(liveProfile.location || '');
+              setProfileHelpline(liveProfile.helpline || '03105625924');
+              setProfileAvatar(liveProfile.avatar || '/golden-hen.svg');
+              setProfileCover(liveProfile.coverUrl || '/banners/banner-1.jpg');
             }
+            setAppConfigVersion(versionDoc);
             break;
           }
           case 'sos_inbox': {
@@ -484,6 +505,37 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   useEffect(() => {
     loadTabData(activeTab, false);
   }, [activeTab, adminUser.id, loadTabData]);
+
+  // Bounded real-time listeners for Admin Alerts & Capital Exit Notices (surfaces existing active notices + live submissions/cancellations immediately)
+  useEffect(() => {
+    if (!adminUser?.id || adminUser.role !== 'admin') return;
+
+    const unsubAlerts = apiSubscribeAdminAlerts((liveAlerts) => {
+      setAdminAlerts(liveAlerts);
+      if (knownAlertIdsRef.current === null) {
+        knownAlertIdsRef.current = new Set(liveAlerts.map((a) => a.id));
+        return;
+      }
+      const brandNewUnread = liveAlerts.find(
+        (a) => !a.read && !knownAlertIdsRef.current!.has(a.id)
+      );
+      for (const a of liveAlerts) {
+        knownAlertIdsRef.current.add(a.id);
+      }
+      if (brandNewUnread) {
+        setLiveAlertToast(brandNewUnread);
+      }
+    }, 50);
+
+    const unsubExits = apiSubscribeAdminCapitalExits((liveExits) => {
+      setCapitalExits(liveExits);
+    }, 120);
+
+    return () => {
+      unsubAlerts();
+      unsubExits();
+    };
+  }, [adminUser?.id, adminUser?.role]);
 
   // Financial calculations
   const totalApprovedDeposits = orders
@@ -922,147 +974,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
     }
   };
 
-  // Farm Gallery Management Handlers (Admin Media & Video Management)
-  const handleGalleryFileUpload = async (file: File) => {
-    if (!file) return;
-    const validation = validateMediaUploadFile(file, newGalleryType);
-    if (!validation.valid) {
-      setGalleryFeedbackMsg(
-        isUr ? (validation.errorUrdu || validation.error || 'فائل درست نہیں ہے۔') : (validation.error || 'Invalid media file.')
+  // Smart Local Cache Version Bump Handler (forces all investor apps to refresh local non-financial cache)
+  const handleBumpCacheVersion = async () => {
+    setIsBumpingConfigVersion(true);
+    setCacheVersionMsg(null);
+    try {
+      const nextVersion = await apiBumpAppConfigVersion(adminUser, 'manual_refresh');
+      setAppConfigVersion(nextVersion);
+      setCacheVersionMsg(
+        isUr
+          ? `ایپ کیش ورژن v${nextVersion.version} پر اپ ڈیٹ ہو گیا۔ تمام صارفین کا لوکل کیش خودکار تازہ ہو جائے گا۔`
+          : `App config cache bumped to v${nextVersion.version}. User apps will automatically refresh local content on next open/refresh.`
       );
-      return;
-    }
-
-    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-    setIsUploadingGalleryFile(true);
-    setGalleryFeedbackMsg(
-      isUr
-        ? `فائل سرور پر سٹریم کی جا رہی ہے (${sizeMb} MB)...`
-        : `Streaming ${newGalleryType} to server (${sizeMb} MB / 50 MB max)...`
-    );
-
-    try {
-      // Binary stream upload to /api/upload-raw avoids base64 JSON inflation & 413 payload errors
-      const uploadRes = await apiUploadMedia(file, 'gallery', newGalleryType);
-      if (uploadRes && uploadRes.url) {
-        setNewGalleryMediaUrl(uploadRes.url);
-        if (newGalleryType === 'photo') {
-          setNewGalleryThumbnailUrl(uploadRes.url);
-        }
-        setGalleryFeedbackMsg(
-          isUr
-            ? `فائل کامیابی سے سرور پر محفوظ ہو گئی (${sizeMb} MB)!`
-            : `Uploaded cleanly to server (${sizeMb} MB)! Ready to publish.`
-        );
-      } else {
-        throw new Error('Server did not return a valid media URL.');
-      }
-    } catch (uploadErr: any) {
-      setGalleryFeedbackMsg(
-        uploadErr?.message ||
-          (isUr
-            ? 'سرور پر اپ لوڈ ناکام رہا۔ براہ کرم 50MB سے کم درست MP4/تصویر فائل منتخب کریں۔'
-            : 'Upload failed. Please verify the file is under 50MB and try again.')
-      );
-    } finally {
-      setIsUploadingGalleryFile(false);
-    }
-  };
-
-  const handleAddGalleryMedia = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newGalleryTitle.trim()) {
-      setGalleryFeedbackMsg(isUr ? 'براہ کرم میڈیا کا عنوان درج کریں' : 'Please enter a title for this media.');
-      return;
-    }
-    if (!newGalleryMediaUrl.trim()) {
-      setGalleryFeedbackMsg(isUr ? 'براہ کرم تصویر/ویڈیو فائل منتخب کریں یا URL درج کریں' : 'Please provide a media URL or upload a file.');
-      return;
-    }
-
-    try {
-      setIsSavingGallery(true);
-
-      let finalMediaUrl = newGalleryMediaUrl.trim();
-      let finalThumbUrl = newGalleryThumbnailUrl.trim();
-
-      // If mediaUrl is a base64 string, upload to backend first to preserve lightweight Firestore storage
-      if (finalMediaUrl.startsWith('data:')) {
-        const uploaded = await apiUploadMedia({
-          dataUrl: finalMediaUrl,
-          fileName: `${newGalleryTitle.trim().replace(/\s+/g, '_')}_${Date.now()}`,
-          fileType: newGalleryType === 'video' ? 'video/mp4' : 'image/jpeg',
-          folder: 'gallery',
-        });
-        if (!uploaded || !uploaded.url) {
-          throw new Error('Failed to store uploaded media on server.');
-        }
-        finalMediaUrl = uploaded.url;
-        if (newGalleryType === 'photo' || !finalThumbUrl || finalThumbUrl.startsWith('data:')) {
-          finalThumbUrl = uploaded.url;
-        }
-      }
-
-      const newItem: FarmGalleryItem = {
-        id: `media_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-        type: newGalleryType,
-        title: newGalleryTitle.trim(),
-        titleUr: newGalleryTitleUr.trim() || undefined,
-        mediaUrl: finalMediaUrl,
-        thumbnailUrl: finalThumbUrl || (newGalleryType === 'photo' ? finalMediaUrl : undefined),
-        caption: newGalleryCaption.trim() || undefined,
-        captionUr: newGalleryCaptionUr.trim() || undefined,
-        duration: newGalleryType === 'video' ? (newGalleryDuration.trim() || '01:30') : undefined,
-        location: newGalleryLocation.trim() || 'Pak Hen Farm (Official)',
-        uploadedAt: new Date().toISOString(),
-        createdAt: new Date().toISOString(),
-        active: true,
-        isActive: true,
-        order: galleryList.length + 1,
-        likesCount: 0,
-      };
-
-      await cloudAddGalleryItem(newItem);
-      setGalleryList((prev) => [newItem, ...prev.filter((g) => g.id !== newItem.id)]);
-      setGalleryFeedbackMsg(isUr ? 'میڈیا کامیابی سے فارم گیلری میں شامل کر دیا گیا!' : 'New media added to Farm Gallery successfully!');
-      // Reset form
-      setNewGalleryTitle('');
-      setNewGalleryTitleUr('');
-      setNewGalleryMediaUrl('');
-      setNewGalleryThumbnailUrl('');
-      setNewGalleryCaption('');
-      setNewGalleryCaptionUr('');
-      setNewGalleryDuration('');
-      setTimeout(() => setGalleryFeedbackMsg(null), 3500);
+      setTimeout(() => setCacheVersionMsg(null), 4500);
     } catch (err: any) {
-      setGalleryFeedbackMsg(getFriendlyErrorMessage(err, lang));
+      setCacheVersionMsg(getFriendlyErrorMessage(err, lang));
     } finally {
-      setIsSavingGallery(false);
-    }
-  };
-
-  const handleDeleteGalleryMedia = async (id: string) => {
-    try {
-      setIsSavingGallery(true);
-      await cloudDeleteGalleryItem(id);
-      setGalleryList((prev) => prev.filter((item) => item.id !== id));
-      setGalleryFeedbackMsg(isUr ? 'میڈیا آئٹم گیلری سے حذف کر دیا گیا۔' : 'Media item deleted successfully from gallery.');
-      setTimeout(() => setGalleryFeedbackMsg(null), 3500);
-    } catch (err: any) {
-      setGalleryFeedbackMsg(err.message || 'Error deleting media');
-    } finally {
-      setIsSavingGallery(false);
-    }
-  };
-
-  const handleToggleGalleryMediaActive = async (id: string, active: boolean) => {
-    try {
-      await cloudToggleGalleryItemActive(id, active);
-      setGalleryList((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, active, isActive: active } : item))
-      );
-    } catch (err: any) {
-      setGalleryFeedbackMsg(err.message || 'Error updating media visibility');
+      setIsBumpingConfigVersion(false);
     }
   };
 
@@ -1083,6 +1011,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         updatedAt: new Date().toISOString(),
       };
       await cloudSaveFarmProfile(updatedProfile);
+      const latestVersion = await apiGetAppConfigVersion().catch(() => null);
+      if (latestVersion) setAppConfigVersion(latestVersion);
       setProfileFeedbackMsg(isUr ? 'فارم پروفائل اور ہیڈر کامیابی سے محفوظ ہو گیا!' : 'Official farm profile & header saved successfully!');
       setTimeout(() => setProfileFeedbackMsg(null), 4000);
     } catch (err: any) {
@@ -1097,6 +1027,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
     try {
       setIsSavingProfile(true);
       await cloudSaveFarmProfile(DEFAULT_FARM_PROFILE);
+      const latestVersion = await apiGetAppConfigVersion().catch(() => null);
+      if (latestVersion) setAppConfigVersion(latestVersion);
       setProfileFarmName(DEFAULT_FARM_PROFILE.farmName);
       setProfileBio(DEFAULT_FARM_PROFILE.farmBio);
       setProfileBioUr(DEFAULT_FARM_PROFILE.farmBioUr || '');
@@ -1148,20 +1080,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       }
     } catch (err: any) {
       setProfileFeedbackMsg(err?.message || 'Error uploading cover photo');
-    }
-  };
-
-  const handleResetGalleryToDefaults = async () => {
-    try {
-      setIsSavingGallery(true);
-      await cloudSaveGallery(DEFAULT_GALLERY_ITEMS);
-      setGalleryList(DEFAULT_GALLERY_ITEMS);
-      setGalleryFeedbackMsg(isUr ? 'تمام ویڈیوز اور تصاویر اصل حالت پر بحال کر دی گئیں۔' : 'Gallery reset to factory 5 authentic videos and HD photos.');
-      setTimeout(() => setGalleryFeedbackMsg(null), 3500);
-    } catch (err: any) {
-      setGalleryFeedbackMsg(err.message || 'Error resetting gallery');
-    } finally {
-      setIsSavingGallery(false);
     }
   };
 
@@ -1496,6 +1414,77 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const pendingWithdrawalsList = withdrawals.filter((w) => w.status === 'pending');
   const pendingMedicalList = medicalPayments.filter((m) => m.status === 'pending');
 
+  // Merged real-time Admin Alerts (persisted alerts + backfill hydration for pre-existing active capital exit notices)
+  const usersByIdMap = new Map<string, UserAccount>();
+  for (const u of usersList) {
+    if (u && u.id) usersByIdMap.set(u.id, u);
+  }
+  const mergedAdminAlerts = mergeAndHydrateAdminNotifications(
+    adminAlerts,
+    capitalExits,
+    withdrawals,
+    usersByIdMap,
+    new Set(dismissedSyntheticAlertIds)
+  );
+  const unreadAdminAlerts = mergedAdminAlerts.filter((a) => !a.read);
+  const capitalExitSummary = summarizeCapitalExitNotices(capitalExits);
+
+  const handleMarkSingleAlertRead = async (alert: AdminNotification) => {
+    if (alert.syntheticBackfill) {
+      setDismissedSyntheticAlertIds((prev) =>
+        prev.includes(alert.id) ? prev : [...prev, alert.id]
+      );
+      return;
+    }
+    setAdminAlerts((prev) =>
+      prev.map((a) => (a.id === alert.id ? { ...a, read: true } : a))
+    );
+    try {
+      await apiMarkAdminAlertRead(alert.id, adminUser);
+    } catch {
+      // Non-blocking read receipt
+    }
+  };
+
+  const handleMarkAllAlertsRead = async () => {
+    const syntheticIds = unreadAdminAlerts
+      .filter((a) => a.syntheticBackfill)
+      .map((a) => a.id);
+    const persistedIds = unreadAdminAlerts
+      .filter((a) => !a.syntheticBackfill)
+      .map((a) => a.id);
+
+    if (syntheticIds.length > 0) {
+      setDismissedSyntheticAlertIds((prev) => Array.from(new Set([...prev, ...syntheticIds])));
+    }
+    if (persistedIds.length > 0) {
+      setAdminAlerts((prev) => prev.map((a) => ({ ...a, read: true })));
+      try {
+        await apiMarkAllAdminAlertsRead(persistedIds, adminUser);
+      } catch {
+        // Non-blocking
+      }
+    }
+    setLiveAlertToast(null);
+  };
+
+  const handleOpenAdminAlert = async (alert: AdminNotification) => {
+    if (!alert.read) {
+      void handleMarkSingleAlertRead(alert);
+    }
+    setShowAlertsDrawer(false);
+    setLiveAlertToast(null);
+    if (
+      alert.type === 'capital_exit_submitted' ||
+      alert.type === 'capital_exit_cancelled'
+    ) {
+      setHighlightedExitId(alert.referenceId);
+      setActiveTab('capital_exits');
+    } else if (alert.type === 'withdrawal_submitted') {
+      setActiveTab('withdrawals');
+    }
+  };
+
   // Filtered users for Users Directory
   const filteredUsers = usersList.filter((u) => {
     if (!searchQuery.trim()) return true;
@@ -1511,6 +1500,44 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
   return (
     <div className="space-y-6 pb-12">
+      {/* Real-Time Toast Notification when a brand-new Capital Exit or Withdrawal alert arrives */}
+      {liveAlertToast && (
+        <div
+          role="status"
+          className="fixed top-4 right-4 z-50 max-w-md w-[calc(100%-2rem)] rounded-2xl border-2 border-[#d4af37] bg-gradient-to-br from-[#0a2618] via-[#0d3320] to-[#051a10] p-4 shadow-2xl shadow-black/60 text-xs space-y-2.5 animate-in fade-in"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 text-[#f3df88] font-black">
+              <Bell className="h-4 w-4 text-[#d4af37] animate-bounce shrink-0" />
+              <span>{isUr ? liveAlertToast.titleUr : liveAlertToast.titleEn}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLiveAlertToast(null)}
+              aria-label={isUr ? 'بند کریں' : 'Dismiss toast'}
+              className="rounded-lg p-1 text-[#f3df88]/70 hover:text-[#f3df88] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <p className="text-[#f4efe6]/85 leading-relaxed">
+            {isUr ? liveAlertToast.messageUr : liveAlertToast.messageEn}
+          </p>
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="font-mono text-[10px] text-[#f3df88]/75">
+              {liveAlertToast.referenceId} • Rs. {liveAlertToast.amountPkr.toLocaleString()}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleOpenAdminAlert(liveAlertToast)}
+              className="rounded-xl bg-[#d4af37] px-3 py-1.5 text-[11px] font-black text-[#051a10] hover:brightness-110 cursor-pointer"
+            >
+              {isUr ? 'تفصیل کھولیں →' : 'Inspect Now →'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#d4af37]/30 pb-4">
         <div>
@@ -1527,24 +1554,255 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => loadTabData(activeTab, true)}
-          disabled={isRefreshingTab || loading}
-          className="flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#0a2618] px-3.5 py-2 text-xs font-bold text-[#f3df88] hover:bg-[#0f3422] cursor-pointer self-start sm:self-auto active:scale-95 transition-all disabled:opacity-55 disabled:cursor-not-allowed"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingTab || loading ? 'animate-spin' : ''}`} />
-          <span>
-            {isRefreshingTab || loading
-              ? isUr
-                ? 'لوڈ ہو رہا ہے...'
-                : 'Refreshing...'
-              : isUr
-              ? 'موجودہ ٹیب ریفریش کریں'
-              : 'Refresh Tab'}
-          </span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setShowAlertsDrawer((prev) => !prev)}
+            aria-label={isUr ? 'ایڈمن الرٹس' : 'Admin Notifications'}
+            className={`relative flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold cursor-pointer active:scale-95 transition-all ${
+              unreadAdminAlerts.length > 0
+                ? 'border-amber-400/70 bg-amber-950/60 text-amber-200 hover:bg-amber-950/85'
+                : 'border-[#d4af37]/40 bg-[#0a2618] text-[#f3df88] hover:bg-[#0f3422]'
+            }`}
+          >
+            <Bell className={`h-3.5 w-3.5 ${unreadAdminAlerts.length > 0 ? 'text-amber-300' : 'text-[#d4af37]'}`} />
+            <span>{isUr ? 'الرٹس' : 'Alerts'}</span>
+            {unreadAdminAlerts.length > 0 && (
+              <span className="inline-flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-rose-500 text-[10px] font-black text-white">
+                {unreadAdminAlerts.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => loadTabData(activeTab, true)}
+            disabled={isRefreshingTab || loading}
+            className="flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#0a2618] px-3.5 py-2 text-xs font-bold text-[#f3df88] hover:bg-[#0f3422] cursor-pointer active:scale-95 transition-all disabled:opacity-55 disabled:cursor-not-allowed"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingTab || loading ? 'animate-spin' : ''}`} />
+            <span>
+              {isRefreshingTab || loading
+                ? isUr
+                  ? 'لوڈ ہو رہا ہے...'
+                  : 'Refreshing...'
+                : isUr
+                ? 'موجودہ ٹیب ریفریش کریں'
+                : 'Refresh Tab'}
+            </span>
+          </button>
+        </div>
       </div>
+
+      {/* Persistent Priority Alert Banner when Unread Capital Exit or Withdrawal Alerts Exist */}
+      {unreadAdminAlerts.length > 0 && !showAlertsDrawer && (() => {
+        const latestUnread = unreadAdminAlerts[0];
+        const isExitAlert =
+          latestUnread.type === 'capital_exit_submitted' ||
+          latestUnread.type === 'capital_exit_cancelled';
+        return (
+          <div className="rounded-2xl border-2 border-amber-400/55 bg-gradient-to-r from-amber-950/80 via-[#0a2618] to-[#051a10] px-4 py-3.5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 border border-amber-400/45 text-amber-300">
+                <Bell className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="rounded-md bg-rose-500/25 border border-rose-400/45 px-2 py-0.5 text-[10px] font-black uppercase text-rose-200">
+                    {unreadAdminAlerts.length}{' '}
+                    {isUr ? 'نئے ایڈمن الرٹس' : 'Unread Admin Alert(s)'}
+                  </span>
+                  <span className="font-black text-[#f3df88]">
+                    {isUr ? latestUnread.titleUr : latestUnread.titleEn}
+                  </span>
+                </div>
+                <p className="text-[#f4efe6]/85 mt-1 leading-relaxed">
+                  <strong className="text-[#f4efe6]">{latestUnread.userName}</strong>{' '}
+                  <span className="font-mono text-[#f3df88]/80">
+                    ({latestUnread.userPhone || latestUnread.userEmail} • ID: {latestUnread.userId})
+                  </span>{' '}
+                  — <strong className="text-amber-300 font-mono">Rs. {latestUnread.amountPkr.toLocaleString()}</strong>
+                  {' • '}
+                  <span className="font-mono">{latestUnread.referenceId}</span>
+                  {latestUnread.noticeEndsAt && (
+                    <span className="font-mono text-[#f4efe6]/70">
+                      {' • '}
+                      {isUr ? 'میچورٹی:' : 'Maturity:'}{' '}
+                      {new Date(latestUnread.noticeEndsAt).toLocaleDateString()}
+                    </span>
+                  )}
+                  <span className="font-mono text-[#f4efe6]/55">
+                    {' • '}
+                    {new Date(latestUnread.createdAt).toLocaleString()}
+                  </span>
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenAdminAlert(latestUnread)}
+                className="rounded-xl bg-[#d4af37] px-3.5 py-2 text-[11px] font-black text-[#051a10] hover:brightness-110 cursor-pointer"
+              >
+                {isExitAlert
+                  ? isUr
+                    ? 'کیپٹل ایگزٹ نوٹس کھولیں →'
+                    : 'Open Capital Exit Notice →'
+                  : isUr
+                  ? 'نکلوائی کھولیں →'
+                  : 'Open Withdrawal →'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAlertsDrawer(true)}
+                className="rounded-xl border border-[#d4af37]/40 bg-[#051a10] px-3 py-2 text-[11px] font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
+              >
+                {isUr ? `تمام الرٹس (${mergedAdminAlerts.length})` : `All Alerts (${mergedAdminAlerts.length})`}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Expandable Admin Notification Center Drawer */}
+      {showAlertsDrawer && (
+        <div className="rounded-3xl border-2 border-[#d4af37]/45 bg-[#0a2618]/95 p-5 shadow-2xl space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#d4af37]/25 pb-3">
+            <div className="flex items-center gap-2">
+              <Bell className="h-5 w-5 text-[#d4af37]" />
+              <div>
+                <h3 className="text-sm font-black text-[#f4efe6]">
+                  {isUr
+                    ? 'ایڈمن ریئل ٹائم نوٹیفکیشن سینٹر (سرمایہ واپسی اور نکلوائی)'
+                    : 'Admin Real-Time Alert Queue (Capital Exits & Withdrawals)'}
+                </h3>
+                <p className="text-[11px] text-[#f4efe6]/60">
+                  {isUr
+                    ? 'تمام موجودہ فعال نوٹسز اور نئی درخواستیں لائیو محفوظ اور ظاہر ہوتی ہیں'
+                    : 'Includes all live submissions, cancellations, and pre-existing active capital exit notices'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {unreadAdminAlerts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleMarkAllAlertsRead}
+                  className="rounded-xl border border-emerald-500/40 bg-emerald-950/60 px-3 py-1.5 text-[11px] font-bold text-emerald-300 hover:bg-emerald-950 cursor-pointer"
+                >
+                  {isUr ? 'سب پڑھا ہوا نشان زد کریں' : 'Mark All Read'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAlertsDrawer(false)}
+                className="rounded-xl border border-[#d4af37]/30 bg-[#051a10] p-1.5 text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {mergedAdminAlerts.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-[#d4af37]/20 bg-[#051a10]/60 p-6 text-center text-xs text-[#f4efe6]/55">
+              {isUr
+                ? 'اس وقت کوئی سرمایہ واپسی یا نکلوائی کا الرٹ موجود نہیں۔'
+                : 'No capital exit or withdrawal alerts yet.'}
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+              {mergedAdminAlerts.map((alert) => {
+                const typeBadge =
+                  alert.type === 'capital_exit_submitted'
+                    ? {
+                        label: isUr ? 'کیپٹل ایگزٹ نوٹس' : 'Capital Exit Notice',
+                        cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+                      }
+                    : alert.type === 'capital_exit_cancelled'
+                    ? {
+                        label: isUr ? 'ایگزٹ منسوخ' : 'Exit Cancelled',
+                        cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+                      }
+                    : {
+                        label: isUr ? 'منافع نکلوائی' : 'Withdrawal Request',
+                        cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+                      };
+                return (
+                  <div
+                    key={alert.id}
+                    className={`rounded-2xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                      alert.read
+                        ? 'border-[#d4af37]/15 bg-[#051a10]/55 opacity-80'
+                        : 'border-amber-400/45 bg-[#051a10]/90'
+                    }`}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {!alert.read && (
+                          <span className="h-2 w-2 rounded-full bg-rose-500 shrink-0" />
+                        )}
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-black uppercase ${typeBadge.cls}`}
+                        >
+                          {typeBadge.label}
+                        </span>
+                        <span className="font-mono font-bold text-[#f3df88]">
+                          {alert.referenceId}
+                        </span>
+                        <span className="font-mono font-black text-amber-300">
+                          Rs. {alert.amountPkr.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="text-[#f4efe6] font-semibold">
+                        {alert.userName}{' '}
+                        <span className="font-mono text-[11px] text-[#f4efe6]/65 font-normal">
+                          ({alert.userPhone || alert.userEmail} • ID: {alert.userId})
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-[#f4efe6]/55 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>
+                          {isUr ? 'وقت:' : 'Submitted:'}{' '}
+                          {new Date(alert.createdAt).toLocaleString()}
+                        </span>
+                        {alert.noticeEndsAt && (
+                          <span className="text-[#f3df88]/80">
+                            {isUr ? 'میچورٹی:' : 'Maturity:'}{' '}
+                            {new Date(alert.noticeEndsAt).toLocaleDateString()}
+                          </span>
+                        )}
+                        {alert.shedIds && alert.shedIds.length > 0 && (
+                          <span className="text-emerald-300/80">
+                            {alert.shedIds.join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!alert.read && (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkSingleAlertRead(alert)}
+                          className="rounded-xl border border-[#d4af37]/30 bg-[#0a2618] px-2.5 py-1.5 text-[11px] font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
+                        >
+                          {isUr ? 'پڑھا گیا' : 'Mark Read'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAdminAlert(alert)}
+                        className="rounded-xl bg-[#d4af37] px-3 py-1.5 text-[11px] font-black text-[#051a10] hover:brightness-110 cursor-pointer"
+                      >
+                        {isUr ? 'کھولیں →' : 'Inspect →'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Graceful Non-Blocking Tab / Quota Error Banner */}
       {tabError && (
@@ -1673,7 +1931,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       </div>
 
       {/* Admin Tabs (Balanced 2-Row Dedicated Control Tabs) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 rounded-2xl bg-[#0a2618] p-1.5 border border-[#d4af37]/30">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-7 gap-2 rounded-2xl bg-[#0a2618] p-1.5 border border-[#d4af37]/30">
         <button
           onClick={() => setActiveTab('orders')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
@@ -1704,6 +1962,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
               {pendingWithdrawalsList.length}
             </span>
           )}
+        </button>
+
+        {/* Dedicated Capital Exit Notices Tab */}
+        <button
+          onClick={() => setActiveTab('capital_exits')}
+          className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'capital_exits'
+              ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+              : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
+          }`}
+        >
+          <span className="flex items-center justify-center gap-1">
+            <CalendarClock className="h-3.5 w-3.5" />
+            <span>{isUr ? 'کیپٹل ایگزٹ نوٹسز' : 'Capital Exit Notices'}</span>
+            {capitalExitSummary.openCount > 0 && (
+              <span className="inline-flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-rose-500 text-[10px] font-black text-white">
+                {capitalExitSummary.openCount}
+              </span>
+            )}
+          </span>
         </button>
 
         {/* Dynamic Payment Methods Management Tab (Admin Controlled Accounts) */}
@@ -1742,21 +2020,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           </span>
         </button>
 
-        {/* Farm Gallery Management Tab (Requirement 2: Farm Photos & Videos Management) */}
+        {/* Farm Profile & Smart Cache Tab */}
         <button
-          onClick={() => setActiveTab('gallery')}
+          onClick={() => setActiveTab('farm_profile')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
-            activeTab === 'gallery'
+            activeTab === 'farm_profile'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
               : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
           }`}
         >
           <span className="flex items-center justify-center gap-1">
-            <Images className="h-3.5 w-3.5" />
-            <span>{isUr ? 'فارم گیلری' : 'Gallery'}</span>
-            <span className="rounded-full bg-[#051a10]/60 px-1 text-[10px]">
-              {galleryList.length}
-            </span>
+            <Feather className="h-3.5 w-3.5" />
+            <span>{isUr ? 'فارم پروفائل و کیش' : 'Profile & Cache'}</span>
           </span>
         </button>
 
@@ -1875,20 +2150,49 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
       </div>
 
+      {/* TAB: DEDICATED CAPITAL EXIT NOTICES QUEUE */}
+      {activeTab === 'capital_exits' && (
+        <AdminCapitalExitNoticesPanel
+          adminUser={adminUser}
+          lang={lang}
+          capitalExits={capitalExits}
+          users={usersList}
+          highlightedExitId={highlightedExitId}
+          isRefreshing={isRefreshingTab}
+          onRefresh={() => loadTabData('capital_exits', true)}
+          onExitUpdated={(settled) => {
+            setCapitalExits((prev) => prev.map((c) => (c.id === settled.id ? settled : c)));
+          }}
+          onExitCancelled={(reqId) => {
+            setCapitalExits((prev) =>
+              prev.map((c) =>
+                c.id === reqId
+                  ? { ...c, status: 'cancelled', cancelledAt: new Date().toISOString() }
+                  : c
+              )
+            );
+          }}
+        />
+      )}
+
       {/* TAB: PART 2 ADMIN DAILY FARM ENTRY (ACTUAL REVENUE, EXPENSES & 50/50 MUDARABAH) */}
       {activeTab === 'daily_farm_entry' && (
         <AdminDailyFarmRecordPanel
           adminUser={adminUser}
           lang={lang}
           records={dailyFarmRecords}
+          sheds={mergeAllSheds(sheds)}
           suggestedAliveHens={aggregateGlobalStatsFromSheds(mergeAllSheds(sheds)).totalActiveHens}
           isRefreshing={isRefreshingTab}
           onRefresh={() => loadTabData('daily_farm_entry', true)}
           onRecordSaved={(savedRecord) => {
-            setDailyFarmRecords((prev) => [
-              savedRecord,
-              ...prev.filter((r) => r.id !== savedRecord.id),
-            ]);
+            setDailyFarmRecords((prev) =>
+              [savedRecord, ...prev.filter((r) => r.id !== savedRecord.id)].sort((a, b) => {
+                const dateDiff = String(b.recordDate || '').localeCompare(String(a.recordDate || ''));
+                if (dateDiff !== 0) return dateDiff;
+                return new Date(b.recordedAt || 0).getTime() - new Date(a.recordedAt || 0).getTime();
+              })
+            );
           }}
         />
       )}
@@ -3301,8 +3605,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </div>
       )}
 
-      {/* TAB: FARM GALLERY MANAGEMENT (Requirement 2: Farm Photos & Videos Management) */}
-      {activeTab === 'gallery' && (
+      {/* TAB: OFFICIAL FARM PROFILE & SMART LOCAL CACHE VERSION */}
+      {activeTab === 'farm_profile' && (
         <div className="space-y-6">
           {/* REQUIREMENT 1: FULLY MANUAL ADMIN FARM PROFILE & HEADER (No forced Sargodha) */}
           <div className="rounded-3xl border-2 border-[#d4af37]/60 bg-gradient-to-b from-[#0e3522] via-[#092618] to-[#051a10] p-5 sm:p-6 shadow-2xl space-y-5">
@@ -3544,457 +3848,74 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
               </div>
             </form>
           </div>
-          {/* Header & Status Card */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-gradient-to-r from-[#0a2618] via-[#051a10] to-[#0a2618] p-5 rounded-3xl border border-[#d4af37]/40 shadow-xl">
-            <div>
-              <div className="flex items-center gap-2">
-                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#d4af37] to-[#aa8010] text-[#051a10] shadow-md shadow-[#d4af37]/30">
-                  <Images className="h-5 w-5" />
+          {/* SMART LOCAL CACHE VERSION CONTROL (app_config/version) */}
+          <div className="rounded-3xl border border-[#d4af37]/40 bg-gradient-to-r from-[#0a2618] via-[#051a10] to-[#0a2618] p-5 sm:p-6 shadow-xl space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#d4af37] to-[#aa8010] text-[#051a10] shadow-md shadow-[#d4af37]/30">
+                    <RefreshCw className="h-5 w-5" />
+                  </div>
+                  <h3 className="text-base sm:text-lg font-black text-[#f3df88]">
+                    {isUr ? 'سمارٹ لوکل کیش ورژن کنٹرول' : 'Smart Local Cache Version Control'}
+                  </h3>
                 </div>
-                <h3 className="text-lg font-black text-[#f4efe6]">
-                  {isUr ? 'فارم میڈیا گیلری اور ویڈیو مینجمنٹ' : 'Farm Media & Video Gallery Management'}
-                </h3>
+                <p className="text-xs text-[#f4efe6]/70 mt-1 max-w-2xl">
+                  {isUr
+                    ? 'صارفین کی ایپ کھلنے پر صرف app_config/version (1 ریڈ) چیک کرتی ہے۔ بینرز، فارم پروفائل یا پیمنٹ سیٹنگز محفوظ کرنے پر ورژن خودکار بڑھ جاتا ہے۔ لائیو بیلنس، منافع/نقصان اور کیپیٹل ایگزٹ نوٹس کبھی پرانے کیش سے نہیں دکھائے جاتے۔'
+                    : 'User apps read only app_config/version (1 read) on open/refresh and serve banners, farm profile, Terms, and Help/SOS from localStorage when versions match. Saving banners, profile, or payment settings auto-bumps this version. Live balances, daily farm entries, and capital exit notices are never served from stale local cache.'}
+                </p>
               </div>
-              <p className="text-xs text-[#f4efe6]/70 mt-1 max-w-xl">
-                {isUr
-                  ? 'فیس بک اسٹائل فارم پروفائل میں دکھائی جانے والی تمام تصاویر اور ویڈیوز (کم از کم ۵ ثبوتی ویڈیوز اور لامحدود تصاویر) کا انتظام کریں۔'
-                  : 'Manage real farm photos and proof videos displayed in the Facebook-style profile for all investors (supports 5+ videos and unlimited photos).'}
-              </p>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3 py-1.5 text-xs font-bold text-[#f3df88]">
-                {galleryList.filter((g) => g.type === 'video').length} {isUr ? 'ویڈیوز' : 'Videos'} • {galleryList.filter((g) => g.type === 'photo').length} {isUr ? 'تصاویر' : 'Photos'}
-              </span>
               <button
                 type="button"
-                onClick={handleResetGalleryToDefaults}
-                disabled={isSavingGallery}
-                className="flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#051a10] px-3 py-1.5 text-xs font-bold text-[#d4af37] hover:bg-[#d4af37]/10 transition-colors cursor-pointer"
+                onClick={handleBumpCacheVersion}
+                disabled={isBumpingConfigVersion}
+                className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#aa8010] px-4 py-2.5 text-xs font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-95 transition-all cursor-pointer disabled:opacity-50 self-start sm:self-auto shrink-0"
               >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>{isUr ? 'اصل ۵ ویڈیوز پر بحال کریں' : 'Reset Factory Media'}</span>
+                <RefreshCw className={`h-4 w-4 ${isBumpingConfigVersion ? 'animate-spin' : ''}`} />
+                <span>
+                  {isBumpingConfigVersion
+                    ? (isUr ? 'اپ ڈیٹ ہو رہا ہے...' : 'Publishing...')
+                    : (isUr ? 'کیش ورژن ریفریش کریں' : 'Push Cache Refresh')}
+                </span>
               </button>
             </div>
-          </div>
 
-          {/* Feedback Message */}
-          {galleryFeedbackMsg && (
-            <div className="flex items-center gap-2 rounded-2xl border border-[#d4af37]/50 bg-gradient-to-r from-[#0a2618] to-[#051a10] p-4 text-xs sm:text-sm font-semibold text-[#f3df88] shadow-lg animate-in fade-in">
-              <CheckCircle2 className="h-5 w-5 text-[#d4af37] shrink-0" />
-              <span>{galleryFeedbackMsg}</span>
-            </div>
-          )}
-
-          {/* ADD NEW MEDIA FORM */}
-          <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-5 shadow-xl">
-            <div className="flex items-center justify-between pb-4 border-b border-[#d4af37]/20 mb-4">
-              <div className="flex items-center gap-2">
-                <Plus className="h-4 w-4 text-[#d4af37]" />
-                <h4 className="text-sm font-black text-[#f4efe6] uppercase tracking-wider">
-                  {isUr ? 'نیا میڈیا فارم میں شامل کریں' : 'Upload or Add Farm Media'}
-                </h4>
+            {cacheVersionMsg && (
+              <div className="flex items-center gap-2 rounded-2xl border border-[#d4af37]/50 bg-[#0a2618] p-3 text-xs font-semibold text-[#f3df88]">
+                <CheckCircle2 className="h-4 w-4 text-[#d4af37] shrink-0" />
+                <span>{cacheVersionMsg}</span>
               </div>
-              {/* Type Switcher */}
-              <div className="flex rounded-xl bg-[#051a10] p-1 border border-[#d4af37]/30">
-                <button
-                  type="button"
-                  onClick={() => setNewGalleryType('photo')}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    newGalleryType === 'photo'
-                      ? 'bg-[#d4af37] text-[#051a10] shadow'
-                      : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
-                  }`}
-                >
-                  <ImageIcon className="h-3.5 w-3.5" />
-                  <span>{isUr ? 'تصویر (Photo)' : 'Photo'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNewGalleryType('video')}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    newGalleryType === 'video'
-                      ? 'bg-[#d4af37] text-[#051a10] shadow'
-                      : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
-                  }`}
-                >
-                  <Film className="h-3.5 w-3.5" />
-                  <span>{isUr ? 'ویڈیو (Video)' : 'Video'}</span>
-                </button>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/90 p-3.5">
+                <p className="text-[10px] uppercase tracking-wider text-[#d4af37]/70 font-bold">
+                  {isUr ? 'موجودہ ورژن' : 'Active Config Version'}
+                </p>
+                <p className="mt-1 text-base font-black text-[#f3df88] font-mono">
+                  v{appConfigVersion?.version ?? 1}
+                </p>
               </div>
-            </div>
-
-            <form onSubmit={handleAddGalleryMedia} className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Title */}
-                <div>
-                  <label className="block text-xs font-bold text-[#d4af37] mb-1">
-                    {isUr ? 'میڈیا کا عنوان (لازمی)' : 'Media Title (Required)'} *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newGalleryTitle}
-                    onChange={(e) => setNewGalleryTitle(e.target.value)}
-                    placeholder={newGalleryType === 'video' ? 'e.g. Modern Automated Feeding Lines in Action' : 'e.g. Free-Range Morning Pasture'}
-                    className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3.5 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
-                  />
-                </div>
-
-                {/* Title Urdu */}
-                <div>
-                  <label className="block text-xs font-bold text-[#f4efe6]/80 mb-1">
-                    {isUr ? 'اردو عنوان (اختیاری)' : 'Urdu Title (Optional)'}
-                  </label>
-                  <input
-                    type="text"
-                    value={newGalleryTitleUr}
-                    onChange={(e) => setNewGalleryTitleUr(e.target.value)}
-                    placeholder="مثال: شیڈ نمبر ۱۰۱ میں جدید خودکار فیڈنگ سسٹم"
-                    dir="rtl"
-                    className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3.5 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
-                  />
-                </div>
+              <div className="rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/90 p-3.5">
+                <p className="text-[10px] uppercase tracking-wider text-[#d4af37]/70 font-bold">
+                  {isUr ? 'آخری اپ ڈیٹ وقت' : 'Last Updated Timestamp'}
+                </p>
+                <p className="mt-1 text-xs font-bold text-[#f4efe6] font-mono truncate">
+                  {appConfigVersion?.last_updated
+                    ? new Date(appConfigVersion.last_updated).toLocaleString()
+                    : 'Not synced yet'}
+                </p>
               </div>
-
-              {/* Media File Upload or URL */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-bold text-[#d4af37] mb-1">
-                    {newGalleryType === 'photo'
-                      ? (isUr ? 'ڈیوائس سے تصویر منتخب کریں' : 'Upload Photo from Device')
-                      : (isUr ? 'ویڈیو فائل اپ لوڈ کریں' : 'Upload Video File')}
-                  </label>
-                  <label className="flex flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[#d4af37]/50 bg-[#051a10] p-3 text-xs font-semibold text-[#f3df88] hover:border-[#d4af37] transition-colors cursor-pointer">
-                    <div className="flex items-center gap-2">
-                      <Upload className="h-4 w-4 text-[#d4af37]" />
-                      <span>
-                        {isUploadingGalleryFile
-                          ? (isUr ? 'اپ لوڈ ہو رہا ہے...' : 'Processing file...')
-                          : (isUr ? 'فائل منتخب کریں (Max 50MB)' : 'Select Media File (Max 50MB)')}
-                      </span>
-                    </div>
-                    <span className="text-[10px] text-[#f4efe6]/50">
-                      {newGalleryType === 'video'
-                        ? 'MP4, WebM, MOV, AVI — Smooth uploads up to 50MB'
-                        : 'JPG, PNG, WebP — High-Resolution Photos up to 50MB'}
-                    </span>
-                    <input
-                      type="file"
-                      accept={newGalleryType === 'photo' ? 'image/*' : 'video/*'}
-                      className="hidden"
-                      disabled={isUploadingGalleryFile}
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          handleGalleryFileUpload(file);
-                        }
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-[#d4af37] mb-1">
-                    {isUr ? 'یا براہ راست میڈیا URL درج کریں' : 'Or Direct Media URL'} *
-                  </label>
-                  <input
-                    type="text"
-                    value={newGalleryMediaUrl}
-                    onChange={(e) => {
-                      setNewGalleryMediaUrl(e.target.value);
-                      if (newGalleryType === 'photo' && !newGalleryThumbnailUrl) {
-                        setNewGalleryThumbnailUrl(e.target.value);
-                      }
-                    }}
-                    placeholder={
-                      newGalleryType === 'video'
-                        ? 'https://...mp4 or YouTube video link'
-                        : 'https://images.unsplash.com/... or /banners/...'
-                    }
-                    className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3.5 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
-                  />
-                </div>
+              <div className="rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/90 p-3.5">
+                <p className="text-[10px] uppercase tracking-wider text-[#d4af37]/70 font-bold">
+                  {isUr ? 'آخری تبدیلی سیکشن' : 'Last Updated Section'}
+                </p>
+                <p className="mt-1 text-xs font-bold text-emerald-300 truncate">
+                  {appConfigVersion?.updatedSection || 'initial'}
+                </p>
               </div>
-
-              {/* Video Specific: Thumbnail & Duration */}
-              {newGalleryType === 'video' && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-bold text-[#f4efe6]/80 mb-1">
-                      {isUr ? 'ویڈیو تھمب نیل تصویر کا URL (اختیاری)' : 'Video Poster / Thumbnail Image URL (Optional)'}
-                    </label>
-                    <input
-                      type="text"
-                      value={newGalleryThumbnailUrl}
-                      onChange={(e) => setNewGalleryThumbnailUrl(e.target.value)}
-                      placeholder="https://images.unsplash.com/... (optional cover)"
-                      className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3.5 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-[#f4efe6]/80 mb-1">
-                      {isUr ? 'ویڈیو کا دورانیہ (مثلاً 02:15)' : 'Video Duration (e.g. 02:15)'}
-                    </label>
-                    <input
-                      type="text"
-                      value={newGalleryDuration}
-                      onChange={(e) => setNewGalleryDuration(e.target.value)}
-                      placeholder="01:45"
-                      className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3.5 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Location & Captions */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-bold text-[#f4efe6]/80 mb-1">
-                    {isUr ? 'مقام / شیڈ' : 'Farm Location / Shed'}
-                  </label>
-                  <input
-                    type="text"
-                    value={newGalleryLocation}
-                    onChange={(e) => setNewGalleryLocation(e.target.value)}
-                    placeholder="Islamabad Physical Farm (Shed-101)"
-                    className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3.5 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
-                  />
-                </div>
-
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-bold text-[#f4efe6]/80 mb-1">
-                    {isUr ? 'تفصیل / کیپشن' : 'Caption / Description'}
-                  </label>
-                  <input
-                    type="text"
-                    value={newGalleryCaption}
-                    onChange={(e) => setNewGalleryCaption(e.target.value)}
-                    placeholder="Brief description of the farm routine or facility shown..."
-                    className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3.5 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {/* Preview Thumbnail if available */}
-              {newGalleryMediaUrl && (
-                <div className="p-3 rounded-2xl bg-[#051a10] border border-[#d4af37]/20 flex items-center gap-3">
-                  <div className="relative h-16 w-24 rounded-lg overflow-hidden bg-black shrink-0 border border-[#d4af37]/30">
-                    {newGalleryType === 'photo' ? (
-                      <img src={newGalleryMediaUrl} alt="Preview" className="h-full w-full object-cover" />
-                    ) : (
-                      <div className="h-full w-full flex items-center justify-center bg-emerald-950 text-[#d4af37]">
-                        <Play className="h-6 w-6" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1 text-xs">
-                    <p className="font-bold text-[#f4efe6] truncate">{newGalleryTitle || 'Untitled Media'}</p>
-                    <p className="text-[11px] text-[#f4efe6]/60 truncate">{newGalleryMediaUrl}</p>
-                    <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-[#d4af37]/20 text-[#d4af37] text-[10px] font-bold uppercase">
-                      Ready to Publish
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {/* Submit Button */}
-              <div className="flex justify-end pt-2">
-                <button
-                  type="submit"
-                  disabled={isSavingGallery || !newGalleryTitle.trim() || !newGalleryMediaUrl.trim()}
-                  className="flex items-center gap-2 rounded-2xl bg-gradient-to-r from-[#d4af37] to-[#aa8010] px-6 py-2.5 text-xs font-black text-[#051a10] hover:brightness-110 transition-all shadow-md shadow-[#d4af37]/30 cursor-pointer disabled:opacity-50"
-                >
-                  <Plus className="h-4 w-4" />
-                  <span>
-                    {isSavingGallery
-                      ? (isUr ? 'محفوظ ہو رہا ہے...' : 'Publishing...')
-                      : (isUr ? 'گیلری میں شامل کریں' : 'Add to Farm Gallery')}
-                  </span>
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {/* MEDIA LIST & FILTER */}
-          <div className="space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <h4 className="text-sm font-black text-[#f4efe6]">
-                  {isUr ? 'موجودہ گیلری آئٹمز' : 'Active Farm Gallery Items'}
-                </h4>
-                <span className="rounded-full bg-[#0a2618] px-2 py-0.5 text-[11px] font-bold text-[#d4af37] border border-[#d4af37]/30">
-                  {galleryList.length} Items
-                </span>
-              </div>
-
-              {/* Filter Tabs */}
-              <div className="flex rounded-xl bg-[#051a10] p-1 border border-[#d4af37]/30 self-start sm:self-auto">
-                <button
-                  type="button"
-                  onClick={() => setGalleryFilterTab('all')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    galleryFilterTab === 'all'
-                      ? 'bg-[#d4af37] text-[#051a10]'
-                      : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
-                  }`}
-                >
-                  {isUr ? 'تمام' : 'All'} ({galleryList.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGalleryFilterTab('video')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    galleryFilterTab === 'video'
-                      ? 'bg-[#d4af37] text-[#051a10]'
-                      : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
-                  }`}
-                >
-                  {isUr ? 'ویڈیوز' : 'Videos'} ({galleryList.filter((g) => g.type === 'video').length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGalleryFilterTab('photo')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    galleryFilterTab === 'photo'
-                      ? 'bg-[#d4af37] text-[#051a10]'
-                      : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
-                  }`}
-                >
-                  {isUr ? 'تصاویر' : 'Photos'} ({galleryList.filter((g) => g.type === 'photo').length})
-                </button>
-              </div>
-            </div>
-
-            {/* Grid of Current Media */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {galleryList
-                .filter((item) => galleryFilterTab === 'all' || item.type === galleryFilterTab)
-                .map((item, idx) => (
-                  <div
-                    key={`${item.id}_${idx}`}
-                    className="relative flex flex-col justify-between rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/90 overflow-hidden shadow-lg hover:border-[#d4af37]/70 transition-all"
-                  >
-                    {/* Media Thumbnail */}
-                    <div className="relative aspect-video w-full bg-black overflow-hidden group">
-                      <img
-                        src={item.thumbnailUrl || item.mediaUrl}
-                        alt={item.title}
-                        className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        onError={(e) => {
-                          // Fallback to high quality farm image if external url fails
-                          (e.target as HTMLImageElement).src =
-                            'https://images.unsplash.com/photo-1548550023-2bdb3c5beed7?auto=format&fit=crop&w=800&q=80';
-                        }}
-                      />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent" />
-
-                      {/* Type Badge */}
-                      <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 rounded-lg bg-black/70 backdrop-blur-md px-2 py-1 text-[11px] font-bold text-white border border-white/20">
-                        {item.type === 'video' ? (
-                          <>
-                            <Film className="h-3 w-3 text-[#d4af37]" />
-                            <span>Video</span>
-                          </>
-                        ) : (
-                          <>
-                            <ImageIcon className="h-3 w-3 text-emerald-400" />
-                            <span>Photo</span>
-                          </>
-                        )}
-                      </div>
-
-                      {/* Video Duration or Active Status */}
-                      <div className="absolute top-2.5 right-2.5 flex items-center gap-1">
-                        {item.duration && (
-                          <span className="rounded-lg bg-black/80 px-2 py-0.5 text-[10px] font-mono font-bold text-[#f3df88]">
-                            {item.duration}
-                          </span>
-                        )}
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
-                            item.active !== false && item.isActive !== false
-                              ? 'bg-emerald-500/80 text-white'
-                              : 'bg-rose-500/80 text-white'
-                          }`}
-                        >
-                          {item.active !== false && item.isActive !== false ? 'Active' : 'Hidden'}
-                        </span>
-                      </div>
-
-                      {/* Play Icon Overlay for Videos */}
-                      {item.type === 'video' && (
-                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                          <div className="h-10 w-10 rounded-full bg-[#d4af37]/90 text-[#051a10] flex items-center justify-center shadow-lg">
-                            <Play className="h-5 w-5 fill-current ml-0.5" />
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Location bar */}
-                      <div className="absolute bottom-2 left-2.5 right-2.5 text-[10px] text-[#f4efe6]/80 truncate">
-                        📍 {item.location || 'Pak Hen Farm'}
-                      </div>
-                    </div>
-
-                    {/* Content Details */}
-                    <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
-                      <div>
-                        <h5 className="text-xs font-black text-[#f4efe6] line-clamp-1">
-                          {isUr && item.titleUr ? item.titleUr : item.title}
-                        </h5>
-                        {item.caption && (
-                          <p className="text-[11px] text-[#f4efe6]/60 line-clamp-2 mt-0.5">
-                            {isUr && item.captionUr ? item.captionUr : item.caption}
-                          </p>
-                        )}
-                      </div>
-
-                      {/* Action Bar */}
-                      <div className="pt-2 border-t border-[#d4af37]/15 flex items-center justify-between text-xs">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const currentActive = item.active !== false && item.isActive !== false;
-                              handleToggleGalleryMediaActive(item.id, !currentActive);
-                            }}
-                            className={`rounded-lg px-2 py-1 text-[10px] font-bold transition-colors cursor-pointer border ${
-                              item.active !== false && item.isActive !== false
-                                ? 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-                                : 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
-                            }`}
-                          >
-                            {item.active !== false && item.isActive !== false ? (isUr ? 'چھپائیں' : 'Hide') : (isUr ? 'دکھائیں' : 'Show')}
-                          </button>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <a
-                            href={item.mediaUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="p-1 rounded-lg text-[#f4efe6]/60 hover:text-[#d4af37] transition-colors"
-                            title="Open Link"
-                          >
-                            <ArrowUpRight className="h-4 w-4" />
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteGalleryMedia(item.id)}
-                            disabled={isSavingGallery}
-                            className="p-1 rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 transition-colors cursor-pointer"
-                            title="Delete Media"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ))}
             </div>
           </div>
         </div>
@@ -4300,8 +4221,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             <ShieldCheck className="h-5 w-5 shrink-0 text-[#d4af37]" />
             <span>
               {isUr
-                ? 'اہم ضابطہ: میڈیکل فیس کی تصدیق سے صارف کا 24 گھنٹے کا انڈوں کا ٹائمر ان لاک ہو جاتا ہے۔ یہ منظوری صارف کے فلاک میں نئی مرغیاں شامل نہیں کرتی اور اصل سرمایہ کاری برقرار رہتی ہے۔'
-                : 'Isolated Medical Protocol: Approving a medical fee clears the sickness alert and unlocks the user\'s daily collection timer. It strictly DOES NOT add any new hens or modify package equity.'}
+                ? 'اہم ضابطہ: میڈیکل فیس کی تصدیق سے صارف کا بیماری کا الرٹ ختم ہو جاتا ہے اور یومیہ تقسیم بحال ہو جاتی ہے۔ یہ منظوری صارف کے فلاک میں نئی مرغیاں شامل نہیں کرتی اور اصل سرمایہ کاری برقرار رہتی ہے۔'
+                : 'Isolated Medical Protocol: Approving a medical fee clears the sickness alert and resumes daily Mudarabah distributions. It strictly DOES NOT add any new hens or modify package equity.'}
             </span>
           </div>
 

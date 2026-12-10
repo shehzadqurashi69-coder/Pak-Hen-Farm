@@ -138,8 +138,9 @@ export function calculateUserActivePrincipalCapital(
 }
 
 /**
- * Computes exact overlap days between a package's active window [activatedAt..expiresAt]
- * and the accounting period [periodStart..periodEnd]. Never counts days before package activation.
+ * Computes exact overlap days between an ongoing active package [activatedAt..ongoing]
+ * and the accounting period [periodStart..periodEnd]. Never counts days before package activation,
+ * and never caps participation at 90 days.
  */
 export function calculatePackageActiveDaysInPeriod(
   pkg: PurchasedPackage,
@@ -154,13 +155,8 @@ export function calculatePackageActiveDaysInPeriod(
   const startTs = getPackageActivationTimestamp(pkg);
   if (!Number.isFinite(startTs)) return 0;
 
-  const endTs = pkg.expiresAt
-    ? new Date(pkg.expiresAt).getTime()
-    : startTs + 90 * MS_PER_DAY;
-  if (!Number.isFinite(endTs) || endTs <= startTs) return 0;
-
   const overlapStart = Math.max(periodStartMs, startTs);
-  const overlapEnd = Math.min(periodEndMs, endTs);
+  const overlapEnd = periodEndMs;
   if (overlapEnd <= overlapStart) return 0;
 
   // Express active duration in fractional days (rounded to 2 decimals, min 0.01 day)
@@ -943,6 +939,544 @@ export function calculateUserDailyCollectionFromFarmRecord(
     farmEggMarketPricePkr: latestRecord.eggMarketPricePkr,
     farmNetProfitOrLossPkr: latestRecord.netProfitOrLossPkr,
     farmInvestorPoolSharePkr: 0,
+  };
+}
+
+// ---------------- SHED-SPECIFIC FILTERING & AUTO-CREDIT ON DAILY ADMIN ENTRY ----------------
+
+/**
+ * Returns the sorted unique shed IDs where a user currently holds active hens.
+ * Legacy users with activeHens > 0 and empty packages default to ['Shed-101'].
+ * Users with 0 active hens return [].
+ */
+export function getUserAssignedShedIds(
+  user: Pick<UserAccount, 'packages' | 'activeHens'> | null | undefined,
+  now: Date = new Date()
+): string[] {
+  if (!user) return [];
+  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  const shedTotals: Record<string, number> = {};
+
+  for (const pkg of pkgs) {
+    if (!isPackageActive(pkg, now)) continue;
+    const hens = Math.max(0, Number(pkg.hens) || 0);
+    if (hens <= 0) continue;
+    const sid = (pkg.shedId || 'Shed-101').trim() || 'Shed-101';
+    shedTotals[sid] = (shedTotals[sid] || 0) + hens;
+  }
+
+  const assigned = Object.keys(shedTotals)
+    .filter((id) => shedTotals[id] > 0)
+    .sort();
+
+  if (assigned.length === 0 && pkgs.length === 0 && (Number(user.activeHens) || 0) > 0) {
+    return ['Shed-101'];
+  }
+  return assigned;
+}
+
+/**
+ * Filters a list of FarmSheds strictly to the shed(s) where the user holds active hens.
+ * Never leaks unrelated sheds to an investor.
+ */
+export function filterShedsForUser<T extends { id: string }>(
+  allSheds: T[],
+  user: Pick<UserAccount, 'packages' | 'activeHens'> | null | undefined,
+  now: Date = new Date()
+): T[] {
+  const assignedIds = getUserAssignedShedIds(user, now);
+  if (assignedIds.length === 0) return [];
+  const assignedSet = new Set(assignedIds);
+  return (allSheds || []).filter((s) => assignedSet.has(s.id));
+}
+
+/**
+ * Filters DailyFarmRecords strictly to records that apply to the user's assigned shed(s).
+ * - If a record targets a specific shed (e.g. 'Shed-101'), ONLY users holding hens in 'Shed-101' see it.
+ * - Records with shedId === 'ALL' or legacy records without shedId apply across all active sheds.
+ */
+export function filterDailyFarmRecordsForUserSheds(
+  records: DailyFarmRecord[],
+  assignedShedIds: string[]
+): DailyFarmRecord[] {
+  if (!records || records.length === 0 || !assignedShedIds || assignedShedIds.length === 0) {
+    return [];
+  }
+  const assignedSet = new Set(assignedShedIds);
+  return records.filter((r) => {
+    if (!r || !r.id) return false;
+    const sid = (r.shedId || 'ALL').trim();
+    return sid === 'ALL' || assignedSet.has(sid);
+  });
+}
+
+export interface DailyAutoDistributionAllocation {
+  userId: string;
+  userName: string;
+  userEmail: string;
+  shedId: string;
+  activeHensInShed: number;
+  activeCapitalInShedPkr: number;
+  activeDays: number;
+  capitalTimeWeight: number;
+  shareRatio: number; // 0..1
+  eggsShare: number;
+  walletCreditPkr: number; // > 0 on Net Profit days; 0 on Net Loss / Break-Even days
+  proportionalLossNotePkr: number;
+}
+
+export interface DailyAutoDistributionPlan {
+  shedId: string;
+  recordDate: string;
+  eligibleInvestorsCount: number;
+  totalEligibleHensInShed: number;
+  totalEligibleCapitalInShedPkr: number;
+  totalCapitalTimeWeight: number;
+  totalWalletCreditPkr: number;
+  allocations: DailyAutoDistributionAllocation[];
+}
+
+/**
+ * Calculates every eligible investor's automatic wallet credit when Admin submits/publishes
+ * a Daily Farm Entry for a specific shed (or 'ALL').
+ *
+ * Rules strictly enforced:
+ * - No 90-day package expiry limit (ongoing Mudarabah).
+ * - No 24-hour waiting timer: eligible immediately once package is activated on or before recordDate.
+ * - Uses ONLY packages in the target shed (or all sheds if record.shedId === 'ALL'), NEVER accountCreatedAt.
+ * - Weighted proportionally by (activeCapitalInShedPkr * activeDays) per 50/50 Mudarabah rules.
+ * - On Net Profit > 0: distributes 100% of the 50% Investor Pool deterministically with zero rounding drift.
+ * - On Net Loss <= 0: posts transparent Rs. 0 ledger entry without ever reducing/wiping existing wallet balances.
+ */
+export function calculateDailyAutoDistributions(
+  record: DailyFarmRecord,
+  investors: Array<
+    Pick<
+      UserAccount,
+      'id' | 'fullName' | 'email' | 'role' | 'status' | 'packages' | 'activeHens' | 'capitalLossAdjustmentsTotal'
+    >
+  >,
+  now: Date = new Date()
+): DailyAutoDistributionPlan {
+  const targetShedId = (record.shedId || 'ALL').trim() || 'ALL';
+  // End-of-day cutoff for recordDate (UTC end-of-day) so any package activated on or before recordDate qualifies
+  const recordEndMs = Number.isFinite(new Date(`${record.recordDate}T23:59:59.999Z`).getTime())
+    ? new Date(`${record.recordDate}T23:59:59.999Z`).getTime()
+    : now.getTime();
+  const evalDate = new Date(Math.max(recordEndMs, now.getTime()));
+
+  const entries: Array<{
+    userId: string;
+    userName: string;
+    userEmail: string;
+    activeHensInShed: number;
+    activeCapitalInShedPkr: number;
+    activeDays: number;
+    capitalTimeWeight: number;
+  }> = [];
+
+  for (const u of investors || []) {
+    if (!u || u.role !== 'user') continue;
+    if (u.status === 'banned' || u.status === 'suspended') continue;
+
+    const pkgs = Array.isArray(u.packages) ? u.packages : [];
+
+    // Legacy user without packages array: defaults to Shed-101, 1 active day minimum
+    if (pkgs.length === 0) {
+      const legacyHens = Math.max(0, Math.floor(Number(u.activeHens) || 0));
+      if (legacyHens <= 0) continue;
+      if (targetShedId !== 'ALL' && targetShedId !== 'Shed-101') continue;
+
+      const grossCap = legacyHens * 1000;
+      const lossAdj = Math.max(0, Number(u.capitalLossAdjustmentsTotal) || 0);
+      const netCap = Math.max(0, grossCap - lossAdj);
+      if (netCap <= 0) continue;
+
+      entries.push({
+        userId: u.id,
+        userName: u.fullName || 'Investor',
+        userEmail: u.email || '',
+        activeHensInShed: legacyHens,
+        activeCapitalInShedPkr: netCap,
+        activeDays: 1,
+        capitalTimeWeight: netCap,
+      });
+      continue;
+    }
+
+    let hensInShed = 0;
+    let grossCapInShed = 0;
+    let weightedSumInShed = 0;
+
+    for (const pkg of pkgs) {
+      if (!isPackageActive(pkg, evalDate)) continue;
+      const pkgShed = (pkg.shedId || 'Shed-101').trim() || 'Shed-101';
+      if (targetShedId !== 'ALL' && pkgShed !== targetShedId) continue;
+
+      const startTs = getPackageActivationTimestamp(pkg);
+      if (!Number.isFinite(startTs) || startTs > recordEndMs) continue;
+
+      const pkgHens = Math.max(0, Math.floor(Number(pkg.hens) || 0));
+      const pkgCap = Math.max(0, Number(pkg.purchasePrice) || pkgHens * 1000);
+      if (pkgHens <= 0 || pkgCap <= 0) continue;
+
+      // Active days strictly from package activation timestamp to recordDate (min 1 day on purchase day)
+      const activeDays = Math.max(1, Math.floor((recordEndMs - startTs) / MS_PER_DAY) + 1);
+      hensInShed += pkgHens;
+      grossCapInShed += pkgCap;
+      weightedSumInShed += pkgCap * activeDays;
+    }
+
+    if (hensInShed <= 0 || grossCapInShed <= 0 || weightedSumInShed <= 0) continue;
+
+    // Account for any prior Mudarabah capital loss deductions proportionally
+    const totalUserGrossCap = pkgs
+      .filter((p) => isPackageActive(p, evalDate))
+      .reduce((s, p) => s + Math.max(0, Number(p.purchasePrice) || (Number(p.hens) || 0) * 1000), 0);
+    const totalLossAdj = Math.max(0, Number(u.capitalLossAdjustmentsTotal) || 0);
+    const netScale =
+      totalUserGrossCap > 0 ? Math.max(0, Math.min(1, (totalUserGrossCap - totalLossAdj) / totalUserGrossCap)) : 1;
+
+    const netCapInShed = Math.round(grossCapInShed * netScale);
+    if (netCapInShed <= 0) continue;
+
+    const avgActiveDays = Math.max(1, Math.round((weightedSumInShed / grossCapInShed) * 100) / 100);
+    const capitalTimeWeight = Math.round(weightedSumInShed * netScale * 100) / 100;
+
+    entries.push({
+      userId: u.id,
+      userName: u.fullName || 'Investor',
+      userEmail: u.email || '',
+      activeHensInShed: hensInShed,
+      activeCapitalInShedPkr: netCapInShed,
+      activeDays: avgActiveDays,
+      capitalTimeWeight,
+    });
+  }
+
+  const totalEligibleHensInShed = entries.reduce((s, e) => s + e.activeHensInShed, 0);
+  const totalEligibleCapitalInShedPkr = entries.reduce((s, e) => s + e.activeCapitalInShedPkr, 0);
+  const totalCapitalTimeWeight = entries.reduce((s, e) => s + e.capitalTimeWeight, 0);
+
+  const isProfitDay = record.netProfitOrLossPkr > 0 && record.investorPoolSharePkr > 0;
+  const investorPool = isProfitDay ? Math.round(record.investorPoolSharePkr) : 0;
+  const grossLoss = record.netProfitOrLossPkr < 0 ? Math.abs(record.netProfitOrLossPkr) : 0;
+  const totalEggsProduced = Math.max(0, Math.floor(Number(record.eggsProduced) || 0));
+
+  const allocations: DailyAutoDistributionAllocation[] = entries.map((entry) => {
+    const weightRatio = totalCapitalTimeWeight > 0 ? entry.capitalTimeWeight / totalCapitalTimeWeight : 0;
+    const henRatio = totalEligibleHensInShed > 0 ? entry.activeHensInShed / totalEligibleHensInShed : 0;
+    const eggsShare = Math.round(totalEggsProduced * henRatio);
+    const walletCreditPkr = isProfitDay ? Math.floor(investorPool * weightRatio) : 0;
+    const proportionalLossNotePkr = grossLoss > 0 ? Math.round(grossLoss * weightRatio) : 0;
+
+    return {
+      userId: entry.userId,
+      userName: entry.userName,
+      userEmail: entry.userEmail,
+      shedId: targetShedId,
+      activeHensInShed: entry.activeHensInShed,
+      activeCapitalInShedPkr: entry.activeCapitalInShedPkr,
+      activeDays: entry.activeDays,
+      capitalTimeWeight: entry.capitalTimeWeight,
+      shareRatio: Math.round(weightRatio * 1000000) / 1000000,
+      eggsShare,
+      walletCreditPkr,
+      proportionalLossNotePkr,
+    };
+  });
+
+  // Deterministically distribute any integer rounding remainder of the 50% Investor Pool to largest weights
+  if (isProfitDay && allocations.length > 0 && investorPool > 0) {
+    const allocatedSum = allocations.reduce((s, a) => s + a.walletCreditPkr, 0);
+    let remainder = Math.max(0, investorPool - allocatedSum);
+    const sortedIndices = allocations
+      .map((a, idx) => ({ idx, weight: a.capitalTimeWeight }))
+      .sort((a, b) => b.weight - a.weight);
+    for (let i = 0; i < sortedIndices.length && remainder > 0; i++) {
+      allocations[sortedIndices[i].idx].walletCreditPkr += 1;
+      remainder -= 1;
+    }
+  }
+
+  const totalWalletCreditPkr = allocations.reduce((s, a) => s + a.walletCreditPkr, 0);
+
+  return {
+    shedId: targetShedId,
+    recordDate: record.recordDate,
+    eligibleInvestorsCount: allocations.length,
+    totalEligibleHensInShed,
+    totalEligibleCapitalInShedPkr,
+    totalCapitalTimeWeight,
+    totalWalletCreditPkr,
+    allocations,
+  };
+}
+
+// ---------------- SHED-WISE & BACKDATED VALIDATION + DATE-WISE USER GRAPH BUILDER ----------------
+
+export const FARM_SHED_IDS = [
+  'Shed-101',
+  'Shed-102',
+  'Shed-103',
+  'Shed-104',
+  'Shed-105',
+] as const;
+
+export type FarmShedId = (typeof FARM_SHED_IDS)[number];
+
+export function isValidFarmShedId(shedId: string | undefined | null): shedId is FarmShedId {
+  if (!shedId) return false;
+  return (FARM_SHED_IDS as readonly string[]).includes(shedId.trim());
+}
+
+export interface DailyFarmEntryTargetValidation {
+  valid: boolean;
+  shedId?: FarmShedId;
+  recordDate?: string;
+  errorEn?: string;
+  errorUr?: string;
+}
+
+/**
+ * Validates that a Daily Farm Entry targets one of the 5 mandatory sheds (Shed-101 to Shed-105)
+ * and specifies any valid past or current YYYY-MM-DD date (backdated catch-up allowed; future dates blocked).
+ */
+export function validateDailyFarmEntryTarget(
+  shedId: string | undefined | null,
+  recordDate: string | undefined | null,
+  todayStr: string = new Date().toISOString().slice(0, 10)
+): DailyFarmEntryTargetValidation {
+  const cleanShed = (shedId || '').trim();
+  if (!isValidFarmShedId(cleanShed)) {
+    return {
+      valid: false,
+      errorEn: 'Please select a valid Shed (Shed 101 to Shed 105).',
+      errorUr: 'براہ کرم درست شیڈ منتخب کریں (شیڈ 101 تا شیڈ 105)۔',
+    };
+  }
+
+  const cleanDate = (recordDate || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+    return {
+      valid: false,
+      errorEn: 'Please select a valid date (YYYY-MM-DD).',
+      errorUr: 'براہ کرم درست تاریخ منتخب کریں۔',
+    };
+  }
+
+  const parsed = new Date(`${cleanDate}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== cleanDate) {
+    return {
+      valid: false,
+      errorEn: 'The selected date is invalid.',
+      errorUr: 'منتخب کردہ تاریخ درست نہیں ہے۔',
+    };
+  }
+
+  const cleanToday = (todayStr || new Date().toISOString().slice(0, 10)).trim().slice(0, 10);
+  if (cleanDate > cleanToday) {
+    return {
+      valid: false,
+      errorEn: `Future dates are not allowed. You can submit today (${cleanToday}) or any past date for catch-up entry.`,
+      errorUr: `مستقبل کی تاریخ کی اجازت نہیں ہے۔ آپ آج (${cleanToday}) یا کسی بھی گزشتہ تاریخ کا ریکارڈ درج کر سکتے ہیں۔`,
+    };
+  }
+
+  return {
+    valid: true,
+    shedId: cleanShed,
+    recordDate: cleanDate,
+  };
+}
+
+export interface UserDateWisePoint {
+  date: string; // Canonical YYYY-MM-DD record date (never overwritten by submit timestamp)
+  shedIds: string[];
+  walletCreditPkr: number; // Credited profit for this date
+  lossNotePkr: number; // Proportional loss noted on net-loss days
+  netSharePkr: number; // Positive on profit day, negative on loss day, 0 on break-even
+  eggsShare: number;
+  hensCount: number;
+  eggMarketPricePkr?: number;
+  farmNetProfitOrLossPkr?: number;
+  outcome: 'profit' | 'loss' | 'breakeven';
+  autoCredited: boolean;
+  entriesCount: number;
+}
+
+export interface UserDateWisePerformanceSummary {
+  chronologicalPoints: UserDateWisePoint[]; // Ascending by date (e.g., Date 11 -> Date 15) for graphs
+  descendingPoints: UserDateWisePoint[]; // Descending by date (newest first) for breakdown list
+  totalWalletCreditedPkr: number;
+  totalLossNotesPkr: number;
+  totalEggsShare: number;
+  profitDaysCount: number;
+  lossDaysCount: number;
+  breakevenDaysCount: number;
+  maxAbsAmountPkr: number;
+}
+
+/**
+ * Resolves the canonical calendar date (YYYY-MM-DD) for a collection/distribution record.
+ * Always prioritizes `dailyFarmRecordDate` and `date` over `timestamp` so multiple backdated
+ * entries submitted on the same day (e.g. Dates 11..15 submitted on Day 15) stay strictly on their own dates.
+ */
+export function resolveCollectionRecordDate(
+  record: Pick<EggCollectionRecord, 'dailyFarmRecordDate' | 'date' | 'timestamp'>
+): string {
+  const fromFarmDate = (record.dailyFarmRecordDate || '').trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(fromFarmDate)) return fromFarmDate;
+
+  const fromDate = (record.date || '').trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) return fromDate;
+
+  const fromTs = (record.timestamp || '').trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(fromTs)) return fromTs;
+
+  return new Date().toISOString().slice(0, 10);
+}
+
+/**
+ * Builds a clean, shed-filtered, date-wise performance series & summary for User Dashboard / Ledger graphs.
+ * - Filters strictly to the user's assigned shed(s) when `record.shedId` is set (preserves legacy records without shedId).
+ * - Aggregates multi-shed credits on the same calendar date into one clean date point while keeping every shed badge visible.
+ * - Never generates synthetic/fabricated points for dates without a submitted Daily Farm Entry.
+ */
+export function buildUserDateWisePerformance(
+  collections: EggCollectionRecord[],
+  assignedShedIds: string[] = [],
+  maxDays: number = 14
+): UserDateWisePerformanceSummary {
+  const assignedSet = new Set((assignedShedIds || []).map((s) => s.trim()).filter(Boolean));
+  const byDate = new Map<
+    string,
+    {
+      date: string;
+      shedSet: Set<string>;
+      walletCreditPkr: number;
+      lossNotePkr: number;
+      eggsShare: number;
+      hensCount: number;
+      eggMarketPricePkr?: number;
+      farmNetProfitOrLossPkr?: number;
+      hasProfitOutcome: boolean;
+      hasLossOutcome: boolean;
+      autoCredited: boolean;
+      entriesCount: number;
+    }
+  >();
+
+  for (const col of collections || []) {
+    if (!col) continue;
+    const sid = (col.shedId || '').trim();
+    // If record is shed-scoped and user has assigned sheds, strictly filter out unrelated sheds
+    if (sid && sid !== 'ALL' && assignedSet.size > 0 && !assignedSet.has(sid)) {
+      continue;
+    }
+
+    const dateKey = resolveCollectionRecordDate(col);
+    const existing = byDate.get(dateKey) || {
+      date: dateKey,
+      shedSet: new Set<string>(),
+      walletCreditPkr: 0,
+      lossNotePkr: 0,
+      eggsShare: 0,
+      hensCount: 0,
+      eggMarketPricePkr: undefined,
+      farmNetProfitOrLossPkr: undefined,
+      hasProfitOutcome: false,
+      hasLossOutcome: false,
+      autoCredited: false,
+      entriesCount: 0,
+    };
+
+    if (sid) existing.shedSet.add(sid);
+    const cash = Math.max(0, Number(col.cashEarned ?? col.finalCredit) || 0);
+    const loss = Math.max(0, Number(col.shedLossDeduction) || 0);
+    existing.walletCreditPkr += cash;
+    existing.lossNotePkr += loss;
+    existing.eggsShare += Math.max(0, Number(col.eggsCollected) || 0);
+    existing.hensCount = Math.max(existing.hensCount, Math.max(0, Number(col.hensCount) || 0));
+    if (typeof col.farmEggMarketPricePkr === 'number' && col.farmEggMarketPricePkr > 0) {
+      existing.eggMarketPricePkr = col.farmEggMarketPricePkr;
+    }
+    if (typeof col.farmNetProfitOrLossPkr === 'number') {
+      existing.farmNetProfitOrLossPkr =
+        (existing.farmNetProfitOrLossPkr || 0) + col.farmNetProfitOrLossPkr;
+    }
+    if (col.farmOutcome === 'profit' || cash > 0) existing.hasProfitOutcome = true;
+    if (col.farmOutcome === 'loss' || (cash === 0 && loss > 0)) existing.hasLossOutcome = true;
+    if (col.autoCredited) existing.autoCredited = true;
+    existing.entriesCount += 1;
+
+    byDate.set(dateKey, existing);
+  }
+
+  const allPoints: UserDateWisePoint[] = Array.from(byDate.values())
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((item) => {
+      const outcome: 'profit' | 'loss' | 'breakeven' =
+        item.walletCreditPkr > 0
+          ? 'profit'
+          : item.hasLossOutcome || item.lossNotePkr > 0
+          ? 'loss'
+          : 'breakeven';
+      const netSharePkr =
+        item.walletCreditPkr > 0
+          ? Math.round(item.walletCreditPkr)
+          : item.lossNotePkr > 0
+          ? -Math.round(item.lossNotePkr)
+          : 0;
+
+      return {
+        date: item.date,
+        shedIds: Array.from(item.shedSet).sort(),
+        walletCreditPkr: Math.round(item.walletCreditPkr),
+        lossNotePkr: Math.round(item.lossNotePkr),
+        netSharePkr,
+        eggsShare: Math.round(item.eggsShare),
+        hensCount: item.hensCount,
+        eggMarketPricePkr: item.eggMarketPricePkr,
+        farmNetProfitOrLossPkr: item.farmNetProfitOrLossPkr,
+        outcome,
+        autoCredited: item.autoCredited,
+        entriesCount: item.entriesCount,
+      };
+    });
+
+  const safeLimit = Math.max(1, Math.floor(maxDays || 14));
+  const chronologicalPoints = allPoints.slice(-safeLimit);
+  const descendingPoints = [...chronologicalPoints].reverse();
+
+  let totalWalletCreditedPkr = 0;
+  let totalLossNotesPkr = 0;
+  let totalEggsShare = 0;
+  let profitDaysCount = 0;
+  let lossDaysCount = 0;
+  let breakevenDaysCount = 0;
+  let maxAbsAmountPkr = 0;
+
+  for (const pt of chronologicalPoints) {
+    totalWalletCreditedPkr += pt.walletCreditPkr;
+    totalLossNotesPkr += pt.lossNotePkr;
+    totalEggsShare += pt.eggsShare;
+    if (pt.outcome === 'profit') profitDaysCount += 1;
+    else if (pt.outcome === 'loss') lossDaysCount += 1;
+    else breakevenDaysCount += 1;
+    maxAbsAmountPkr = Math.max(maxAbsAmountPkr, Math.abs(pt.netSharePkr), pt.walletCreditPkr, pt.lossNotePkr);
+  }
+
+  return {
+    chronologicalPoints,
+    descendingPoints,
+    totalWalletCreditedPkr,
+    totalLossNotesPkr,
+    totalEggsShare,
+    profitDaysCount,
+    lossDaysCount,
+    breakevenDaysCount,
+    maxAbsAmountPkr,
   };
 }
 

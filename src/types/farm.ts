@@ -25,7 +25,7 @@ export interface PurchasedPackage {
   purchasedAt: string; // ISO string
   approvedAt: string; // ISO string
   activatedAt?: string; // ISO string when package became active / earning cycle started
-  expiresAt: string; // ISO string (90 days from approval)
+  expiresAt?: string; // Legacy optional field — ongoing Mudarabah has no fixed 90-day expiry
   tid: string;
   active: boolean;
   shedId?: string; // e.g. 'Shed-101', 'Shed-102', 'Shed-103', 'Shed-104', 'Shed-105'
@@ -71,6 +71,12 @@ export interface EggCollectionRecord {
   mudarabahInvestorPoolPkr?: number;
   mudarabahMudaribSharePkr?: number;
   mudarabahBasis?: 'actual_farm_record';
+  // Automatic daily credit on Admin Daily Farm Entry + Shed-specific tracking (strictly additive)
+  shedId?: string;
+  autoCredited?: boolean;
+  activeCapitalInShedPkr?: number;
+  activeDays?: number;
+  shareRatio?: number;
 }
 
 export type UserStatus = 'active' | 'suspended' | 'banned';
@@ -420,6 +426,9 @@ export interface CapitalExitRequest {
   userId: string;
   userName: string;
   userEmail: string;
+  userPhone?: string;
+  userShedIds?: string[];
+  userActiveHens?: number;
   requestedCapitalPkr: number;
   activeCapitalAtRequestPkr: number;
   requestedAt: string; // ISO string
@@ -438,6 +447,37 @@ export interface CapitalExitRequest {
   cancelledAt?: string;
   adminNote?: string;
   userNote?: string;
+}
+
+export type AdminNotificationType =
+  | 'capital_exit_submitted'
+  | 'capital_exit_cancelled'
+  | 'withdrawal_submitted';
+
+export interface AdminNotification {
+  id: string;
+  type: AdminNotificationType;
+  referenceId: string; // e.g., CEXIT-... or WDR-...
+  userId: string;
+  userName: string;
+  userEmail: string;
+  userPhone?: string;
+  amountPkr: number;
+  payoutGateway?: string;
+  payoutAccountNumber?: string;
+  payoutAccountTitle?: string;
+  noticeEndsAt?: string; // Maturity date ISO string for capital exit notices
+  shedIds?: string[];
+  activeHens?: number;
+  titleEn: string;
+  titleUr: string;
+  messageEn: string;
+  messageUr: string;
+  createdAt: string;
+  read: boolean;
+  readAt?: string;
+  readBy?: string;
+  syntheticBackfill?: boolean; // True only when synthesized client-side for legacy active notices without a persisted adminAlerts doc
 }
 
 export interface PayoutAccountLock {
@@ -459,9 +499,10 @@ export type DailyFarmRecordType = 'daily' | 'periodic';
 
 export interface DailyFarmRecordInput {
   recordDate: string; // YYYY-MM-DD (or period end date)
+  shedId?: string; // 'Shed-101'..'Shed-105' or 'ALL' for farm-wide
   periodType: DailyFarmRecordType; // 'daily' | 'periodic'
-  periodLabel?: string; // Optional custom label e.g. 'Dec 8, 2026 Daily Farm Log'
-  aliveHensCount: number; // Actual alive hens on farm
+  periodLabel?: string; // Optional custom label e.g. 'Dec 10, 2026 Shed-101 Farm Log'
+  aliveHensCount: number; // Actual alive hens in target shed/farm
   naturalMortalityCount: number; // Dead hens (natural mortality)
   eggsProduced: number; // Total physical eggs produced
   eggsSold: number; // Total physical eggs sold
@@ -475,7 +516,8 @@ export interface DailyFarmRecordInput {
 }
 
 export interface DailyFarmRecord extends DailyFarmRecordInput {
-  id: string; // e.g. 'DFR-2026-12-08-...'
+  id: string; // e.g. 'DFR-2026-12-10-Shed-101-...'
+  shedId: string; // Target shed ('Shed-101'..'Shed-105' or 'ALL')
   eggSalesRevenuePkr: number; // eggsSold * eggMarketPricePkr
   grossRevenuePkr: number; // eggSalesRevenuePkr + otherFarmIncomePkr
   totalExpensesPkr: number; // feed + medicine/vaccines + staff salaries + other farm expenses
@@ -485,6 +527,9 @@ export interface DailyFarmRecord extends DailyFarmRecordInput {
   investorPoolSharePkr: number; // 50% of Net Profit when > 0; Rs. 0 on loss/break-even
   investorProfitPerAliveHenPkr: number; // investorPoolSharePkr / aliveHensCount (exact float rounded to 2 decimals)
   eggsProducedPerAliveHen: number; // eggsProduced / aliveHensCount
+  autoCreditedInvestorsCount?: number; // Number of eligible investors auto-credited on publish
+  totalAutoCreditedPkr?: number; // Total PKR automatically credited across eligible wallets
+  autoCreditedAt?: string; // ISO timestamp when auto-credit completed
   recordedAt: string; // ISO string
   recordedBy: string; // Admin email/name
 }

@@ -17,6 +17,15 @@ import {
   hasAcceptedCurrentMudarabahAgreement,
   buildUserTransparencySummary,
   buildAdminTransparencySummary,
+  getUserAssignedShedIds,
+  filterShedsForUser,
+  filterDailyFarmRecordsForUserSheds,
+  calculateDailyAutoDistributions,
+  FARM_SHED_IDS,
+  isValidFarmShedId,
+  validateDailyFarmEntryTarget,
+  resolveCollectionRecordDate,
+  buildUserDateWisePerformance,
 } from './mudarabahRules';
 import {
   PurchasedPackage,
@@ -398,6 +407,7 @@ test('7. Part 2 User Daily Collection reflects actual recorded farm performance 
   // User with 100 hens (10% of alive flock) gets 92 eggs share & Rs. 500 profit (NOT Rs. 3,000 fixed!)
   const profitRecord: DailyFarmRecord = {
     id: 'DFR-2026-12-08',
+    shedId: 'Shed-101',
     recordDate: '2026-12-08',
     periodType: 'daily',
     aliveHensCount: 1000,
@@ -624,6 +634,7 @@ test('9. Part 3 Admin Transparency Ledger aggregates total pool, per-investor ro
   const dailyRecords: DailyFarmRecord[] = [
     {
       id: 'DFR-1',
+      shedId: 'Shed-101',
       recordDate: '2026-12-08',
       periodType: 'daily',
       aliveHensCount: 100,
@@ -701,5 +712,495 @@ test('9. Part 3 Admin Transparency Ledger aggregates total pool, per-investor ro
   assert.equal(adminSummary.investorLedger[1].poolSharePercent, 30);
   assert.equal(adminSummary.investorLedger[1].totalPaidWithdrawalsPkr, 3000);
 });
+
+test('10. Shed-Specific Data Filtering: user holding hens in Shed-101 ONLY sees Shed-101 sheds and daily farm records', () => {
+  const now = new Date('2026-12-10T12:00:00.000Z');
+  const shed101User: UserAccount = {
+    id: 'u-s101',
+    email: 's101@pakhen.test',
+    password: 'x',
+    fullName: 'Shed 101 Holder',
+    phone: '03001110001',
+    easypaisaTitle: 'Shed 101 Holder',
+    easypaisaNumber: '03001110001',
+    role: 'user',
+    walletBalance: 5000,
+    activeHens: 20,
+    referralCode: 'S101',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    packages: [
+      makePkg({
+        id: 'PKG-OLD-ONGOING',
+        hens: 20,
+        purchasePrice: 20000,
+        purchasedAt: '2026-05-01T00:00:00.000Z', // > 90 days ago, still active under ongoing Mudarabah!
+        approvedAt: '2026-05-01T00:00:00.000Z',
+        activatedAt: '2026-05-01T00:00:00.000Z',
+        expiresAt: '2026-07-30T00:00:00.000Z',
+        shedId: 'Shed-101',
+        active: true,
+      }),
+    ],
+  };
+
+  const assigned = getUserAssignedShedIds(shed101User, now);
+  assert.deepEqual(assigned, ['Shed-101']);
+
+  const allSheds = [
+    { id: 'Shed-101', totalHens: 500 },
+    { id: 'Shed-102', totalHens: 800 },
+    { id: 'Shed-103', totalHens: 300 },
+  ];
+  const visibleSheds = filterShedsForUser(allSheds, shed101User, now);
+  assert.equal(visibleSheds.length, 1);
+  assert.equal(visibleSheds[0].id, 'Shed-101');
+
+  const records: DailyFarmRecord[] = [
+    {
+      id: 'DFR-S102',
+      shedId: 'Shed-102',
+      recordDate: '2026-12-10',
+      periodType: 'daily',
+      aliveHensCount: 800,
+      naturalMortalityCount: 0,
+      eggsProduced: 750,
+      eggsSold: 750,
+      eggMarketPricePkr: 28,
+      otherFarmIncomePkr: 0,
+      eggSalesRevenuePkr: 21000,
+      grossRevenuePkr: 21000,
+      feedCostPkr: 9000,
+      medicineVaccineCostPkr: 0,
+      staffSalariesPkr: 1000,
+      otherFarmExpensesPkr: 0,
+      totalExpensesPkr: 10000,
+      netProfitOrLossPkr: 11000,
+      outcome: 'profit',
+      mudaribSharePkr: 5500,
+      investorPoolSharePkr: 5500,
+      investorProfitPerAliveHenPkr: 6.88,
+      eggsProducedPerAliveHen: 0.94,
+      recordedAt: '2026-12-10T09:00:00.000Z',
+      recordedBy: 'admin',
+    },
+    {
+      id: 'DFR-S101',
+      shedId: 'Shed-101',
+      recordDate: '2026-12-10',
+      periodType: 'daily',
+      aliveHensCount: 500,
+      naturalMortalityCount: 1,
+      eggsProduced: 460,
+      eggsSold: 450,
+      eggMarketPricePkr: 28,
+      otherFarmIncomePkr: 0,
+      eggSalesRevenuePkr: 12600,
+      grossRevenuePkr: 12600,
+      feedCostPkr: 5000,
+      medicineVaccineCostPkr: 500,
+      staffSalariesPkr: 1100,
+      otherFarmExpensesPkr: 0,
+      totalExpensesPkr: 6600,
+      netProfitOrLossPkr: 6000,
+      outcome: 'profit',
+      mudaribSharePkr: 3000,
+      investorPoolSharePkr: 3000,
+      investorProfitPerAliveHenPkr: 6,
+      eggsProducedPerAliveHen: 0.92,
+      recordedAt: '2026-12-10T08:00:00.000Z',
+      recordedBy: 'admin',
+    },
+  ];
+
+  const visibleRecords = filterDailyFarmRecordsForUserSheds(records, assigned);
+  assert.equal(visibleRecords.length, 1);
+  assert.equal(visibleRecords[0].id, 'DFR-S101');
+});
+
+test('11. Auto-Credit on Admin Daily Farm Entry distributes 50% Investor Pool strictly by shed, active capital, and active days (no 24h timer, no 90d cap)', () => {
+  const record: DailyFarmRecord = {
+    id: 'DFR-2026-12-10-Shed-101',
+    shedId: 'Shed-101',
+    recordDate: '2026-12-10',
+    periodType: 'daily',
+    aliveHensCount: 100,
+    naturalMortalityCount: 0,
+    eggsProduced: 90,
+    eggsSold: 90,
+    eggMarketPricePkr: 30,
+    otherFarmIncomePkr: 0,
+    eggSalesRevenuePkr: 2700,
+    grossRevenuePkr: 2700,
+    feedCostPkr: 500,
+    medicineVaccineCostPkr: 0,
+    staffSalariesPkr: 200,
+    otherFarmExpensesPkr: 0,
+    totalExpensesPkr: 700,
+    netProfitOrLossPkr: 2000,
+    outcome: 'profit',
+    mudaribSharePkr: 1000,
+    investorPoolSharePkr: 1000, // 50% Investor Pool to auto-credit across Shed-101 investors
+    investorProfitPerAliveHenPkr: 10,
+    eggsProducedPerAliveHen: 0.9,
+    recordedAt: '2026-12-10T10:00:00.000Z',
+    recordedBy: 'admin',
+  };
+
+  // Investor A: Rs. 10,000 in Shed-101 active for 10 days (weight = 100,000) -> 75% of Shed-101 weight? Wait:
+  // Investor A: activated Dec 1 -> Dec 10 inclusive = 10 days * 10,000 = 100,000
+  // Investor B: activated Dec 10 (SAME DAY — NO 24h timer!) -> 1 day * 25,000 = 25,000
+  // Total weight = 125,000 -> Investor A gets 80% = Rs. 800, Investor B gets 20% = Rs. 200!
+  // Investor C: holds hens ONLY in Shed-102 -> MUST NOT receive credit for Shed-101 entry!
+  const invA: UserAccount = {
+    id: 'inv-a',
+    email: 'a@pakhen.test',
+    password: 'x',
+    fullName: 'Investor A',
+    phone: '03001',
+    easypaisaTitle: 'A',
+    easypaisaNumber: '03001',
+    role: 'user',
+    walletBalance: 1000,
+    activeHens: 10,
+    referralCode: 'A',
+    createdAt: '2025-01-01T00:00:00.000Z',
+    packages: [
+      makePkg({
+        id: 'p-a',
+        hens: 10,
+        purchasePrice: 10000,
+        purchasedAt: '2026-12-01T12:00:00.000Z',
+        approvedAt: '2026-12-01T12:00:00.000Z',
+        activatedAt: '2026-12-01T12:00:00.000Z',
+        shedId: 'Shed-101',
+      }),
+    ],
+  };
+
+  const invB: UserAccount = {
+    ...invA,
+    id: 'inv-b',
+    email: 'b@pakhen.test',
+    fullName: 'Investor B',
+    activeHens: 25,
+    packages: [
+      makePkg({
+        id: 'p-b',
+        hens: 25,
+        purchasePrice: 25000,
+        purchasedAt: '2026-12-10T08:00:00.000Z', // Purchased SAME DAY — qualifies immediately without 24h timer!
+        approvedAt: '2026-12-10T08:00:00.000Z',
+        activatedAt: '2026-12-10T08:00:00.000Z',
+        shedId: 'Shed-101',
+      }),
+    ],
+  };
+
+  const invC: UserAccount = {
+    ...invA,
+    id: 'inv-c',
+    email: 'c@pakhen.test',
+    fullName: 'Investor C (Shed-102)',
+    activeHens: 50,
+    packages: [
+      makePkg({
+        id: 'p-c',
+        hens: 50,
+        purchasePrice: 50000,
+        purchasedAt: '2026-11-01T00:00:00.000Z',
+        approvedAt: '2026-11-01T00:00:00.000Z',
+        activatedAt: '2026-11-01T00:00:00.000Z',
+        shedId: 'Shed-102', // Different shed!
+      }),
+    ],
+  };
+
+  const plan = calculateDailyAutoDistributions(record, [invA, invB, invC], new Date('2026-12-10T10:00:00.000Z'));
+
+  assert.equal(plan.eligibleInvestorsCount, 2); // Only invA & invB in Shed-101 (invC excluded!)
+  assert.equal(plan.totalWalletCreditPkr, 1000); // Exact 100% of 50% Investor Pool
+  const allocA = plan.allocations.find((a) => a.userId === 'inv-a')!;
+  const allocB = plan.allocations.find((a) => a.userId === 'inv-b')!;
+  assert.equal(allocA.activeDays, 10);
+  assert.equal(allocB.activeDays, 1);
+  assert.equal(allocA.walletCreditPkr, 800);
+  assert.equal(allocB.walletCreditPkr, 200);
+  assert.equal(plan.allocations.find((a) => a.userId === 'inv-c'), undefined);
+
+  // Net Loss day posts Rs. 0 credit (never reduces existing wallet balances)
+  const lossPlan = calculateDailyAutoDistributions(
+    { ...record, netProfitOrLossPkr: -1500, outcome: 'loss', mudaribSharePkr: 0, investorPoolSharePkr: 0 },
+    [invA, invB, invC],
+    new Date('2026-12-10T10:00:00.000Z')
+  );
+  assert.equal(lossPlan.totalWalletCreditPkr, 0);
+  assert.equal(lossPlan.allocations[0].walletCreditPkr, 0);
+  assert.ok(lossPlan.allocations[0].proportionalLossNotePkr > 0);
+});
+
+test('12. Shed 101-105 mandatory validation & backdated date-wise entry validation', () => {
+  assert.deepEqual(FARM_SHED_IDS, ['Shed-101', 'Shed-102', 'Shed-103', 'Shed-104', 'Shed-105']);
+  assert.equal(isValidFarmShedId('Shed-101'), true);
+  assert.equal(isValidFarmShedId('Shed-105'), true);
+  assert.equal(isValidFarmShedId('ALL'), false);
+  assert.equal(isValidFarmShedId('Shed-106'), false);
+  assert.equal(isValidFarmShedId(''), false);
+
+  const today = '2026-12-15';
+
+  // Reject missing / ALL / unknown shed
+  assert.equal(validateDailyFarmEntryTarget('', '2026-12-15', today).valid, false);
+  assert.equal(validateDailyFarmEntryTarget('ALL', '2026-12-15', today).valid, false);
+  assert.equal(validateDailyFarmEntryTarget('Shed-999', '2026-12-15', today).valid, false);
+
+  // Allow any past (backdated catch-up) or current date for Shed-101..Shed-105
+  for (const d of ['2026-12-11', '2026-12-12', '2026-12-13', '2026-12-14', '2026-12-15']) {
+    const res = validateDailyFarmEntryTarget('Shed-101', d, today);
+    assert.equal(res.valid, true, `Expected ${d} to be valid`);
+    assert.equal(res.shedId, 'Shed-101');
+    assert.equal(res.recordDate, d);
+  }
+
+  // Block future dates and calendar-invalid dates
+  assert.equal(validateDailyFarmEntryTarget('Shed-101', '2026-12-16', today).valid, false);
+  assert.equal(validateDailyFarmEntryTarget('Shed-102', '2026-02-31', today).valid, false);
+  assert.equal(validateDailyFarmEntryTarget('Shed-103', '', today).valid, false);
+});
+
+test('13. Backdated catch-up entries (Dates 11-15 submitted on Day 15) credit only active investors in that shed on each specific date', () => {
+  const invEarlyS101 = makeInvestor({
+    id: 'u-early-s101',
+    fullName: 'Early Shed-101',
+    activeHens: 10,
+    packages: [
+      makePkg({
+        id: 'p-early',
+        hens: 10,
+        purchasePrice: 10000,
+        purchasedAt: '2026-12-10T09:00:00.000Z',
+        approvedAt: '2026-12-10T09:00:00.000Z',
+        activatedAt: '2026-12-10T09:00:00.000Z',
+        shedId: 'Shed-101',
+      }),
+    ],
+  });
+
+  const invLateS101 = makeInvestor({
+    id: 'u-late-s101',
+    fullName: 'Joined Date 14 Shed-101',
+    activeHens: 10,
+    packages: [
+      makePkg({
+        id: 'p-late',
+        hens: 10,
+        purchasePrice: 10000,
+        purchasedAt: '2026-12-14T10:00:00.000Z',
+        approvedAt: '2026-12-14T10:00:00.000Z',
+        activatedAt: '2026-12-14T10:00:00.000Z',
+        shedId: 'Shed-101',
+      }),
+    ],
+  });
+
+  const invS102 = makeInvestor({
+    id: 'u-s102',
+    fullName: 'Shed-102 Holder',
+    activeHens: 50,
+    packages: [
+      makePkg({
+        id: 'p-s102',
+        hens: 50,
+        purchasePrice: 50000,
+        purchasedAt: '2026-11-01T00:00:00.000Z',
+        approvedAt: '2026-11-01T00:00:00.000Z',
+        activatedAt: '2026-11-01T00:00:00.000Z',
+        shedId: 'Shed-102',
+      }),
+    ],
+  });
+
+  const submittedOnDay15 = new Date('2026-12-15T18:00:00.000Z');
+  const dates = ['2026-12-11', '2026-12-12', '2026-12-13', '2026-12-14', '2026-12-15'];
+
+  const perUserCredits: Record<string, Record<string, number>> = {
+    'u-early-s101': {},
+    'u-late-s101': {},
+    'u-s102': {},
+  };
+
+  for (const d of dates) {
+    const rec: DailyFarmRecord = {
+      id: `DFR-${d}-Shed-101`,
+      shedId: 'Shed-101',
+      recordDate: d,
+      periodType: 'daily',
+      aliveHensCount: 100,
+      naturalMortalityCount: 0,
+      eggsProduced: 90,
+      eggsSold: 90,
+      eggMarketPricePkr: 30,
+      otherFarmIncomePkr: 0,
+      eggSalesRevenuePkr: 2700,
+      grossRevenuePkr: 2700,
+      feedCostPkr: 700,
+      medicineVaccineCostPkr: 0,
+      staffSalariesPkr: 0,
+      otherFarmExpensesPkr: 0,
+      totalExpensesPkr: 700,
+      netProfitOrLossPkr: 2000,
+      outcome: 'profit',
+      mudaribSharePkr: 1000,
+      investorPoolSharePkr: 1000,
+      investorProfitPerAliveHenPkr: 10,
+      eggsProducedPerAliveHen: 0.9,
+      recordedAt: submittedOnDay15.toISOString(),
+      recordedBy: 'admin@pakhen.test',
+    };
+
+    const plan = calculateDailyAutoDistributions(
+      rec,
+      [invEarlyS101, invLateS101, invS102],
+      submittedOnDay15
+    );
+
+    assert.equal(plan.totalWalletCreditPkr, 1000);
+    for (const alloc of plan.allocations) {
+      perUserCredits[alloc.userId][d] = alloc.walletCreditPkr;
+    }
+  }
+
+  // Early Shed-101 investor credited on all 5 dates (11, 12, 13, 14, 15)
+  assert.deepEqual(Object.keys(perUserCredits['u-early-s101']), dates);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-11'], 1000);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-12'], 1000);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-13'], 1000);
+
+  // Late Shed-101 investor (joined Date 14) gets 0 retroactive credits for Dates 11-13, credited ONLY on Dates 14 & 15!
+  assert.equal(perUserCredits['u-late-s101']['2026-12-11'], undefined);
+  assert.equal(perUserCredits['u-late-s101']['2026-12-12'], undefined);
+  assert.equal(perUserCredits['u-late-s101']['2026-12-13'], undefined);
+  assert.ok((perUserCredits['u-late-s101']['2026-12-14'] || 0) > 0);
+  assert.ok((perUserCredits['u-late-s101']['2026-12-15'] || 0) > 0);
+
+  // Shed-102 investor receives 0 from Shed-101 entries
+  assert.deepEqual(Object.keys(perUserCredits['u-s102']), []);
+});
+
+test('14. User date-wise performance builder separates backdated same-day submissions onto exact calendar dates & filters sheds', () => {
+  const sameSubmitTs = '2026-12-15T18:30:00.000Z';
+  const records: EggCollectionRecord[] = [
+    {
+      id: 'autoDaily_2026-12-15_Shed-101_u1',
+      userId: 'u1',
+      timestamp: sameSubmitTs,
+      date: '2026-12-15',
+      dailyFarmRecordDate: '2026-12-15',
+      shedId: 'Shed-101',
+      hensCount: 20,
+      eggsCollected: 19,
+      cashEarned: 420,
+      farmOutcome: 'profit',
+      autoCredited: true,
+    },
+    {
+      id: 'autoDaily_2026-12-11_Shed-101_u1',
+      userId: 'u1',
+      timestamp: sameSubmitTs,
+      date: '2026-12-11',
+      dailyFarmRecordDate: '2026-12-11',
+      shedId: 'Shed-101',
+      hensCount: 20,
+      eggsCollected: 18,
+      cashEarned: 350,
+      farmOutcome: 'profit',
+      autoCredited: true,
+    },
+    {
+      id: 'autoDaily_2026-12-13_Shed-101_u1',
+      userId: 'u1',
+      timestamp: sameSubmitTs,
+      date: '2026-12-13',
+      dailyFarmRecordDate: '2026-12-13',
+      shedId: 'Shed-101',
+      hensCount: 20,
+      eggsCollected: 12,
+      cashEarned: 0,
+      shedLossDeduction: 140,
+      farmOutcome: 'loss',
+      autoCredited: true,
+    },
+    {
+      id: 'autoDaily_2026-12-12_Shed-101_u1',
+      userId: 'u1',
+      timestamp: sameSubmitTs,
+      date: '2026-12-12',
+      dailyFarmRecordDate: '2026-12-12',
+      shedId: 'Shed-101',
+      hensCount: 20,
+      eggsCollected: 17,
+      cashEarned: 310,
+      farmOutcome: 'profit',
+      autoCredited: true,
+    },
+    {
+      id: 'autoDaily_2026-12-14_Shed-101_u1',
+      userId: 'u1',
+      timestamp: sameSubmitTs,
+      date: '2026-12-14',
+      dailyFarmRecordDate: '2026-12-14',
+      shedId: 'Shed-101',
+      hensCount: 20,
+      eggsCollected: 16,
+      cashEarned: 0,
+      shedLossDeduction: 0,
+      farmOutcome: 'breakeven',
+      autoCredited: true,
+    },
+    // Unrelated Shed-102 record must be filtered out for Shed-101 user
+    {
+      id: 'autoDaily_2026-12-15_Shed-102_u1',
+      userId: 'u1',
+      timestamp: sameSubmitTs,
+      date: '2026-12-15',
+      dailyFarmRecordDate: '2026-12-15',
+      shedId: 'Shed-102',
+      hensCount: 50,
+      eggsCollected: 45,
+      cashEarned: 9999,
+      farmOutcome: 'profit',
+      autoCredited: true,
+    },
+    // Legacy record without shedId must be preserved
+    {
+      id: 'legacy_2026-12-09_u1',
+      userId: 'u1',
+      timestamp: '2026-12-09T12:00:00.000Z',
+      date: '2026-12-09',
+      hensCount: 20,
+      eggsCollected: 15,
+      cashEarned: 200,
+    },
+  ];
+
+  assert.equal(resolveCollectionRecordDate(records[1]), '2026-12-11');
+
+  const perf = buildUserDateWisePerformance(records, ['Shed-101'], 14);
+  // Exact 6 dates (legacy Dec 9 + Dec 11..15); Dec 10 was NOT submitted so no synthetic point!
+  assert.deepEqual(
+    perf.chronologicalPoints.map((p) => p.date),
+    ['2026-12-09', '2026-12-11', '2026-12-12', '2026-12-13', '2026-12-14', '2026-12-15']
+  );
+  assert.equal(perf.descendingPoints[0].date, '2026-12-15');
+  assert.equal(perf.descendingPoints[0].walletCreditPkr, 420); // Shed-102's 9999 strictly excluded!
+  assert.equal(perf.profitDaysCount, 4);
+  assert.equal(perf.lossDaysCount, 1);
+  assert.equal(perf.breakevenDaysCount, 1);
+  assert.equal(perf.totalWalletCreditedPkr, 200 + 350 + 310 + 420);
+  assert.equal(perf.totalLossNotesPkr, 140);
+  const lossPoint = perf.chronologicalPoints.find((p) => p.date === '2026-12-13')!;
+  assert.equal(lossPoint.outcome, 'loss');
+  assert.equal(lossPoint.netSharePkr, -140);
+});
+
 
 

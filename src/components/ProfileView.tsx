@@ -397,7 +397,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
         </div>
       </div>
 
-      {/* Active Flock Packages */}
+      {/* Active Flock Packages (Ongoing Mudarabah — No Fixed Expiry) */}
       <div className="rounded-3xl border border-[#d4af37]/25 bg-[#0a2618]/80 p-5 sm:p-6 shadow-xl">
         <div className="flex items-center justify-between gap-2 mb-4">
           <div className="flex items-center gap-2">
@@ -406,11 +406,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
           </div>
           {onNavigate && (
             <button
+              type="button"
               onClick={() => onNavigate('packages')}
-              className="flex items-center gap-1.5 text-xs font-bold text-[#f3df88] hover:text-[#ffd700] transition-colors"
+              className="flex items-center gap-1.5 text-xs font-bold text-[#f3df88] hover:text-[#ffd700] transition-colors cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              <span>{isUr ? 'نیا پیکج خریدیں' : 'Buy / Renew'}</span>
+              <span>{isUr ? 'مزید مرغیاں خریدیں' : 'Add More Hens'}</span>
             </button>
           )}
         </div>
@@ -428,14 +429,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
                   key={pkg.id}
                   className={`flex flex-col gap-2.5 rounded-2xl border p-4 text-xs transition-all ${
                     details.isExpired
-                      ? 'border-rose-500/30 bg-gradient-to-br from-[#1b0a0e] to-[#0d0407]'
+                      ? 'border-stone-600/40 bg-stone-950/60'
                       : 'border-[#d4af37]/25 bg-[#051a10]/80 shadow-sm'
                   }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-2 mb-1 flex-wrap">
-                        <span className={`font-bold text-sm ${details.isExpired ? 'text-rose-300' : 'text-[#f3df88]'}`}>
+                        <span className={`font-bold text-sm ${details.isExpired ? 'text-stone-300' : 'text-[#f3df88]'}`}>
                           {pkg.hens} {isUr ? 'مرغیاں' : 'Hens'}
                         </span>
                         <span className="text-[11px] text-[#f4efe6]/60">
@@ -446,61 +447,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
                         </span>
 
                         {details.isExpired ? (
-                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase bg-rose-500/20 text-rose-300 border border-rose-500/40 inline-flex items-center gap-1">
-                            <span className="w-1.5 h-1.5 rounded-full bg-rose-400"></span>
-                            {isUr ? 'پیکج ختم ہو گیا (90 دن مکمل)' : 'Package Expired'}
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase bg-stone-800 text-stone-300 border border-stone-600/50 inline-flex items-center gap-1">
+                            <span className="w-1.5 h-1.5 rounded-full bg-stone-400"></span>
+                            {isUr ? 'بند شدہ' : 'Closed'}
                           </span>
                         ) : (
                           <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 inline-flex items-center gap-1">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                            {isUr ? `ایکٹو • ${details.daysRemaining} دن باقی` : `Active • ${details.daysRemaining}d left`}
+                            {isUr
+                              ? `فعال (مسلسل) • ${details.daysElapsed} دن`
+                              : `Active (Ongoing) • ${details.daysElapsed}d`}
                           </span>
                         )}
                       </div>
                       <div className="text-[11px] text-[#f4efe6]/50">
-                        TID: {pkg.tid} • {isUr ? 'خریداری' : 'Bought'}: {details.purchaseDate.toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                        TID: {pkg.tid} • {isUr ? 'خریداری' : 'Activated'}: {details.purchaseDate.toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-3">
-                      <div className="text-[11px] text-[#f4efe6]/70">
-                        {strings.packageExpires}:{' '}
-                        <span className={`font-semibold ${details.isExpired ? 'text-rose-400' : 'text-amber-300'}`}>
-                          {details.expiryDate.toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
-                        </span>
-                      </div>
-                      {details.isExpired && onNavigate && (
-                        <button
-                          onClick={() => onNavigate('packages')}
-                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-[#d4af37] text-black font-bold text-[11px] hover:brightness-110 active:scale-95 transition-all shadow-md flex items-center gap-1 shrink-0"
-                        >
-                          <RefreshCw className="h-3 w-3" />
-                          <span>{isUr ? 'پیکج کی تجدید کریں' : 'Renew Package'}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Progress bar of 90-day validity */}
-                  <div className="space-y-1 pt-1">
-                    <div className="flex items-center justify-between text-[10px] text-[#f4efe6]/50">
-                      <span className="flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
-                        {isUr ? '90 روزہ میعاد کی پیشرفت' : '90-Day Validity Progress'}
+                    <div className="flex items-center gap-2 text-[11px] text-emerald-300/90 font-semibold">
+                      <Clock className="h-3.5 w-3.5 text-[#d4af37]" />
+                      <span>
+                        {details.isExpired
+                          ? isUr
+                            ? 'سرمایہ تصفیہ مکمل'
+                            : 'Settled / Closed'
+                          : isUr
+                          ? 'مسلسل 50/50 مضاربہ • خودکار یومیہ کریڈٹ'
+                          : 'Ongoing 50/50 Mudarabah • Auto-Credited Daily'}
                       </span>
-                      <span>{details.isExpired ? '100% (90/90 Days)' : `${details.daysElapsed}/90 Days (${details.percentElapsed}%)`}</span>
-                    </div>
-                    <div className="w-full h-1.5 rounded-full bg-black/40 overflow-hidden">
-                      <div
-                        className={`h-full rounded-full transition-all duration-500 ${
-                          details.isExpired
-                            ? 'bg-rose-500'
-                            : details.percentElapsed > 80
-                            ? 'bg-amber-400'
-                            : 'bg-gradient-to-r from-emerald-400 to-[#d4af37]'
-                        }`}
-                        style={{ width: `${details.percentElapsed}%` }}
-                      />
                     </div>
                   </div>
                 </div>

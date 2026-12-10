@@ -19,7 +19,6 @@ import {
   PaymentMethodType,
   PaymentSettings,
   FarmBanner,
-  FarmGalleryItem,
   FarmProfileSettings,
   MudarabahPeriodInput,
   MudarabahPeriodRecord,
@@ -27,6 +26,7 @@ import {
   CapitalExitRequest,
   DailyFarmRecordInput,
   DailyFarmRecord,
+  AdminNotification,
 } from '../types/farm';
 import {
   cloudSignIn,
@@ -45,14 +45,6 @@ import {
   cloudSyncGlobalStatsFromSheds,
   cloudCreateTicket,
   cloudReplyTicket,
-  subscribeToOrders,
-  subscribeToUsers,
-  subscribeToWithdrawals,
-  subscribeToGlobalStats,
-  subscribeToTickets,
-  subscribeToUserDoc,
-  subscribeToSheds,
-  subscribeToUserAlerts,
   cloudGetSheds,
   cloudGetUserAlerts,
   cloudMarkAlertsAsRead,
@@ -66,9 +58,6 @@ import {
   cloudApproveMedicalPayment,
   cloudRejectMedicalPayment,
   cloudSendAdminCustomMessage,
-  subscribeToMedicalPayments,
-  subscribeToPaymentMethods,
-  subscribeToPaymentSettings,
   cloudGetPaymentMethods,
   cloudGetPaymentSettings,
   cloudUpdatePaymentSettings,
@@ -77,18 +66,9 @@ import {
   cloudDeletePaymentMethod,
   cloudGetUserById,
   cloudUpdateUserProfile,
-  subscribeToBanners,
   cloudGetBanners,
   cloudSaveBanners as _cloudSaveBanners,
   cloudUpdateBanner as _cloudUpdateBanner,
-  subscribeToGallery,
-  cloudGetGallery,
-  cloudSaveGallery as _cloudSaveGallery,
-  cloudAddGalleryItem as _cloudAddGalleryItem,
-  cloudDeleteGalleryItem as _cloudDeleteGalleryItem,
-  cloudToggleGalleryItemActive as _cloudToggleGalleryItemActive,
-  cloudLikeGalleryItem as _cloudLikeGalleryItem,
-  subscribeToFarmProfile,
   cloudGetFarmProfile,
   cloudSaveFarmProfile as _cloudSaveFarmProfile,
   cleanFakeUsers,
@@ -118,6 +98,13 @@ import {
   cloudGetDailyFarmRecords,
   cloudSaveDailyFarmRecord,
   cloudAcceptMudarabahAgreement,
+  cloudGetAdminAlerts,
+  subscribeToAdminAlerts,
+  subscribeToAdminCapitalExits,
+  cloudMarkAdminAlertRead,
+  cloudMarkAllAdminAlertsRead,
+  cloudGetAppConfigVersion,
+  cloudBumpAppConfigVersion,
 } from './firebase';
 import { validateMediaUploadFile } from '../utils/farmRules';
 import {
@@ -131,22 +118,17 @@ import {
   getFriendlyErrorMessage,
   isQuotaCooldownActive,
 } from '../utils/firestoreCache';
+import {
+  AppConfigVersionDoc,
+  SmartCachedAppConfig,
+  SmartConfigSyncResult,
+  clearSmartConfigLocalStorage,
+  ensureStaticBundlesInLocalStorage,
+  readSmartConfigFromLocalStorage,
+  resolveSmartConfigWithVersionCheck,
+} from '../utils/smartConfigCache';
 
 export {
-  subscribeToOrders,
-  subscribeToUsers,
-  subscribeToWithdrawals,
-  subscribeToGlobalStats,
-  subscribeToTickets,
-  subscribeToUserDoc,
-  subscribeToSheds,
-  subscribeToUserAlerts,
-  subscribeToMedicalPayments,
-  subscribeToPaymentMethods,
-  subscribeToPaymentSettings,
-  subscribeToBanners,
-  subscribeToGallery,
-  subscribeToFarmProfile,
   cleanFakeUsers,
   INITIAL_PAYMENT_METHODS,
   clearAllAppCache,
@@ -163,7 +145,6 @@ export const CACHE_KEYS = {
   paymentMethods: 'global:paymentMethods',
   paymentSettings: 'global:paymentSettings',
   banners: 'global:banners',
-  gallery: 'global:gallery',
   farmProfile: 'global:farmProfile',
   collections: (userId: string) => `collections:${userId}`,
   alerts: (userId: string) => `alerts:${userId}`,
@@ -234,10 +215,11 @@ export async function apiGetUserById(
   userId: string,
   forceRefresh: boolean = false
 ): Promise<UserAccount | null> {
+  // Never persist live financial user profile (wallet balance / active hens) to stale storage
   return await getOrFetchCached(
     CACHE_KEYS.user(userId),
     () => cloudGetUserById(userId),
-    { ttlMs: CACHE_TTL_MS.userProfile, forceRefresh, persist: true }
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -246,75 +228,120 @@ export async function apiUpdateUserProfile(
   updates: Partial<UserAccount>
 ): Promise<UserAccount> {
   const updated = await cloudUpdateUserProfile(userId, updates);
-  setCachedValue(CACHE_KEYS.user(userId), updated, CACHE_TTL_MS.userProfile);
+  setCachedValue(CACHE_KEYS.user(userId), updated, 15 * 1000, { persist: false });
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return updated;
 }
 
-// ---------------- STATIC / SHARED CONFIG (LONG TTL CACHED) ----------------
+// ---------------- SMART VERSIONED LOCAL CACHE (NON-FINANCIAL CONFIG ONLY) ----------------
+
+export async function apiGetAppConfigVersion(): Promise<AppConfigVersionDoc> {
+  try {
+    return await cloudGetAppConfigVersion();
+  } catch {
+    const local = ensureStaticBundlesInLocalStorage();
+    return {
+      version: local.version,
+      last_updated: local.last_updated,
+      last_updated_ms: local.last_updated_ms,
+      updatedSection: 'cached_local',
+    };
+  }
+}
+
+export async function apiBumpAppConfigVersion(
+  adminUser: Pick<UserAccount, 'email' | 'fullName'>,
+  updatedSection: string = 'manual_refresh'
+): Promise<AppConfigVersionDoc> {
+  const next = await cloudBumpAppConfigVersion({
+    updatedBy: adminUser.email || adminUser.fullName || 'admin',
+    updatedSection,
+  });
+  clearSmartConfigLocalStorage();
+  invalidateCacheKey(CACHE_KEYS.banners);
+  invalidateCacheKey(CACHE_KEYS.farmProfile);
+  invalidateCacheKey(CACHE_KEYS.paymentMethods);
+  invalidateCacheKey(CACHE_KEYS.paymentSettings);
+  return next;
+}
+
+/**
+ * 1-Read Smart Local Cache Check (`app_config/version`):
+ * - Reads ONLY `app_config/version` first.
+ * - If localStorage version & last_updated match Firestore, returns cached banners, farmProfile,
+ *   paymentMethods, paymentSettings, Terms, and Help/SOS directly from localStorage (0 extra reads).
+ * - If version changed, refreshes those non-financial configs once and saves to localStorage.
+ */
+export async function apiSyncSmartAppConfig(
+  forceRefresh: boolean = false
+): Promise<SmartConfigSyncResult> {
+  const result = await resolveSmartConfigWithVersionCheck({
+    forceRefresh,
+    fetchRemoteVersion: () => cloudGetAppConfigVersion(),
+    fetchFreshConfig: async () => {
+      const [banners, farmProfile, paymentMethods, paymentSettings] = await Promise.all([
+        cloudGetBanners(),
+        cloudGetFarmProfile(),
+        cloudGetPaymentMethods(),
+        cloudGetPaymentSettings(),
+      ]);
+      return { banners, farmProfile, paymentMethods, paymentSettings };
+    },
+  });
+
+  // Prime short in-memory cache so sub-views (PackagesView, Header, TermsView, HelpView) make 0 redundant reads
+  const cfg: SmartCachedAppConfig = result.config;
+  setCachedValue(CACHE_KEYS.banners, cfg.banners, CACHE_TTL_MS.banners, { persist: false });
+  setCachedValue(CACHE_KEYS.farmProfile, cfg.farmProfile, CACHE_TTL_MS.farmProfile, { persist: false });
+  setCachedValue(CACHE_KEYS.paymentMethods, cfg.paymentMethods, CACHE_TTL_MS.paymentMethods, { persist: false });
+  setCachedValue(CACHE_KEYS.paymentSettings, cfg.paymentSettings, CACHE_TTL_MS.paymentSettings, { persist: false });
+  return result;
+}
 
 export async function apiGetFarmProfile(forceRefresh: boolean = false): Promise<FarmProfileSettings> {
+  if (!forceRefresh) {
+    const cached = readSmartConfigFromLocalStorage();
+    if (cached?.farmProfile) {
+      return cached.farmProfile;
+    }
+  }
   return await getOrFetchCached(
     CACHE_KEYS.farmProfile,
     () => cloudGetFarmProfile(),
-    { ttlMs: CACHE_TTL_MS.farmProfile, forceRefresh, persist: true }
+    { ttlMs: CACHE_TTL_MS.farmProfile, forceRefresh, persist: false }
   );
 }
 
 export async function cloudSaveFarmProfile(profile: FarmProfileSettings): Promise<void> {
   await _cloudSaveFarmProfile(profile);
-  setCachedValue(CACHE_KEYS.farmProfile, profile, CACHE_TTL_MS.farmProfile);
+  clearSmartConfigLocalStorage();
+  setCachedValue(CACHE_KEYS.farmProfile, profile, CACHE_TTL_MS.farmProfile, { persist: false });
 }
 
 export async function apiGetBanners(forceRefresh: boolean = false): Promise<FarmBanner[]> {
+  if (!forceRefresh) {
+    const cached = readSmartConfigFromLocalStorage();
+    if (cached?.banners && cached.banners.length > 0) {
+      return cached.banners;
+    }
+  }
   return await getOrFetchCached(
     CACHE_KEYS.banners,
     () => cloudGetBanners(),
-    { ttlMs: CACHE_TTL_MS.banners, forceRefresh, persist: true }
+    { ttlMs: CACHE_TTL_MS.banners, forceRefresh, persist: false }
   );
 }
 
 export async function cloudSaveBanners(banners: FarmBanner[]): Promise<void> {
   await _cloudSaveBanners(banners);
-  setCachedValue(CACHE_KEYS.banners, banners, CACHE_TTL_MS.banners);
+  clearSmartConfigLocalStorage();
+  setCachedValue(CACHE_KEYS.banners, banners, CACHE_TTL_MS.banners, { persist: false });
 }
 
 export async function cloudUpdateBanner(banner: FarmBanner): Promise<void> {
   await _cloudUpdateBanner(banner);
+  clearSmartConfigLocalStorage();
   invalidateCacheKey(CACHE_KEYS.banners);
-}
-
-export async function apiGetGallery(forceRefresh: boolean = false): Promise<FarmGalleryItem[]> {
-  return await getOrFetchCached(
-    CACHE_KEYS.gallery,
-    () => cloudGetGallery(),
-    { ttlMs: CACHE_TTL_MS.gallery, forceRefresh, persist: true }
-  );
-}
-
-export async function cloudSaveGallery(items: FarmGalleryItem[]): Promise<void> {
-  await _cloudSaveGallery(items);
-  setCachedValue(CACHE_KEYS.gallery, items, CACHE_TTL_MS.gallery);
-}
-
-export async function cloudAddGalleryItem(item: FarmGalleryItem): Promise<void> {
-  await _cloudAddGalleryItem(item);
-  invalidateCacheKey(CACHE_KEYS.gallery);
-}
-
-export async function cloudDeleteGalleryItem(id: string): Promise<void> {
-  await _cloudDeleteGalleryItem(id);
-  invalidateCacheKey(CACHE_KEYS.gallery);
-}
-
-export async function cloudToggleGalleryItemActive(id: string, active: boolean): Promise<void> {
-  await _cloudToggleGalleryItemActive(id, active);
-  invalidateCacheKey(CACHE_KEYS.gallery);
-}
-
-export async function cloudLikeGalleryItem(id: string): Promise<void> {
-  await _cloudLikeGalleryItem(id);
-  invalidateCacheKey(CACHE_KEYS.gallery);
 }
 
 // ---------------- USERS DIRECTORY & REFERRALS ----------------
@@ -367,7 +394,7 @@ export async function apiGetUserOrders(
   return await getOrFetchCached(
     CACHE_KEYS.userOrders(userId),
     () => cloudGetUserOrders(userId, 50),
-    { ttlMs: CACHE_TTL_MS.orders, forceRefresh, persist: true }
+    { ttlMs: 30 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -378,7 +405,7 @@ export async function apiGetAdminOrders(
   return await getOrFetchCached(
     CACHE_KEYS.adminOrders,
     () => cloudGetAdminOrders(limitCount),
-    { ttlMs: CACHE_TTL_MS.orders, forceRefresh, persist: true }
+    { ttlMs: 30 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -445,18 +472,30 @@ export async function apiRejectOrder(
 // ---------------- DYNAMIC PAYMENT METHODS & SETTINGS ----------------
 
 export async function apiGetPaymentMethods(forceRefresh: boolean = false): Promise<PaymentAccount[]> {
+  if (!forceRefresh) {
+    const cached = readSmartConfigFromLocalStorage();
+    if (cached?.paymentMethods && cached.paymentMethods.length > 0) {
+      return cached.paymentMethods;
+    }
+  }
   return await getOrFetchCached(
     CACHE_KEYS.paymentMethods,
     () => cloudGetPaymentMethods(),
-    { ttlMs: CACHE_TTL_MS.paymentMethods, forceRefresh, persist: true }
+    { ttlMs: CACHE_TTL_MS.paymentMethods, forceRefresh, persist: false }
   );
 }
 
 export async function apiGetPaymentSettings(forceRefresh: boolean = false): Promise<PaymentSettings> {
+  if (!forceRefresh) {
+    const cached = readSmartConfigFromLocalStorage();
+    if (cached?.paymentSettings) {
+      return cached.paymentSettings;
+    }
+  }
   return await getOrFetchCached(
     CACHE_KEYS.paymentSettings,
     () => cloudGetPaymentSettings(),
-    { ttlMs: CACHE_TTL_MS.paymentSettings, forceRefresh, persist: true }
+    { ttlMs: CACHE_TTL_MS.paymentSettings, forceRefresh, persist: false }
   );
 }
 
@@ -465,6 +504,7 @@ export async function apiAddPaymentMethod(
   method: Omit<PaymentAccount, 'id' | 'createdAt'>
 ): Promise<PaymentAccount> {
   const created = await cloudAddPaymentMethod(method);
+  clearSmartConfigLocalStorage();
   invalidateCacheKey(CACHE_KEYS.paymentMethods);
   return created;
 }
@@ -475,11 +515,13 @@ export async function apiUpdatePaymentMethod(
   updates: Partial<PaymentAccount>
 ): Promise<void> {
   await cloudUpdatePaymentMethod(id, updates);
+  clearSmartConfigLocalStorage();
   invalidateCacheKey(CACHE_KEYS.paymentMethods);
 }
 
 export async function apiDeletePaymentMethod(_adminUser: UserAccount, id: string): Promise<void> {
   await cloudDeletePaymentMethod(id);
+  clearSmartConfigLocalStorage();
   invalidateCacheKey(CACHE_KEYS.paymentMethods);
 }
 
@@ -488,10 +530,11 @@ export async function apiUpdatePaymentSettings(
   updates: { customGreeting?: string; customGreetingUr?: string }
 ): Promise<void> {
   await cloudUpdatePaymentSettings(updates);
+  clearSmartConfigLocalStorage();
   invalidateCacheKey(CACHE_KEYS.paymentSettings);
 }
 
-// ---------------- WITHDRAWALS ----------------
+// ---------------- WITHDRAWALS (LIVE FINANCIAL — NEVER PERSISTED STALE) ----------------
 
 export async function apiGetUserWithdrawals(
   userId: string,
@@ -500,7 +543,7 @@ export async function apiGetUserWithdrawals(
   return await getOrFetchCached(
     CACHE_KEYS.userWithdrawals(userId),
     () => cloudGetUserWithdrawals(userId, 50),
-    { ttlMs: CACHE_TTL_MS.withdrawals, forceRefresh, persist: true }
+    { ttlMs: 30 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -511,7 +554,7 @@ export async function apiGetAdminWithdrawals(
   return await getOrFetchCached(
     CACHE_KEYS.adminWithdrawals,
     () => cloudGetAdminWithdrawals(limitCount),
-    { ttlMs: CACHE_TTL_MS.withdrawals, forceRefresh, persist: true }
+    { ttlMs: 30 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -575,7 +618,7 @@ export async function apiGetCollections(
   return await getOrFetchCached(
     CACHE_KEYS.collections(user.id),
     () => cloudGetCollections(user.id, 60),
-    { ttlMs: CACHE_TTL_MS.collections, forceRefresh, persist: true }
+    { ttlMs: 30 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -981,7 +1024,7 @@ export async function apiGetMudarabahReserve(
   return await getOrFetchCached(
     CACHE_KEYS.mudarabahReserve,
     () => cloudGetMudarabahReserve(),
-    { ttlMs: CACHE_TTL_MS.mudarabahReserve, forceRefresh, persist: true }
+    { ttlMs: 30 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -991,7 +1034,7 @@ export async function apiAdjustMudarabahReserve(
   note?: string
 ): Promise<MudarabahReserveState> {
   const updated = await cloudAdjustMudarabahReserve(adminUser, deltaPkr, note);
-  setCachedValue(CACHE_KEYS.mudarabahReserve, updated, CACHE_TTL_MS.mudarabahReserve);
+  setCachedValue(CACHE_KEYS.mudarabahReserve, updated, 30 * 1000, { persist: false });
   return updated;
 }
 
@@ -1002,7 +1045,7 @@ export async function apiGetMudarabahPeriods(
   return await getOrFetchCached(
     CACHE_KEYS.mudarabahPeriods,
     () => cloudGetMudarabahPeriods(limitCount),
-    { ttlMs: CACHE_TTL_MS.mudarabahPeriods, forceRefresh, persist: true }
+    { ttlMs: 30 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -1011,7 +1054,7 @@ export async function apiSettleMudarabahPeriod(
   input: MudarabahPeriodInput
 ): Promise<{ record: MudarabahPeriodRecord; reserve: MudarabahReserveState }> {
   const result = await cloudSettleMudarabahPeriod(adminUser, input);
-  setCachedValue(CACHE_KEYS.mudarabahReserve, result.reserve, CACHE_TTL_MS.mudarabahReserve);
+  setCachedValue(CACHE_KEYS.mudarabahReserve, result.reserve, 30 * 1000, { persist: false });
   invalidateCacheKey(CACHE_KEYS.mudarabahPeriods);
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   invalidateCacheKey(CACHE_KEYS.adminCapitalExits);
@@ -1028,7 +1071,7 @@ export async function apiGetUserCapitalExits(
   return await getOrFetchCached(
     CACHE_KEYS.userCapitalExits(userId),
     () => cloudGetUserCapitalExits(userId, 40),
-    { ttlMs: CACHE_TTL_MS.capitalExits, forceRefresh, persist: true }
+    { ttlMs: 20 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -1039,7 +1082,7 @@ export async function apiGetAdminCapitalExits(
   return await getOrFetchCached(
     CACHE_KEYS.adminCapitalExits,
     () => cloudGetAdminCapitalExits(limitCount),
-    { ttlMs: CACHE_TTL_MS.capitalExits, forceRefresh, persist: true }
+    { ttlMs: 20 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -1055,7 +1098,7 @@ export async function apiRequestCapitalExit(
   }
 ): Promise<{ request: CapitalExitRequest; updatedUser: UserAccount }> {
   const result = await cloudRequestCapitalExit(user, details);
-  setCachedValue(CACHE_KEYS.user(user.id), result.updatedUser, CACHE_TTL_MS.userProfile);
+  setCachedValue(CACHE_KEYS.user(user.id), result.updatedUser, 15 * 1000, { persist: false });
   invalidateCacheKey(CACHE_KEYS.userCapitalExits(user.id));
   invalidateCacheKey(CACHE_KEYS.adminCapitalExits);
   invalidateCacheKey(CACHE_KEYS.adminUsers);
@@ -1088,7 +1131,7 @@ export async function apiSettleCapitalExit(
   return result;
 }
 
-// ---------------- PART 2: ADMIN DAILY / PERIODIC FARM RECORDS ----------------
+// ---------------- PART 2: ADMIN DAILY / PERIODIC FARM RECORDS (LIVE FINANCIAL — NEVER STALE) ----------------
 
 export async function apiGetLatestDailyFarmRecord(
   forceRefresh: boolean = false
@@ -1096,7 +1139,7 @@ export async function apiGetLatestDailyFarmRecord(
   return await getOrFetchCached(
     CACHE_KEYS.latestDailyFarmRecord,
     () => cloudGetLatestDailyFarmRecord(),
-    { ttlMs: CACHE_TTL_MS.dailyFarmRecords, forceRefresh, persist: true, fallbackValue: null }
+    { ttlMs: 20 * 1000, forceRefresh, persist: false, fallbackValue: null }
   );
 }
 
@@ -1107,7 +1150,7 @@ export async function apiGetDailyFarmRecords(
   return await getOrFetchCached(
     CACHE_KEYS.dailyFarmRecords,
     () => cloudGetDailyFarmRecords(limitCount),
-    { ttlMs: CACHE_TTL_MS.dailyFarmRecords, forceRefresh, persist: true, fallbackValue: [] }
+    { ttlMs: 20 * 1000, forceRefresh, persist: false, fallbackValue: [] }
   );
 }
 
@@ -1118,6 +1161,10 @@ export async function apiSaveDailyFarmRecord(
   const saved = await cloudSaveDailyFarmRecord(adminUser, input);
   setCachedValue(CACHE_KEYS.latestDailyFarmRecord, saved, CACHE_TTL_MS.dailyFarmRecords);
   invalidateCacheKey(CACHE_KEYS.dailyFarmRecords);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  invalidateCacheKey(CACHE_KEYS.sheds);
+  invalidateCachePrefix('collections:');
+  invalidateCachePrefix('user:');
   return saved;
 }
 
@@ -1140,6 +1187,41 @@ export async function apiAcceptMudarabahAgreement(
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return updatedUser;
 }
+
+// ---------------- ADMIN REAL-TIME ALERTS & CAPITAL EXIT NOTICES ----------------
+
+export async function apiGetAdminAlerts(limitCount: number = 50): Promise<AdminNotification[]> {
+  return await cloudGetAdminAlerts(limitCount);
+}
+
+export function apiSubscribeAdminAlerts(
+  onUpdate: (alerts: AdminNotification[]) => void,
+  limitCount: number = 50
+): () => void {
+  return subscribeToAdminAlerts(onUpdate, limitCount);
+}
+
+export function apiSubscribeAdminCapitalExits(
+  onUpdate: (notices: CapitalExitRequest[]) => void,
+  limitCount: number = 120
+): () => void {
+  return subscribeToAdminCapitalExits(onUpdate, limitCount);
+}
+
+export async function apiMarkAdminAlertRead(
+  alertId: string,
+  adminUser: Pick<UserAccount, 'email' | 'fullName'>
+): Promise<void> {
+  await cloudMarkAdminAlertRead(alertId, adminUser);
+}
+
+export async function apiMarkAllAdminAlertsRead(
+  alertIds: string[],
+  adminUser: Pick<UserAccount, 'email' | 'fullName'>
+): Promise<void> {
+  await cloudMarkAllAdminAlertsRead(alertIds, adminUser);
+}
+
 
 
 

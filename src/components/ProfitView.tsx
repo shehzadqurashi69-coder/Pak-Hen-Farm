@@ -12,16 +12,19 @@ import { getPackageExpiryDetails, isPackageActive } from '../utils/farmRules';
 import {
   buildUserTransparencySummary,
   calculateUserDailyCollectionFromFarmRecord,
+  getUserAssignedShedIds,
+  filterDailyFarmRecordsForUserSheds,
 } from '../utils/mudarabahRules';
 import {
   apiGetUserWithdrawals,
   apiGetUserOrders,
   apiGetMudarabahPeriods,
   apiGetUserCapitalExits,
-  apiGetLatestDailyFarmRecord,
+  apiGetDailyFarmRecords,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { MudarabahAgreementModal } from './MudarabahAgreementModal';
+import { YieldChart } from './YieldChart';
 import {
   ArrowLeft,
   Egg,
@@ -66,7 +69,7 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
   const [orders, setOrders] = useState<HenOrder[]>([]);
   const [mudarabahPeriods, setMudarabahPeriods] = useState<MudarabahPeriodRecord[]>([]);
   const [capitalExits, setCapitalExits] = useState<CapitalExitRequest[]>([]);
-  const [latestFarmRecord, setLatestFarmRecord] = useState<DailyFarmRecord | null>(null);
+  const [allDailyFarmRecords, setAllDailyFarmRecords] = useState<DailyFarmRecord[]>([]);
   const [loadingLedger, setLoadingLedger] = useState(false);
   const [ledgerError, setLedgerError] = useState<string | null>(null);
 
@@ -75,19 +78,19 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
     setLoadingLedger(true);
     setLedgerError(null);
     try {
-      const [wdRes, ordRes, periodRes, exitRes, latestRecRes] = await Promise.allSettled([
+      const [wdRes, ordRes, periodRes, exitRes, recordsRes] = await Promise.allSettled([
         apiGetUserWithdrawals(user.id, forceRefresh),
         apiGetUserOrders(user.id, forceRefresh),
         apiGetMudarabahPeriods(30, forceRefresh),
         apiGetUserCapitalExits(user.id, forceRefresh),
-        apiGetLatestDailyFarmRecord(forceRefresh),
+        apiGetDailyFarmRecords(45, forceRefresh),
       ]);
 
       if (wdRes.status === 'fulfilled') setWithdrawals(wdRes.value || []);
       if (ordRes.status === 'fulfilled') setOrders(ordRes.value || []);
       if (periodRes.status === 'fulfilled') setMudarabahPeriods(periodRes.value || []);
       if (exitRes.status === 'fulfilled') setCapitalExits(exitRes.value || []);
-      if (latestRecRes.status === 'fulfilled') setLatestFarmRecord(latestRecRes.value || null);
+      if (recordsRes.status === 'fulfilled') setAllDailyFarmRecords(recordsRes.value || []);
     } catch (err: any) {
       setLedgerError(getFriendlyErrorMessage(err, lang));
     } finally {
@@ -101,7 +104,12 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
 
   const allUserPackages = user.packages || [];
   const activePackages = allUserPackages.filter((p) => isPackageActive(p, now));
-  const expiredPackages = allUserPackages.filter((p) => !isPackageActive(p, now));
+  const closedPackages = allUserPackages.filter((p) => !isPackageActive(p, now));
+  const assignedShedIds = useMemo(() => getUserAssignedShedIds(user, now), [user]);
+  const latestFarmRecord = useMemo(() => {
+    const filtered = filterDailyFarmRecordsForUserSheds(allDailyFarmRecords, assignedShedIds);
+    return filtered[0] || null;
+  }, [allDailyFarmRecords, assignedShedIds]);
 
   const summary = useMemo(
     () =>
@@ -192,6 +200,11 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
               <span className="px-2 py-0.5 rounded-full bg-[#051a10] text-[#f3df88] text-[10px] font-mono font-bold">
                 50/50 SHARIAH MUDARABAH
               </span>
+              {assignedShedIds.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-[#143d24] text-[#f3df88] text-[10px] font-mono font-bold">
+                  {isUr ? 'شیڈ:' : 'Shed Scope:'} {assignedShedIds.join(', ')}
+                </span>
+              )}
             </div>
             <div className="text-3xl sm:text-5xl font-black font-mono tracking-tight text-[#051a10]">
               Rs. {summary.activeCapitalPkr.toLocaleString()}{' '}
@@ -296,6 +309,9 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
         </div>
       </div>
 
+      {/* Date-Wise Daily Profit & Performance Graph (Strictly Shed-Filtered) */}
+      <YieldChart collections={collections} assignedShedIds={assignedShedIds} lang={lang} />
+
       {ledgerError && (
         <div className="rounded-2xl border border-rose-500/45 bg-rose-950/75 px-4 py-3 text-xs text-rose-200 flex items-center gap-2">
           <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
@@ -303,7 +319,7 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
         </div>
       )}
 
-      {/* Existing "My Flock Packages" (90-Day Strict Validity) — Preserved */}
+      {/* My Flock Packages (Ongoing Mudarabah — No 90-Day Expiry) */}
       <div className="rounded-3xl border border-[#d4af37]/35 bg-[#0a2618]/90 p-5 sm:p-7 shadow-xl backdrop-blur-md space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#d4af37]/20 pb-3">
           <div className="flex items-center gap-2.5">
@@ -312,12 +328,12 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-extrabold text-[#f4efe6]">
-                {isUr ? 'میرے فلاک پیکجز (90 روزہ مقررہ مدت)' : 'My Flock Packages (90-Day Strict Validity)'}
+                {isUr ? 'میرے فلاک پیکجز (مسلسل مضاربہ)' : 'My Flock Packages (Ongoing Mudarabah)'}
               </h3>
               <p className="text-xs text-[#f4efe6]/60">
                 {isUr
-                  ? 'خریداری/ایکٹیویشن کی تاریخ سے 90 دن تک حقیقی فارم 50/50 مضاربہ میں شریک رہتے ہیں۔'
-                  : 'Each package participates in actual 50/50 Mudarabah farm performance for strictly 90 days from activation.'}
+                  ? 'آپ کے فعال پیکجز بغیر کسی مقررہ میعاد کے مسلسل 50/50 شرعی مضاربہ میں شریک رہتے ہیں اور ایڈمن کے یومیہ اندراج پر خودکار والٹ میں کریڈٹ ہوتے ہیں۔'
+                  : 'Your active flock packages participate in ongoing 50/50 Shariah Mudarabah with no fixed expiry. Daily shares auto-credit directly to your wallet on Admin farm entry.'}
               </p>
             </div>
           </div>
@@ -328,9 +344,9 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                 {activePackages.length} {isUr ? 'فعال پیکج' : 'Active'}
               </span>
             )}
-            {expiredPackages.length > 0 && (
-              <span className="rounded-full bg-rose-950/80 border border-rose-500/60 px-3 py-1 text-rose-300">
-                {expiredPackages.length} {isUr ? 'منقضی شدہ' : 'Expired'}
+            {closedPackages.length > 0 && (
+              <span className="rounded-full bg-stone-900/80 border border-stone-500/50 px-3 py-1 text-stone-300">
+                {closedPackages.length} {isUr ? 'بند شدہ' : 'Closed'}
               </span>
             )}
           </div>
@@ -358,7 +374,7 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                   key={pkg.id}
                   className={`relative overflow-hidden rounded-2xl p-4 sm:p-5 border transition-all ${
                     details.isExpired
-                      ? 'border-rose-500/50 bg-gradient-to-br from-rose-950/40 via-[#18070a] to-[#051a10] shadow-lg'
+                      ? 'border-stone-600/50 bg-gradient-to-br from-stone-950/60 via-[#0d1812] to-[#051a10] shadow-md'
                       : 'border-[#d4af37]/35 bg-gradient-to-br from-[#051a10] to-[#0a2618] shadow-md'
                   }`}
                 >
@@ -383,14 +399,14 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
 
                     <div>
                       {details.isExpired ? (
-                        <span className="px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-rose-950 text-rose-300 border border-rose-500/60 inline-flex items-center gap-1 shadow-sm">
-                          <span className="w-1.5 h-1.5 rounded-full bg-rose-400"></span>
-                          <span>{isUr ? 'پیکج ختم ہو گیا' : 'Package Expired'}</span>
+                        <span className="px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-stone-900 text-stone-300 border border-stone-600/60 inline-flex items-center gap-1 shadow-sm">
+                          <span className="w-1.5 h-1.5 rounded-full bg-stone-400"></span>
+                          <span>{isUr ? 'بند شدہ' : 'Closed'}</span>
                         </span>
                       ) : (
                         <span className="px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-950 text-emerald-300 border border-emerald-500/60 inline-flex items-center gap-1 shadow-sm">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                          <span>{isUr ? 'فعال (90 دن)' : 'Active (90 Days)'}</span>
+                          <span>{isUr ? 'فعال (مسلسل)' : 'ACTIVE (ONGOING)'}</span>
                         </span>
                       )}
                     </div>
@@ -398,65 +414,26 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
 
                   <div className="space-y-2 pt-2 border-t border-white/5">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="text-[#f4efe6]/60">
-                        {details.isExpired ? (isUr ? 'منقضی تاریخ:' : 'Expired on:') : isUr ? 'آخری تاریخ:' : 'Valid until:'}
+                      <span className="text-[#f4efe6]/60 flex items-center gap-1">
+                        <Clock className="h-3 w-3 text-[#d4af37]" />
+                        <span>{isUr ? 'فعال دورانیہ:' : 'Active Duration:'}</span>
                       </span>
-                      <span className={`font-mono font-bold ${details.isExpired ? 'text-rose-400' : 'text-amber-300'}`}>
-                        {details.expiryDate.toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                      <span className="font-mono font-bold text-[#f3df88]">
+                        {details.daysElapsed} {isUr ? 'دن (مسلسل — بغیر مقررہ میعاد)' : 'Days (Ongoing — No Fixed Expiry)'}
                       </span>
                     </div>
 
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-[#f4efe6]/60">
-                        <span className="flex items-center gap-1">
-                          <Clock className="h-3 w-3 text-[#d4af37]" />
-                          <span>{isUr ? '90 روزہ میعاد کی پیشرفت' : '90-Day Validity Progress'}</span>
-                        </span>
-                        <span className="font-mono font-bold">
-                          {details.isExpired
-                            ? isUr
-                              ? '90/90 دن (100%)'
-                              : '90/90 Days (100%)'
-                            : `${details.daysElapsed}/90 Days (${details.daysRemaining}d left)`}
-                        </span>
-                      </div>
-
-                      <div className="w-full h-2 rounded-full bg-black/60 overflow-hidden border border-white/5">
-                        <div
-                          className={`h-full rounded-full transition-all duration-500 ${
-                            details.isExpired
-                              ? 'bg-rose-500'
-                              : details.percentElapsed > 80
-                              ? 'bg-amber-400'
-                              : 'bg-gradient-to-r from-emerald-400 to-[#d4af37]'
-                          }`}
-                          style={{ width: `${details.percentElapsed}%` }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="pt-1.5">
+                    <div className="pt-1">
                       {details.isExpired ? (
-                        <div className="space-y-2">
-                          <p className="text-[11px] text-rose-300/90 leading-tight">
-                            {isUr
-                              ? '⚠️ اس پیکج کی 90 روزہ میعاد مکمل ہو چکی ہے۔ دوبارہ شمولیت کے لیے تجدید کریں۔'
-                              : '⚠️ 90-day validity completed. Daily participation for this package has stopped.'}
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => onNavigate('packages')}
-                            className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-amber-500 via-[#d4af37] to-amber-600 text-[#051a10] font-black text-xs hover:brightness-110 active:scale-95 transition-all shadow-md flex items-center justify-center gap-1.5 cursor-pointer"
-                          >
-                            <RefreshCw className="h-3.5 w-3.5" />
-                            <span>{isUr ? 'پیکج کی تجدید کریں / نیا خریدیں' : 'Renew / Buy New Package'}</span>
-                          </button>
+                        <div className="flex items-center justify-between text-xs text-stone-300 bg-stone-900/50 p-2 rounded-xl border border-stone-700/40">
+                          <span>{isUr ? 'حیثیت:' : 'Status:'}</span>
+                          <span className="font-mono">{isUr ? 'سرمایہ تصفیہ مکمل' : 'Capital Settled / Closed'}</span>
                         </div>
                       ) : (
                         <div className="flex items-center justify-between text-xs text-emerald-300 font-bold bg-emerald-950/40 p-2 rounded-xl border border-emerald-500/20">
                           <span>{isUr ? 'مضاربہ بنیاد:' : 'Mudarabah Basis:'}</span>
                           <span className="font-mono">
-                            {pkg.hens} {isUr ? 'مرغیاں • 50/50 حقیقی کارکردگی' : 'Hens • 50/50 Actual P&L'}
+                            {pkg.hens} {isUr ? 'مرغیاں • خودکار 50/50 کریڈٹ' : 'Hens • Auto 50/50 Credit'}
                           </span>
                         </div>
                       )}
@@ -604,6 +581,16 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                           <span className="font-bold text-[#f3df88]">
                             +{col.eggsCollected} {isUr ? 'انڈے' : 'Eggs'} (+Rs. {(col.cashEarned || 0).toLocaleString()})
                           </span>
+                          {col.autoCredited && (
+                            <span className="px-2 py-0.5 rounded-full bg-[#d4af37]/20 text-[#f3df88] border border-[#d4af37]/40 text-[10px] font-bold">
+                              {isUr ? 'خودکار کریڈٹ' : 'Auto-Credited'}
+                            </span>
+                          )}
+                          {col.shedId && (
+                            <span className="px-2 py-0.5 rounded-md bg-[#0a2618] text-[#f3df88] border border-[#d4af37]/30 font-mono text-[10px] font-bold">
+                              {col.shedId}
+                            </span>
+                          )}
                           {col.mudarabahBasis === 'actual_farm_record' && (
                             <span className="px-2 py-0.5 rounded-full bg-emerald-950/70 text-emerald-300 border border-emerald-500/35 text-[10px] font-bold">
                               50/50 Mudarabah ({col.dailyFarmRecordDate || col.date})

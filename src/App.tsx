@@ -8,17 +8,16 @@
  * - Preserves auth session on temporary Firestore quota/network errors
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   UserAccount,
   EggCollectionRecord,
   GlobalFarmStats,
   UserAlert,
   FarmBanner,
-  FarmGalleryItem,
   FarmProfileSettings,
 } from './types/farm';
-import { DEFAULT_BANNERS, DEFAULT_GALLERY_ITEMS, DEFAULT_FARM_PROFILE } from './utils/farmRules';
+import { ensureStaticBundlesInLocalStorage } from './utils/smartConfigCache';
 import {
   getCurrentUser,
   setCurrentUser,
@@ -29,12 +28,9 @@ import {
   apiGetUserById,
   apiGetCollections,
   apiGetStats,
-  apiGetBanners,
-  apiGetGallery,
-  apiGetFarmProfile,
+  apiSyncSmartAppConfig,
   apiGetUserAlerts,
   apiMarkAlertsAsRead,
-  subscribeToUserDoc,
   clearAllAppCache,
   classifyFirestoreError,
   getFriendlyErrorMessage,
@@ -51,12 +47,12 @@ import { TermsView } from './components/TermsView';
 import { NotificationsView } from './components/NotificationsView';
 import { WalletView } from './components/WalletView';
 import { ProfitView } from './components/ProfitView';
-import { FarmGalleryView } from './components/FarmGalleryView';
 import { AdminPortal } from './components/AdminPortal';
 import { StaffPortal } from './components/StaffPortal';
 import { AlertTriangle, X } from 'lucide-react';
 
 export default function App() {
+  const initialSmartConfig = ensureStaticBundlesInLocalStorage();
   const [currentUser, setCurrentUserState] = useState<UserAccount | null>(() => getCurrentUser());
   const [lang, setLang] = useState<'en' | 'ur'>(() => getLanguagePreference());
   const [activeScreen, setActiveScreen] = useState<string>(() => {
@@ -84,13 +80,10 @@ export default function App() {
     netFresh: 0,
     lastUpdated: new Date().toISOString(),
   });
-  const [banners, setBanners] = useState<FarmBanner[]>(DEFAULT_BANNERS);
-  const [galleryItems, setGalleryItems] = useState<FarmGalleryItem[]>(DEFAULT_GALLERY_ITEMS);
-  const [farmProfile, setFarmProfile] = useState<FarmProfileSettings>(DEFAULT_FARM_PROFILE);
+  const [banners, setBanners] = useState<FarmBanner[]>(initialSmartConfig.banners);
+  const [farmProfile, setFarmProfile] = useState<FarmProfileSettings>(initialSmartConfig.farmProfile);
   const [dbNotice, setDbNotice] = useState<string | null>(null);
   const [isRefreshingDashboard, setIsRefreshingDashboard] = useState(false);
-
-  const galleryLoadedRef = useRef(false);
 
   // Keep HTML lang and dir attribute synced with selected language
   useEffect(() => {
@@ -119,42 +112,50 @@ export default function App() {
     if (!currentUser?.id) return;
     let cancelled = false;
 
-    // Admin & Staff load their own data lazily per tab — skip all App-level investor reads & listeners!
+    // 1. Smart Local Cache Check (1 Firestore read: `app_config/version`)
+    //    Reuses localStorage for banners, farm profile, payment methods/settings, Terms & Help/SOS
+    //    when version/timestamp matches — 0 extra reads!
+    apiSyncSmartAppConfig(false)
+      .then((syncRes) => {
+        if (cancelled) return;
+        if (syncRes.config.farmProfile) setFarmProfile(syncRes.config.farmProfile);
+        if (syncRes.config.banners && syncRes.config.banners.length > 0) {
+          setBanners(syncRes.config.banners);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: localStorage/bundled defaults already loaded
+      });
+
+    // Admin & Staff load their own data lazily per tab — skip all App-level investor reads!
     if (currentUser.role === 'admin' || currentUser.role === 'staff') {
       return () => {
         cancelled = true;
       };
     }
 
-    // 1. Load Farm Profile once (cached 15 min) for investor header/footer branding
-    apiGetFarmProfile(false)
-      .then((profile) => {
-        if (!cancelled && profile) setFarmProfile(profile);
-      })
-      .catch((err) => {
-        if (!cancelled) reportDbError(err);
-      });
-
-    // 2. Investor one-time cached reads (reused across tab navigation)
+    // 2. Fresh one-time bounded getDoc/getDocs reads for LIVE investor financial data
+    //    (Zero continuous onSnapshot listener; live wallet balance & collections never served stale)
     Promise.allSettled([
+      apiGetUserById(currentUser.id, true),
       apiGetStats(false),
-      apiGetBanners(false),
-      apiGetCollections(currentUser, false),
+      apiGetCollections(currentUser, true),
       apiGetUserAlerts(currentUser.id, false),
-    ]).then(([statsRes, bannersRes, colsRes, alertsRes]) => {
+    ]).then(([userRes, statsRes, colsRes, alertsRes]) => {
       if (cancelled) return;
       let firstErr: any = null;
+
+      if (userRes.status === 'fulfilled' && userRes.value) {
+        setCurrentUserState(userRes.value);
+        setCurrentUser(userRes.value);
+      } else if (userRes.status === 'rejected') {
+        firstErr = firstErr || userRes.reason;
+      }
 
       if (statsRes.status === 'fulfilled' && statsRes.value) {
         setGlobalStats(statsRes.value);
       } else if (statsRes.status === 'rejected') {
         firstErr = firstErr || statsRes.reason;
-      }
-
-      if (bannersRes.status === 'fulfilled' && bannersRes.value && bannersRes.value.length > 0) {
-        setBanners(bannersRes.value);
-      } else if (bannersRes.status === 'rejected') {
-        firstErr = firstErr || bannersRes.reason;
       }
 
       if (colsRes.status === 'fulfilled' && colsRes.value) {
@@ -174,39 +175,10 @@ export default function App() {
       }
     });
 
-    // 3. Retain ONLY ONE real-time listener: the investor's own profile document
-    //    so Admin package approvals & wallet changes reflect immediately without extra queries.
-    const unsubUser = subscribeToUserDoc(currentUser.id, (freshUser) => {
-      if (!cancelled && freshUser) {
-        setCurrentUserState(freshUser);
-        setCurrentUser(freshUser);
-      }
-    });
-
     return () => {
       cancelled = true;
-      unsubUser();
     };
   }, [currentUser?.id, currentUser?.role, reportDbError]);
-
-  // Lazy-load Farm Gallery ONLY when the user actually visits the Gallery tab
-  useEffect(() => {
-    if (!currentUser || activeScreen !== 'gallery' || galleryLoadedRef.current) return;
-    let cancelled = false;
-    apiGetGallery(false)
-      .then((items) => {
-        if (!cancelled && items && items.length > 0) {
-          setGalleryItems(items);
-          galleryLoadedRef.current = true;
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) reportDbError(err);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentUser, activeScreen, reportDbError]);
 
   // Targeted manual Refresh for User Dashboard (reloads ONLY dashboard data, never full DB)
   const handleRefreshDashboard = useCallback(async () => {
@@ -310,7 +282,6 @@ export default function App() {
 
   const handleLogout = () => {
     clearAllAppCache();
-    galleryLoadedRef.current = false;
     setDbNotice(null);
     setCollections([]);
     setUserAlerts([]);
@@ -494,16 +465,6 @@ export default function App() {
                 }}
               />
             )}
-
-            {activeScreen === 'gallery' && (
-              <FarmGalleryView
-                user={currentUser}
-                items={galleryItems}
-                farmProfile={farmProfile}
-                lang={lang}
-                onNavigate={handleNavigate}
-              />
-            )}
           </>
         )}
       </main>
@@ -546,20 +507,6 @@ export default function App() {
           >
             <span className="text-base">🏠</span>
             <span className="text-[11px]">{lang === 'ur' ? 'ہوم' : 'Home'}</span>
-          </a>
-
-          <a
-            href="#gallery"
-            onClick={(e) => {
-              e.preventDefault();
-              handleNavigate('gallery');
-            }}
-            className={`flex flex-col items-center gap-0.5 text-xs font-bold transition-all cursor-pointer ${
-              activeScreen === 'gallery' ? 'text-[#d4af37]' : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
-            }`}
-          >
-            <span className="text-base">🖼️</span>
-            <span className="text-[11px]">{lang === 'ur' ? 'گیلری' : 'Gallery'}</span>
           </a>
 
           <a

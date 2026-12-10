@@ -19,8 +19,11 @@ import {
 import {
   calculateUserDailyCollectionFromFarmRecord,
   hasAcceptedCurrentMudarabahAgreement,
+  getUserAssignedShedIds,
+  filterShedsForUser,
+  filterDailyFarmRecordsForUserSheds,
 } from '../utils/mudarabahRules';
-import { apiGetSheds, apiGetLatestDailyFarmRecord, getFriendlyErrorMessage } from '../services/api';
+import { apiGetSheds, apiGetDailyFarmRecords, getFriendlyErrorMessage } from '../services/api';
 import { t } from '../utils/translations';
 import { TrustBadge } from './TrustBadge';
 import { BannerSlider } from './BannerSlider';
@@ -88,22 +91,20 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
 
-  // 90-Day Automatic Package Expiry Verification:
+  // Ongoing Mudarabah active packages (no 90-day expiry cap):
   const now = new Date();
   const allUserPackages = user.packages || [];
-  const activePackages = allUserPackages.filter((p) => isPackageActive(p, now));
-  const expiredPackages = allUserPackages.filter((p) => !isPackageActive(p, now));
 
-  // If user has packages, live active hens strictly only come from valid, non-expired packages:
+  // Live active hens from ongoing active packages (preserves legacy activeHens when packages array is empty):
   const liveActiveHens = allUserPackages.length > 0
     ? calculateActiveHens(allUserPackages, now)
     : user.activeHens;
 
   const userLocked = isUserLocked(user);
 
-  // Cached one-time shed & latest daily farm record fetch (zero continuous onSnapshot listeners)
+  // Cached one-time shed & daily farm records fetch (zero continuous onSnapshot listeners)
   const [sheds, setSheds] = useState<FarmShed[]>(INITIAL_SHEDS);
-  const [latestFarmRecord, setLatestFarmRecord] = useState<DailyFarmRecord | null>(null);
+  const [dailyFarmRecords, setDailyFarmRecords] = useState<DailyFarmRecord[]>([]);
   const [activeMedicalAlert, setActiveMedicalAlert] = useState<UserAlert | null>(null);
   const [showAgreementModal, setShowAgreementModal] = useState(false);
   const [isRefreshingSheds, setIsRefreshingSheds] = useState(false);
@@ -114,13 +115,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   useEffect(() => {
     if (!user?.id) return;
     let cancelled = false;
-    Promise.all([apiGetSheds(false), apiGetLatestDailyFarmRecord(false)])
-      .then(([cachedSheds, latestRecord]) => {
+    Promise.all([apiGetSheds(false), apiGetDailyFarmRecords(45, false)])
+      .then(([cachedSheds, records]) => {
         if (!cancelled) {
           if (cachedSheds.length > 0) {
             setSheds(cachedSheds);
           }
-          setLatestFarmRecord(latestRecord);
+          setDailyFarmRecords(records || []);
         }
       })
       .catch((err) => {
@@ -141,15 +142,15 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     setAlertSuccess(null);
     setIsRefreshingSheds(true);
     try {
-      const [freshSheds, freshFarmRecord] = await Promise.all([
+      const [freshSheds, freshFarmRecords] = await Promise.all([
         apiGetSheds(true),
-        apiGetLatestDailyFarmRecord(true),
+        apiGetDailyFarmRecords(45, true),
         onRefreshDashboard ? onRefreshDashboard() : Promise.resolve(),
       ]);
       if (freshSheds && freshSheds.length > 0) {
         setSheds(freshSheds);
       }
-      setLatestFarmRecord(freshFarmRecord);
+      setDailyFarmRecords(freshFarmRecords || []);
     } catch (err: any) {
       setAlertError(getFriendlyErrorMessage(err, lang));
     } finally {
@@ -157,20 +158,27 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     }
   };
 
-  // Transparent 50/50 Mudarabah actual farm performance calculation (NEVER fixed Rs. 30/egg)
+  // Extract strictly assigned shed numbers for this user (never leak unrelated sheds)
+  const userHensByShed = getUserActiveHensByShed({ activeHens: liveActiveHens, packages: allUserPackages }, now);
+  const assignedShedIds = getUserAssignedShedIds({ activeHens: liveActiveHens, packages: allUserPackages }, now);
+  const primaryShedId = assignedShedIds[0] || null;
+
+  // Filter Daily Farm Records strictly to sheds where this user holds active hens
+  const userShedFarmRecords = filterDailyFarmRecordsForUserSheds(dailyFarmRecords, assignedShedIds);
+  const latestFarmRecord = userShedFarmRecords[0] || null;
+
+  // Transparent 50/50 Mudarabah actual farm performance calculation for user's shed(s)
+  const hensInLatestRecordShed =
+    latestFarmRecord && latestFarmRecord.shedId && latestFarmRecord.shedId !== 'ALL'
+      ? userHensByShed[latestFarmRecord.shedId] || 0
+      : liveActiveHens;
+
   const actualDailyShare = calculateUserDailyCollectionFromFarmRecord(
-    liveActiveHens,
+    hensInLatestRecordShed,
     latestFarmRecord
   );
   const dailyEggs = actualDailyShare.hasFarmRecord ? actualDailyShare.eggsShare : 0;
 
-  // Extract assigned shed numbers & multi-shed tracking
-  const userHensByShed = getUserActiveHensByShed({ activeHens: liveActiveHens, packages: allUserPackages }, now);
-  const assignedShedIds = Object.keys(userHensByShed).filter((id) => userHensByShed[id] > 0).sort();
-  if (assignedShedIds.length === 0 && liveActiveHens > 0) {
-    assignedShedIds.push('Shed-101');
-  }
-  const primaryShedId = assignedShedIds[0] || null;
   const userYieldPreview = calculateMultiShedCollectionYield(
     { activeHens: liveActiveHens, packages: allUserPackages },
     sheds,
@@ -601,32 +609,18 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   <span className="text-[10px] sm:text-xs font-black text-[#143d24] uppercase truncate tracking-wider">
                     {isUr ? 'شرعی سرمایہ کاری' : 'Investment'}
                   </span>
-                  {expiredPackages.length > 0 && (
-                    <span className="hidden sm:inline-flex items-center gap-0.5 rounded-full bg-rose-950 text-rose-200 px-1.5 py-0.5 text-[9px] font-black uppercase border border-rose-500/50">
-                      {isUr ? 'منقضی' : 'Expired'}
-                    </span>
-                  )}
                 </div>
                 <div className="flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-[#051a10] text-[#f3df88] shadow-md shadow-[#051a10]/40 group-hover:scale-110 transition-transform">
                   <PlusCircle className="h-4 w-4 sm:h-5 sm:w-5" strokeWidth={2.5} />
                 </div>
               </div>
               <div className="text-base sm:text-xl lg:text-2xl font-black text-[#051a10] font-serif tracking-tight truncate">
-                {expiredPackages.length > 0 && activePackages.length === 0
-                  ? (isUr ? 'پیکج کی تجدید کریں' : 'Renew Package')
-                  : (isUr ? 'مرغیاں خریدیں (پیکجز)' : 'Buy Hens Package')}
+                {isUr ? 'مرغیاں خریدیں (پیکجز)' : 'Buy Hens Package'}
               </div>
             </div>
             <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] w-full font-bold text-[#143d24]">
               <span className="truncate">
-                {expiredPackages.length > 0 ? (
-                  <span className="inline-flex items-center gap-1 text-rose-950 font-black">
-                    <AlertTriangle className="h-3 w-3 shrink-0 text-rose-800" />
-                    <span>{isUr ? `${expiredPackages.length} پیکج کی مدت ختم • تجدید کریں` : `${expiredPackages.length} Expired • Renew Now`}</span>
-                  </span>
-                ) : (
-                  <span>{isUr ? '1 مرغی = 1,000 روپے' : 'Starts at Rs. 1,000'}</span>
-                )}
+                {isUr ? '1 مرغی = 1,000 روپے • مسلسل مضاربہ' : 'Starts at Rs. 1,000 • Ongoing'}
               </span>
               <span className="text-[#051a10] font-black text-xs shrink-0 group-hover:translate-x-1 transition-transform">→</span>
             </div>
@@ -662,25 +656,19 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] font-bold text-[#143d24] w-full">
             <span className="truncate">
-              {liveActiveHens === 0 && expiredPackages.length > 0 ? (
-                <span className="text-rose-950 font-black">
-                  {isUr ? 'مدت ختم • پیداوار بند ہے' : '90-Day Ended • Yield Stopped'}
-                </span>
-              ) : actualDailyShare.hasFarmRecord && latestFarmRecord ? (
-                isUr
-                  ? `${liveActiveHens} مرغیاں • ریکارڈ ${latestFarmRecord.recordDate}`
-                  : `${liveActiveHens} Active Hens • Farm Log ${latestFarmRecord.recordDate}`
-              ) : (
-                isUr
-                  ? `${liveActiveHens} مرغیاں • حقیقی فارم پیداوار`
-                  : `${liveActiveHens} Active Hens • Actual Farm Output`
-              )}
+              {actualDailyShare.hasFarmRecord && latestFarmRecord
+                ? isUr
+                  ? `${liveActiveHens} مرغیاں • ${latestFarmRecord.shedId} (${latestFarmRecord.recordDate})`
+                  : `${liveActiveHens} Active Hens • ${latestFarmRecord.shedId} (${latestFarmRecord.recordDate})`
+                : isUr
+                ? `${liveActiveHens} مرغیاں • حقیقی شیڈ پیداوار`
+                : `${liveActiveHens} Active Hens • Actual Shed Output`}
             </span>
             <span className="text-[#051a10] font-black text-xs shrink-0 group-hover:translate-x-1 transition-transform">→</span>
           </div>
         </button>
 
-        {/* 6. Est. Daily Income (Actual 50/50 Mudarabah Farm Performance — No Fixed Guarantee) */}
+        {/* 6. Est. Daily Income (Actual 50/50 Mudarabah Farm Performance — Auto-Credited) */}
         <button
           onClick={() => onNavigate('profit')}
           className="group relative overflow-hidden rounded-3xl p-3.5 sm:p-5 bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] text-[#051a10] border-2 border-[#fff2b2] shadow-xl shadow-[#d4af37]/35 hover:shadow-2xl hover:shadow-[#d4af37]/50 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer flex flex-col justify-between min-h-[135px] sm:min-h-[155px] text-left min-w-0"
@@ -706,18 +694,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] font-bold text-[#143d24] w-full">
             <span className="truncate">
-              {liveActiveHens === 0 && expiredPackages.length > 0 ? (
-                <span className="text-rose-950 font-black">
-                  {isUr ? 'تجدید پر روزانہ حصہ بحال ہوگا' : 'Renew to Resume Daily Share'}
-                </span>
-              ) : !actualDailyShare.hasFarmRecord ? (
-                isUr ? '50/50 مضاربہ • کوئی مقررہ منافع نہیں' : '50/50 Mudarabah • No Fixed Return'
+              {!actualDailyShare.hasFarmRecord ? (
+                isUr ? '50/50 مضاربہ • خودکار والٹ کریڈٹ' : '50/50 Mudarabah • Auto-Credited'
               ) : actualDailyShare.farmOutcome === 'loss' ? (
                 <span className="text-rose-950 font-black">
                   {isUr ? 'خالص نقصان کا دن • 50/50 مضاربہ' : 'Net Loss Day • No Fixed Guarantee'}
                 </span>
               ) : (
-                isUr ? '50/50 مضاربہ • حقیقی فارم منافع حصہ' : '50/50 Mudarabah • Actual Farm Share'
+                isUr ? '50/50 مضاربہ • خودکار والٹ کریڈٹ' : '50/50 Mudarabah • Auto-Credited'
               )}
             </span>
             <span className="text-[#051a10] font-black text-xs shrink-0 group-hover:translate-x-1 transition-transform">→</span>
@@ -725,32 +709,71 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         </button>
       </div>
 
-      {/* Manual 24-Hour Egg Collection Section */}
+      {/* Automatic Daily Mudarabah Wallet Credit Card (No 24h Timer) */}
       <CollectEggCard
         user={{ ...user, activeHens: liveActiveHens }}
         sheds={sheds}
         latestFarmRecord={latestFarmRecord}
+        collections={collections}
+        assignedShedIds={assignedShedIds}
         onCollected={onCollectedEggs}
         onExplorePackages={() => onNavigate('packages')}
+        onViewLedger={() => onNavigate('profit')}
         lang={lang}
         hasUnpaidMedical={hasUnpaidMedical}
         unpaidShedId={activeSicknessAlert?.shedId}
         onPayMedical={activeSicknessAlert ? () => setActiveMedicalAlert(activeSicknessAlert) : undefined}
       />
 
-      {/* 7-Day Live Egg Yield Record */}
-      <YieldChart collections={collections} lang={lang} />
+      {/* Date-Wise Daily Profit & Performance Graph (Strictly Shed-Filtered) */}
+      <YieldChart collections={collections} assignedShedIds={assignedShedIds} lang={lang} />
 
-      {/* Global Farm Daily Production (Live Aggregated Across Sheds 101-105) */}
+      {/* Shed-Specific Live Daily Production (Strictly Filtered to User's Assigned Shed(s) Only) */}
       {(() => {
         const allMergedSheds = mergeAllSheds(sheds);
-        const shedAgg = aggregateGlobalStatsFromSheds(allMergedSheds);
-        const hasSyncedStats = globalStats.totalCollected > 0 || globalStats.cracked > 0;
-        const displayCollected = hasSyncedStats ? globalStats.totalCollected : shedAgg.totalCollected;
-        const displayCracked = hasSyncedStats ? globalStats.cracked : shedAgg.cracked;
+        const userSheds = filterShedsForUser(
+          allMergedSheds,
+          { activeHens: liveActiveHens, packages: allUserPackages },
+          now
+        );
+
+        if (userSheds.length === 0) {
+          return (
+            <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-5 sm:p-6 shadow-xl backdrop-blur-md flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <Activity className="h-5 w-5 text-[#d4af37] shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-base font-bold text-[#f4efe6]">
+                    {isUr ? 'آپ کے شیڈ کی لائیو پیداوار' : 'Your Assigned Shed Live Production'}
+                  </h3>
+                  <p className="text-xs text-[#f4efe6]/65 mt-0.5">
+                    {isUr
+                      ? 'ابھی آپ کو کوئی شیڈ مختص نہیں ہے۔ مرغیوں کا پیکج خریدیں تاکہ صرف آپ کے شیڈ کی لائیو پیداوار یہاں نظر آئے۔'
+                      : 'No active shed assigned yet. Purchase a flock package to view live egg production and hen counts strictly for your assigned shed.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('packages')}
+                className="rounded-xl bg-gradient-to-r from-[#d4af37] to-[#b38f20] px-4 py-2 text-xs font-black text-[#051a10] hover:brightness-105 active:scale-95 transition-all cursor-pointer shrink-0"
+              >
+                {strings.explorePackagesBtn}
+              </button>
+            </div>
+          );
+        }
+
+        const shedAgg = aggregateGlobalStatsFromSheds(userSheds);
+        const displayCollected = shedAgg.totalCollected;
+        const displayCracked = shedAgg.cracked;
         const displayNetFresh = Math.max(0, displayCollected - displayCracked);
-        const displayTotalHens = Math.max(globalStats.totalActiveHens ?? 0, shedAgg.totalActiveHens ?? 0);
-        const displayTotalCapacity = globalStats.totalCapacity || shedAgg.totalCapacity || SHED_CAPACITY * 5;
+        const displayTotalHens = shedAgg.totalActiveHens ?? 0;
+        const displayTotalCapacity = userSheds.reduce(
+          (sum, s) => sum + (Number(s.capacity) || SHED_CAPACITY),
+          0
+        );
+        const userShedLabel = userSheds.map((s) => s.id).join(', ');
 
         return (
           <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-5 sm:p-6 shadow-xl backdrop-blur-md space-y-4">
@@ -759,12 +782,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 <Activity className="h-5 w-5 text-[#d4af37]" />
                 <div>
                   <h3 className="text-base font-bold text-[#f4efe6]">
-                    {strings.liveFarmStatsTitle}
+                    {isUr
+                      ? `آپ کے شیڈ کی لائیو پیداوار (${userShedLabel})`
+                      : `Your Shed Live Production (${userShedLabel})`}
                   </h3>
                   <p className="text-xs text-[#f4efe6]/60">
                     {isUr
-                      ? `تمام 5 شیڈز (شیڈ 101 تا شیڈ 105) • کل گنجائش ${displayTotalCapacity.toLocaleString()} مرغیاں`
-                      : `Aggregated Nationwide Totals (Shed-101 to Shed-105 • ${displayTotalCapacity.toLocaleString()} Capacity)`}
+                      ? `صرف آپ کے فعال شیڈ(ز) کا حقیقی ڈیٹا • گنجائش ${displayTotalCapacity.toLocaleString()} مرغیاں`
+                      : `Filtered strictly to your active shed(s): ${userShedLabel} • ${displayTotalCapacity.toLocaleString()} Capacity`}
                   </p>
                 </div>
               </div>
@@ -776,7 +801,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
               <div className="rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/70 p-3.5">
                 <span className="text-[10px] sm:text-xs text-[#f3df88]/75 font-semibold block mb-1">
-                  {strings.statActiveHens}
+                  {isUr ? 'شیڈ کی فعال مرغیاں' : 'Shed Active Hens'}
                 </span>
                 <span className="text-lg sm:text-2xl font-black text-[#f3df88] font-mono">
                   {displayTotalHens.toLocaleString()}
@@ -814,36 +839,41 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             </div>
 
-            {/* Compact 5-Shed Nationwide Transparency Strip (Shed-101 to Shed-105) */}
+            {/* User's Assigned Shed(s) Only */}
             <div className="pt-1">
               <div className="text-[11px] font-bold text-[#f3df88]/80 mb-2">
-                {strings.globalShedBreakdownTitle}
+                {isUr ? 'آپ کے مختص شیڈ(ز) کی تفصیل' : 'Your Assigned Shed Breakdown'}
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                {allMergedSheds.map((s) => {
+              <div className={`grid grid-cols-1 ${userSheds.length > 1 ? 'sm:grid-cols-2 lg:grid-cols-3' : ''} gap-2.5`}>
+                {userSheds.map((s) => {
                   const sCracked = getShedCrackedEggsCount(s);
                   const sEggs = Number(s.dailyEggCollection) || Number(s.totalHens) || 0;
                   const sFresh = Math.max(0, sEggs - sCracked);
+                  const myHens = userHensByShed[s.id] || 0;
                   return (
                     <div
                       key={s.id}
-                      className="rounded-xl border border-[#d4af37]/20 bg-[#051a10]/80 p-2.5 text-[10px] space-y-1 font-mono"
+                      className="rounded-xl border border-[#d4af37]/25 bg-[#051a10]/80 p-3 text-xs space-y-1.5 font-mono"
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between border-b border-white/5 pb-1">
                         <span className="font-black text-[#f3df88]">{s.id}</span>
-                        <span className="text-[#f4efe6]/60">{(s.totalHens || 0).toLocaleString()}h</span>
+                        <span className="text-emerald-300 font-bold">
+                          {isUr ? `آپ کی: ${myHens}` : `Yours: ${myHens}`} / {(s.totalHens || 0).toLocaleString()}h
+                        </span>
                       </div>
-                      <div className="flex items-center justify-between text-[#f4efe6]/80">
-                        <span>{isUr ? 'انڈے' : 'Eggs'}:</span>
-                        <span className="text-[#d4af37] font-bold">{sEggs.toLocaleString()}</span>
-                      </div>
-                      <div className="flex items-center justify-between text-amber-300/80">
-                        <span>{isUr ? 'ٹوٹے' : 'Crack'}:</span>
-                        <span>{sCracked.toLocaleString()}</span>
-                      </div>
-                      <div className="flex items-center justify-between text-emerald-300 font-bold border-t border-white/5 pt-1">
-                        <span>{isUr ? 'تازہ' : 'Net'}:</span>
-                        <span>{sFresh.toLocaleString()}</span>
+                      <div className="grid grid-cols-3 gap-2 pt-0.5 text-[11px]">
+                        <div className="flex items-center justify-between text-[#f4efe6]/80">
+                          <span>{isUr ? 'انڈے' : 'Eggs'}:</span>
+                          <span className="text-[#d4af37] font-bold">{sEggs.toLocaleString()}</span>
+                        </div>
+                        <div className="flex items-center justify-between text-amber-300/80">
+                          <span>{isUr ? 'ٹوٹے' : 'Crack'}:</span>
+                          <span>{sCracked.toLocaleString()}</span>
+                        </div>
+                        <div className="flex items-center justify-between text-emerald-300 font-bold">
+                          <span>{isUr ? 'تازہ' : 'Net'}:</span>
+                          <span>{sFresh.toLocaleString()}</span>
+                        </div>
                       </div>
                     </div>
                   );

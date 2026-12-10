@@ -48,7 +48,7 @@ export const t = {
     passwordsDoNotMatch: 'Passwords do not match. Please verify.',
     authAdminNote: 'Authorized administrators & staff sign in using dedicated credentials.',
     agreeTermsLabel: 'I agree to the Pak Hen Farm Terms & Conditions',
-    agreeTermsPreview: 'Operates on Islamic Mudarabah/Musharakah principles across a 90-day care cycle.',
+    agreeTermsPreview: 'Operates on ongoing Islamic 50/50 Mudarabah physical poultry partnership principles.',
     readMoreBtn: 'Read More',
     mustAgreeTermsError: 'Please agree to the Pak Hen Farm Terms & Conditions before creating your account.',
     termsModalHeading: 'Pak Hen Farm – Terms & Conditions (Effective Date: November 2026)',
@@ -68,7 +68,7 @@ export const t = {
     noHensYetAlert: 'You do not have any active hens yet. Purchase a package to start collecting eggs!',
     explorePackagesBtn: 'Explore Hen Packages',
     recentYieldHistory: '7-Day Live Egg Yield Record',
-    noCollectionHistory: 'No egg collection records yet. Click "Collect Daily Eggs" once your flock is active.',
+    noCollectionHistory: 'No daily distribution records yet. Your 50/50 Mudarabah share auto-credits to your wallet when Admin publishes your shed\'s Daily Farm Entry.',
 
     // Global Stats
     liveFarmStatsTitle: 'Global Farm Daily Production (Live Nationwide Farm Data)',
@@ -93,7 +93,7 @@ export const t = {
     eggYieldNoticePlural: 'Estimated Daily {count} Eggs (Andazan)',
     halalTopHighlight: 'Earning Halal sustenance is also an act of worship.',
     halalCheckboxLabel: 'I agree to the Shariah-compliant Mudarabah Terms. I understand this is a business partnership based on Profit and Loss sharing, including natural risks to the physical flock.',
-    validityNotice: '90-Day Strict Validity',
+    validityNotice: 'Ongoing Shariah Mudarabah',
     buyPackageBtn: 'Select Flock Size',
     orderModalTitle: 'Payment via USDT (TRC20)',
     paymentInstructions: 'Send the exact amount in USDT (TRC20 Network) to the official farm wallet address below:',
@@ -374,7 +374,7 @@ export const t = {
     passwordsDoNotMatch: 'دونوں پاس ورڈ مماثل نہیں ہیں۔',
     authAdminNote: 'ایڈمن اور اسٹاف اپنے مخصوص لاگ ان کی اسناد کے ذریعے داخل ہو سکتے ہیں۔',
     agreeTermsLabel: 'میں پاک ہین فارم کے قواعد و ضوابط سے متفق ہوں',
-    agreeTermsPreview: 'اسلامی مضاربہ و مشارکہ اصولوں کے تحت 90 روزہ فزیکل پولٹری کیئر معاہدہ۔',
+    agreeTermsPreview: 'اسلامی 50/50 مضاربہ اصولوں کے تحت مسلسل فزیکل پولٹری کیئر معاہدہ۔',
     readMoreBtn: 'مزید پڑھیں',
     mustAgreeTermsError: 'براہ کرم اکاؤنٹ بنانے سے پہلے پاک ہین فارم کے قواعد و ضوابط سے اتفاق کریں۔',
     termsModalHeading: 'پاک ہین فارم – قواعد و ضوابط (تاریخِ نفاذ: نومبر 2026)',
@@ -394,7 +394,7 @@ export const t = {
     noHensYetAlert: 'آپ کے پاس ابھی کوئی ایکٹو مرغی نہیں ہے۔ انڈے حاصل کرنے کے لیے کوئی بھی پیکج خریدیں۔',
     explorePackagesBtn: 'مرغیوں کے پیکجز دیکھیں',
     recentYieldHistory: '7 روزہ انڈوں کی حقیقی پیداواری ہسٹری',
-    noCollectionHistory: 'ابھی تک کوئی ریکارڈ موجود نہیں۔ جب آپ مرغیاں خریدیں گے تو روزانہ بٹن دبا کر انڈے جمع کریں۔',
+    noCollectionHistory: 'ابھی تک کوئی یومیہ تقسیم کا ریکارڈ موجود نہیں۔ ایڈمن کے یومیہ فارم اندراج پر آپ کا 50/50 حصہ خودکار والٹ میں شامل ہو جائے گا۔',
 
     // Global Stats
     liveFarmStatsTitle: 'فارم کی مجموعی یومیہ پیداوار (ملک گیر لائیو رپورٹ)',
@@ -419,7 +419,7 @@ export const t = {
     eggYieldNoticePlural: 'اندازاً روزانہ {count} انڈے',
     halalTopHighlight: 'رزقِ حلال کمانا بھی ایک عبادت ہے۔',
     halalCheckboxLabel: 'میں شرعی مضاربہ کی شرائط سے متفق ہوں۔ میں سمجھتا ہوں کہ یہ نفع اور نقصان کی بنیاد پر ایک تجارتی شراکت ہے، جس میں مرغیوں کو لاحق قدرتی خطرات بھی شامل ہیں۔',
-    validityNotice: 'مقررہ مدت: 90 دن',
+    validityNotice: 'مسلسل شرعی مضاربہ',
     buyPackageBtn: 'مرغیاں منتخب کریں',
     orderModalTitle: 'یو ایس ڈی ٹی (TRC20) کے ذریعے ادائیگی',
     paymentInstructions: 'درج ذیل سرکاری فارم والٹ ایڈریس پر USDT (صرف TRC20 نیٹ ورک) کے ذریعے رقم بھیجیں:',
@@ -601,7 +601,7 @@ export const t = {
 
     // Phase 2: Mid-cycle Hens
     midCycleHensNotice: '{eligible} تیار (+{midCycle} نئی مرغیاں اگلے سائیکل میں)',
-    midCycleHensNoteFooter: 'نوٹ: موجودہ سائیکل کے دوران خریدی گئی مرغیوں کے انڈے اگلی وصولی کے بعد اگلے 24 گھنٹے کے سائیکل سے حاصل ہوں گے۔',
+    midCycleHensNoteFooter: 'نوٹ: نئی خریدی گئی مرغیاں ایکٹیویشن کے بعد اگلے یومیہ فارم اندراج سے 50/50 مضاربہ تقسیم میں شامل ہو جاتی ہیں۔',
 
     // Phase 3: Medical Approvals & Live Shed P&L Graph
     adminNavMedicalApprovals: 'طبی فیس کی منظوری',
@@ -665,7 +665,7 @@ export const TERMS_MODAL_ITEMS: Record<'en' | 'ur', Array<{ title: string; body:
     },
     {
       title: '2. Investment Packages',
-      body: 'Available from 1 Hen (PKR 1,000) up to 10 Hens (PKR 8,000) with estimated daily returns over a 90-day operational care period.',
+      body: 'Available from 1 Hen (PKR 1,000) upwards under ongoing 50/50 Shariah Mudarabah with no fixed expiry, auto-credited on Admin Daily Farm Entries.',
     },
     {
       title: '3. User Accounts',
@@ -687,7 +687,7 @@ export const TERMS_MODAL_ITEMS: Record<'en' | 'ur', Array<{ title: string; body:
     },
     {
       title: '2. سرمایہ کاری پیکجز',
-      body: '1 مرغی (1,000 روپے) سے لے کر 10 مرغیوں (8,000 روپے) تک دستیاب ہیں جن پر 90 روزہ عملی دیکھ بھال کے دوران تخمینی یومیہ منافع ملتا ہے۔',
+      body: '1 مرغی (1,000 روپے) سے شروع ہو کر مسلسل شرعی 50/50 مضاربہ کے تحت بغیر مقررہ میعاد کے جاری رہتے ہیں اور ایڈمن کے یومیہ فارم اندراج پر خودکار والٹ میں کریڈٹ ہوتے ہیں۔',
     },
     {
       title: '3. صارف اکاؤنٹس',

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import {
   UserAccount,
   EggCollectionRecord,
@@ -6,36 +6,37 @@ import {
   DailyFarmRecord,
 } from '../types/farm';
 import {
-  checkCollectionEligibility,
-  calculateCycleEligibleHens,
   calculateActiveHens,
-  getEarliestActivePackageStartIso,
   isUserLocked,
-  INITIAL_SHEDS,
+  getUserActiveHensByShed,
 } from '../utils/farmRules';
-import { calculateUserDailyCollectionFromFarmRecord } from '../utils/mudarabahRules';
-import { apiCollectEggs } from '../services/api';
-import { useActionLock } from '../utils/actionLock';
+import {
+  calculateUserDailyCollectionFromFarmRecord,
+  resolveCollectionRecordDate,
+} from '../utils/mudarabahRules';
 import { t } from '../utils/translations';
 import {
   Egg,
-  Clock,
   Sparkles,
   CheckCircle2,
   AlertCircle,
   ShieldAlert,
-  Loader2,
   Scale,
   TrendingUp,
   TrendingDown,
+  Wallet,
+  Warehouse,
 } from 'lucide-react';
 
 interface CollectEggCardProps {
   user: UserAccount;
   sheds?: FarmShed[];
   latestFarmRecord?: DailyFarmRecord | null;
-  onCollected: (record: EggCollectionRecord, updatedUser: UserAccount) => void;
+  collections?: EggCollectionRecord[];
+  assignedShedIds?: string[];
+  onCollected?: (record: EggCollectionRecord, updatedUser: UserAccount) => void;
   onExplorePackages: () => void;
+  onViewLedger?: () => void;
   lang: 'en' | 'ur';
   hasUnpaidMedical?: boolean;
   unpaidShedId?: string;
@@ -45,8 +46,10 @@ interface CollectEggCardProps {
 export const CollectEggCard: React.FC<CollectEggCardProps> = ({
   user,
   latestFarmRecord = null,
-  onCollected,
+  collections = [],
+  assignedShedIds = [],
   onExplorePackages,
+  onViewLedger,
   lang,
   hasUnpaidMedical = false,
   unpaidShedId,
@@ -55,93 +58,60 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
 
-  const [, setTicker] = useState(0);
-  const [successInfo, setSuccessInfo] = useState<{
-    eggs: number;
-    cash: number;
-    farmRecordDate?: string;
-    farmOutcome?: 'profit' | 'loss' | 'breakeven';
-    farmNetProfitOrLossPkr?: number;
-    farmEggMarketPricePkr?: number;
-    mudarabahInvestorPoolPkr?: number;
-    proportionalLossNotePkr?: number;
-  } | null>(null);
-  const [collectError, setCollectError] = useState<string | null>(null);
-  const { isSubmitting: collecting, runLocked: runCollectLocked } = useActionLock();
-
-  // Re-calculate eligibility on tick
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setTicker((prev) => prev + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   const now = new Date();
   const userLocked = isUserLocked(user);
+  const allPackages = user.packages || [];
   const liveActiveHens =
-    user.packages && user.packages.length > 0
-      ? calculateActiveHens(user.packages, now)
+    allPackages.length > 0
+      ? calculateActiveHens(allPackages, now)
       : Math.max(0, Number(user.activeHens) || 0);
-  const earliestPkgStartIso = getEarliestActivePackageStartIso(user.packages || [], now);
 
-  const { eligibleHens, midCycleHens } = calculateCycleEligibleHens(
-    user.packages || [],
-    liveActiveHens,
-    user.lastEggCollectionAt,
-    now
-  );
+  const hensByShed = getUserActiveHensByShed({ activeHens: liveActiveHens, packages: allPackages }, now);
+  const resolvedSheds =
+    assignedShedIds.length > 0
+      ? assignedShedIds
+      : Object.keys(hensByShed)
+          .filter((sid) => hensByShed[sid] > 0)
+          .sort();
 
-  const eligibility = checkCollectionEligibility(
-    liveActiveHens,
-    user.lastEggCollectionAt,
-    now,
-    earliestPkgStartIso
-  );
-  const canCollectNow = eligibility.canCollect && eligibleHens > 0;
+  const targetShedId = latestFarmRecord?.shedId || 'ALL';
+  const hensForRecord =
+    targetShedId && targetShedId !== 'ALL'
+      ? hensByShed[targetShedId] || 0
+      : liveActiveHens;
 
-  // Actual 50/50 Mudarabah farm performance share (NEVER fixed Rs. 30/egg)
+  // Actual 50/50 Mudarabah farm performance share (shed-scoped, NEVER fixed Rs. 30/egg)
   const actualShare = calculateUserDailyCollectionFromFarmRecord(
-    eligibleHens > 0 ? eligibleHens : liveActiveHens,
+    hensForRecord > 0 ? hensForRecord : liveActiveHens,
     latestFarmRecord
   );
   const hasFarmRecord = actualShare.hasFarmRecord && !!latestFarmRecord;
-  const effectiveEggs = actualShare.eggsShare;
-  const effectiveNetCash = actualShare.finalWalletCreditPkr;
 
-  const handleCollect = async () => {
-    if (!canCollectNow || userLocked || !hasFarmRecord) return;
-
-    await runCollectLocked(async () => {
-      try {
-        setCollectError(null);
-        const res = await apiCollectEggs(user);
-        setSuccessInfo({
-          eggs: res.record.eggsCollected,
-          cash: res.record.cashEarned,
-          farmRecordDate: res.record.dailyFarmRecordDate,
-          farmOutcome: res.record.farmOutcome,
-          farmNetProfitOrLossPkr: res.record.farmNetProfitOrLossPkr,
-          farmEggMarketPricePkr: res.record.farmEggMarketPricePkr,
-          mudarabahInvestorPoolPkr: res.record.mudarabahInvestorPoolPkr,
-          proportionalLossNotePkr: res.record.shedLossDeduction,
-        });
-        onCollected(res.record, res.updatedUser);
-
-        setTimeout(() => {
-          setSuccessInfo(null);
-        }, 9000);
-      } catch (err: any) {
-        setCollectError(err.message || 'Error collecting daily farm share');
-        setTimeout(() => setCollectError(null), 7000);
-      }
+  // Find the most recent shed-scoped auto-credited or daily ledger record by canonical record date DESC
+  const shedFilteredCollections = collections
+    .filter((c) => {
+      const sid = (c.shedId || '').trim();
+      if (!sid || sid === 'ALL' || resolvedSheds.length === 0) return true;
+      return resolvedSheds.includes(sid);
+    })
+    .sort((a, b) => {
+      const dateDiff = resolveCollectionRecordDate(b).localeCompare(resolveCollectionRecordDate(a));
+      if (dateDiff !== 0) return dateDiff;
+      return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
     });
-  };
+  const latestCreditRecord =
+    shedFilteredCollections.find((c) => c.autoCredited) || shedFilteredCollections[0] || null;
+  const matchesLatestFarmDate =
+    !!latestFarmRecord &&
+    !!latestCreditRecord &&
+    resolveCollectionRecordDate(latestCreditRecord) === latestFarmRecord.recordDate;
 
-  const formatTimer = (h: number, m: number, s: number) => {
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${pad(h)}:${pad(m)}:${pad(s)}`;
-  };
+  const displayedWalletShare = matchesLatestFarmDate
+    ? Number(latestCreditRecord?.cashEarned) || 0
+    : actualShare.finalWalletCreditPkr;
+
+  const shedLabelText =
+    resolvedSheds.length > 0 ? resolvedSheds.join(', ') : isUr ? 'کوئی شیڈ نہیں' : 'No Shed';
 
   return (
     <div className="relative overflow-hidden rounded-3xl border border-[#d4af37]/40 bg-gradient-to-br from-[#0a2618] via-[#0d3420] to-[#051a10] p-6 sm:p-7 shadow-2xl backdrop-blur-md">
@@ -158,35 +128,31 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
             </div>
             <div>
               <h2 className="text-lg sm:text-xl font-extrabold text-[#f4efe6]">
-                {strings.collectDailyEggsBtn}
+                {isUr ? 'خودکار یومیہ 50/50 مضاربہ تقسیم' : 'Automatic Daily Wallet Credit'}
               </h2>
               <p className="text-xs text-[#f3df88]/85 font-medium">
                 {isUr
-                  ? 'حقیقی فارم کارکردگی کے مطابق 50/50 مضاربہ نفع و نقصان شراکت داری (کوئی مقررہ یا گارنٹی شدہ منافع نہیں) | 24 گھنٹے دستی وصولی'
-                  : 'Actual Farm Performance • 50/50 Mudarabah Profit & Loss Sharing (No Guaranteed Fixed Return) | 24-Hour Collection'}
+                  ? 'حقیقی فارم کارکردگی • 50/50 مضاربہ نفع و نقصان شراکت داری • ایڈمن کے یومیہ اندراج پر والٹ میں خودکار کریڈٹ (کوئی انتظار یا ٹائمر نہیں)'
+                  : 'Actual Farm Performance • 50/50 Mudarabah Profit & Loss Sharing • Auto-Credited Directly to Wallet on Admin Daily Farm Entry'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 rounded-xl border border-[#d4af37]/30 bg-[#051a10]/80 px-3 py-1.5 text-xs font-bold text-[#f3df88]">
-            <Scale className="h-4 w-4 text-[#d4af37]" />
+            <Warehouse className="h-4 w-4 text-[#d4af37]" />
             <span>
-              {midCycleHens > 0
-                ? strings.midCycleHensNotice
-                    .replace('{eligible}', String(eligibleHens))
-                    .replace('{midCycle}', String(midCycleHens))
-                : hasFarmRecord && latestFarmRecord
+              {liveActiveHens > 0
                 ? isUr
-                  ? `${liveActiveHens} فعال مرغیاں • فارم ریکارڈ: ${latestFarmRecord.recordDate}`
-                  : `${liveActiveHens} Active Hens • Farm Log: ${latestFarmRecord.recordDate}`
+                  ? `${liveActiveHens} فعال مرغیاں • ${shedLabelText}`
+                  : `${liveActiveHens} Active Hens • ${shedLabelText}`
                 : isUr
-                ? `${liveActiveHens} فعال مرغیاں • 50/50 مضاربہ`
-                : `${liveActiveHens} Active Hens • 50/50 Mudarabah`}
+                ? '0 فعال مرغیاں • 50/50 مضاربہ'
+                : '0 Active Hens • 50/50 Mudarabah'}
             </span>
           </div>
         </div>
 
-        {/* Transparent Actual Farm Performance Summary Strip */}
+        {/* Shed-Specific Actual Farm Performance Summary Strip */}
         {!userLocked && liveActiveHens > 0 && (
           hasFarmRecord && latestFarmRecord ? (
             <div
@@ -197,7 +163,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#d4af37]/15 pb-2">
-                <div className="flex items-center gap-2 font-bold text-[#f3df88]">
+                <div className="flex items-center gap-2 font-bold text-[#f3df88] flex-wrap">
                   {actualShare.farmOutcome === 'loss' ? (
                     <TrendingDown className="h-4 w-4 text-rose-400" />
                   ) : (
@@ -205,8 +171,15 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                   )}
                   <span>
                     {isUr
-                      ? `تازہ ترین حقیقی فارم رپورٹ (${latestFarmRecord.recordDate})`
-                      : `Latest Recorded Farm Performance (${latestFarmRecord.recordDate})`}
+                      ? `آپ کے شیڈ کی تازہ فارم رپورٹ (${latestFarmRecord.recordDate})`
+                      : `Latest Shed Farm Performance (${latestFarmRecord.recordDate})`}
+                  </span>
+                  <span className="rounded-md border border-[#d4af37]/40 bg-[#d4af37]/15 px-2 py-0.5 text-[10px] font-mono font-black text-[#f3df88]">
+                    {latestFarmRecord.shedId === 'ALL'
+                      ? isUr
+                        ? 'تمام شیڈز'
+                        : 'All Active Sheds'
+                      : latestFarmRecord.shedId}
                   </span>
                 </div>
                 <span
@@ -220,8 +193,8 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                 >
                   {actualShare.farmOutcome === 'profit'
                     ? isUr
-                      ? 'خالص منافع • 50/50 تقسیم'
-                      : 'Net Profit • 50/50 Split'
+                      ? 'خالص منافع • خودکار 50/50 تقسیم'
+                      : 'Net Profit • Auto 50/50 Split'
                     : actualShare.farmOutcome === 'loss'
                     ? isUr
                       ? 'خالص نقصان • کوئی مقررہ ادائیگی نہیں'
@@ -254,7 +227,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                 </div>
                 <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/15 p-2">
                   <span className="text-[10px] text-[#f4efe6]/60 block">
-                    {isUr ? 'فارم خالص نفع/نقصان' : 'Farm Net P&L'}
+                    {isUr ? 'شیڈ خالص نفع/نقصان' : 'Shed Net P&L'}
                   </span>
                   <span
                     className={`font-mono font-bold ${
@@ -275,10 +248,10 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                   </span>
                   <span
                     className={`font-mono font-black ${
-                      effectiveNetCash > 0 ? 'text-emerald-300' : 'text-amber-300'
+                      displayedWalletShare > 0 ? 'text-emerald-300' : 'text-amber-300'
                     }`}
                   >
-                    Rs. {effectiveNetCash.toLocaleString()}
+                    Rs. {displayedWalletShare.toLocaleString()}
                   </span>
                 </div>
               </div>
@@ -288,52 +261,11 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
               <Scale className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
               <span>
                 {isUr
-                  ? 'ایڈمن کی جانب سے آج کا حقیقی فارم ریکارڈ (انڈوں کی فروخت، مارکیٹ قیمت اور اخراجات) درج ہونے کا انتظار ہے۔ شرعی 50/50 مضاربہ کے تحت کوئی مقررہ یا گارنٹی شدہ یومیہ رقم نہیں دی جاتی۔'
-                  : "Awaiting Admin's actual daily farm record (eggs sold, market price & real farm expenses). Under 50/50 Shariah Mudarabah, daily distributions strictly reflect actual farm profit/loss with no fixed guaranteed payout."}
+                  ? `آپ کے مختص شیڈ (${shedLabelText}) کے لیے ایڈمن کے یومیہ فارم ریکارڈ کا انتظار ہے۔ جیسے ہی ایڈمن آج کی حقیقی فارم رپورٹ شائع کرے گا، آپ کا 50/50 مضاربہ حصہ خودکار آپ کے والٹ میں جمع ہو جائے گا۔`
+                  : `Awaiting Admin's Daily Farm Entry for your assigned shed (${shedLabelText}). The moment Admin publishes actual egg sales, market price & expenses for your shed, your 50/50 Mudarabah share auto-credits directly to your wallet.`}
               </span>
             </div>
           )
-        )}
-
-        {/* Error Alert (Inline, No window.alert) */}
-        {collectError && (
-          <div className="flex items-start gap-2 rounded-2xl border border-rose-500/50 bg-rose-950/90 p-4 text-xs text-rose-200 shadow-xl animate-in fade-in">
-            <AlertCircle className="h-5 w-5 shrink-0 text-rose-400 mt-0.5" />
-            <span>{collectError}</span>
-          </div>
-        )}
-
-        {/* Success Toast */}
-        {successInfo && (
-          <div className="flex items-start gap-3 rounded-2xl border border-emerald-500/50 bg-emerald-950/90 p-4 text-emerald-200 animate-in fade-in slide-in-from-top-2 shadow-xl">
-            <CheckCircle2 className="h-6 w-6 shrink-0 text-emerald-400 mt-0.5" />
-            <div className="space-y-1.5 flex-1">
-              <p className="text-sm font-bold text-emerald-300">
-                {successInfo.farmOutcome === 'loss' || successInfo.cash === 0
-                  ? isUr
-                    ? `آج کا فارم ریکارڈ (${successInfo.farmRecordDate || ''}) محفوظ ہو گیا — ${successInfo.eggs} انڈے (خالص نقصان/برابر دن، Rs. 0 کریڈٹ)`
-                    : `Daily farm cycle logged (${successInfo.farmRecordDate || ''}) — ${successInfo.eggs} Eggs Share (Rs. 0 wallet credit on Net Loss / Break-Even day).`
-                  : isUr
-                  ? `مبارک ہو! حقیقی فارم کارکردگی (${successInfo.farmRecordDate || ''}) کے مطابق ${successInfo.eggs} انڈوں کا 50/50 مضاربہ منافع (+Rs. ${successInfo.cash.toLocaleString()}) آپ کے والٹ میں شامل کر دیا گیا ہے۔`
-                  : `Success! Based on actual farm performance (${successInfo.farmRecordDate || ''}), your 50/50 Mudarabah share for ${successInfo.eggs} Eggs (+Rs. ${successInfo.cash.toLocaleString()}) has been credited to your wallet.`}
-              </p>
-              {typeof successInfo.farmNetProfitOrLossPkr === 'number' && (
-                <div className="text-[11px] text-emerald-200/80 font-mono">
-                  {isUr ? 'فارم خالص نفع/نقصان:' : 'Farm Net P&L:'}{' '}
-                  {successInfo.farmNetProfitOrLossPkr >= 0 ? '+' : '-'}Rs.{' '}
-                  {Math.abs(successInfo.farmNetProfitOrLossPkr).toLocaleString()}
-                  {typeof successInfo.mudarabahInvestorPoolPkr === 'number' &&
-                    successInfo.mudarabahInvestorPoolPkr > 0 && (
-                      <>
-                        {' '}
-                        • {isUr ? '50% انویسٹر پول:' : '50% Investor Pool:'} Rs.{' '}
-                        {successInfo.mudarabahInvestorPoolPkr.toLocaleString()}
-                      </>
-                    )}
-                </div>
-              )}
-            </div>
-          </div>
         )}
 
         {/* State 0: Banned or Suspended User Lock */}
@@ -354,15 +286,9 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
             </div>
             <p className="text-xs text-rose-200/70">
               {isUr
-                ? 'اکاؤنٹ پر پابندی یا معطلی کے باعث انڈوں کی یومیہ وصولی اور رقم نکلوانا مکمل طور پر بند ہے۔'
-                : 'Due to account suspension or ban, daily egg collection and withdrawals are strictly locked.'}
+                ? 'اکاؤنٹ پر پابندی یا معطلی کے باعث یومیہ خودکار منافع کی تقسیم اور رقم نکلوانا معطل ہے۔'
+                : 'Due to account suspension or ban, daily Mudarabah distributions and withdrawals are strictly locked.'}
             </p>
-            <button
-              disabled
-              className="mt-2 w-full rounded-xl bg-rose-900/40 border border-rose-500/30 py-3 text-xs font-bold text-rose-300/60 cursor-not-allowed opacity-60"
-            >
-              {strings.lockedCollectBtn.replace('{status}', user.status || 'suspended')}
-            </button>
           </div>
         )}
 
@@ -374,6 +300,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
               <span>{strings.noHensYetAlert}</span>
             </div>
             <button
+              type="button"
               onClick={onExplorePackages}
               className="rounded-xl bg-gradient-to-r from-[#d4af37] to-[#b38f20] px-4 py-2 text-xs font-bold text-[#051a10] hover:opacity-90 transition-all cursor-pointer shadow-md shadow-[#d4af37]/20 whitespace-nowrap active:scale-95"
             >
@@ -382,7 +309,7 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
           </div>
         )}
 
-        {/* State 2: Unpaid Medical Fee -> Collection Paused */}
+        {/* State 2: Unpaid Medical Fee -> Auto-Distribution Paused */}
         {!userLocked && liveActiveHens > 0 && hasUnpaidMedical && (
           <div className="rounded-2xl border border-rose-500/50 bg-rose-950/80 p-5 text-center space-y-3 shadow-lg">
             <div className="flex items-center justify-center gap-2 text-rose-300 font-bold text-sm">
@@ -393,11 +320,12 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
             </div>
             <p className="text-xs text-rose-200/80 max-w-md mx-auto">
               {isUr
-                ? 'مرغیوں کی نگہداشت اور علاج کی 200 روپے فیس ادا کرنے کے بعد آپ کا یومیہ انڈوں کا منافع فوری بحال ہو جائے گا۔'
-                : 'Medical treatment must be cleared to protect physical flock health. Pay Rs. 200 medical charges to resume daily egg collection.'}
+                ? 'مرغیوں کی نگہداشت اور علاج کی 200 روپے فیس ادا کرنے کے بعد آپ کا یومیہ خودکار منافع فوری بحال ہو جائے گا۔'
+                : 'Medical treatment must be cleared to protect physical flock health. Pay Rs. 200 medical charges to resume daily Mudarabah distributions.'}
             </p>
             {onPayMedical && (
               <button
+                type="button"
                 onClick={onPayMedical}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-rose-600 via-amber-600 to-[#d4af37] px-6 py-2.5 text-xs font-black text-white hover:brightness-110 active:scale-95 transition-all cursor-pointer shadow-lg shadow-rose-950/40"
               >
@@ -407,84 +335,46 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
           </div>
         )}
 
-        {/* State 3: Has hens, healthy, ready to collect */}
-        {!userLocked && liveActiveHens > 0 && !hasUnpaidMedical && canCollectNow && (
-          <div className="pt-2 space-y-2.5">
-            <button
-              type="button"
-              onClick={handleCollect}
-              disabled={collecting || !hasFarmRecord}
-              className="w-full relative group overflow-hidden rounded-2xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] p-4 sm:p-5 text-[#051a10] shadow-xl shadow-[#d4af37]/30 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer font-black text-base sm:text-lg flex items-center justify-center gap-3 border-2 border-[#fff2b2] disabled:opacity-60 disabled:cursor-not-allowed disabled:active:scale-100"
-            >
-              {collecting ? (
-                <>
-                  <Loader2 className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10] animate-spin" />
-                  <span>
-                    {isUr ? 'مضاربہ حصہ وصول کیا جا رہا ہے...' : 'Collecting Daily Mudarabah Share...'}
+        {/* State 3: Active & Healthy — Automatic Daily Credit Confirmation Strip (No 24h Timer / No Manual Waiting) */}
+        {!userLocked && liveActiveHens > 0 && !hasUnpaidMedical && (
+          <div className="rounded-2xl border border-emerald-500/35 bg-gradient-to-r from-emerald-950/60 via-[#072617] to-[#051a10] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 shadow-lg">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-300">
+                <CheckCircle2 className="h-5 w-5" />
+              </div>
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs sm:text-sm font-extrabold text-emerald-300">
+                    {latestCreditRecord
+                      ? isUr
+                        ? `آخری خودکار والٹ کریڈٹ: +Rs. ${(Number(latestCreditRecord.cashEarned) || 0).toLocaleString()} (${latestCreditRecord.dailyFarmRecordDate || latestCreditRecord.date})`
+                        : `Latest Auto-Credit: +Rs. ${(Number(latestCreditRecord.cashEarned) || 0).toLocaleString()} (${latestCreditRecord.dailyFarmRecordDate || latestCreditRecord.date})`
+                      : isUr
+                      ? 'خودکار والٹ کریڈٹ فعال ہے — دستی وصولی کی ضرورت نہیں'
+                      : 'Automatic Wallet Credit Active — No Manual Collection Needed'}
                   </span>
-                </>
-              ) : !hasFarmRecord ? (
-                <>
-                  <Clock className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10]" />
-                  <span>
-                    {isUr
-                      ? 'روزانہ فارم رپورٹ زیرِ انتظار (50/50 مضاربہ)'
-                      : 'Awaiting Daily Farm Report (50/50 Mudarabah)'}
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[#d4af37]/20 border border-[#d4af37]/40 px-2 py-0.5 text-[10px] font-bold text-[#f3df88]">
+                    <Sparkles className="h-3 w-3" />
+                    <span>{isUr ? 'مسلسل مضاربہ' : 'Ongoing Mudarabah'}</span>
                   </span>
-                </>
-              ) : actualShare.farmOutcome === 'profit' ? (
-                <>
-                  <Egg className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10] group-hover:scale-110 transition-transform" />
-                  <span>
-                    {isUr
-                      ? `آج کا 50/50 حصہ وصول کریں: ${effectiveEggs} انڈے (+Rs. ${effectiveNetCash.toLocaleString()})`
-                      : `Collect Daily Share: ${effectiveEggs} Eggs (+Rs. ${effectiveNetCash.toLocaleString()})`}
-                  </span>
-                  <Sparkles className="h-5 w-5 text-[#051a10] group-hover:rotate-12 transition-transform" />
-                </>
-              ) : (
-                <>
-                  <Egg className="h-6 w-6 sm:h-7 sm:w-7 text-[#051a10]" />
-                  <span>
-                    {isUr
-                      ? `آج کا فارم ریکارڈ درج کریں (${effectiveEggs} انڈے • Rs. 0 — خالص نقصان/برابر دن)`
-                      : `Log Daily Farm Share (${effectiveEggs} Eggs • Rs. 0 — Net Loss / Break-Even)`}
-                  </span>
-                </>
-              )}
-            </button>
-
-            {midCycleHens > 0 && (
-              <p className="text-center text-[11px] text-[#f3df88]/80 font-medium">
-                {strings.midCycleHensNoteFooter}
-              </p>
-            )}
-          </div>
-        )}
-
-        {/* State 4: Has hens, healthy, waiting for 24h cycle from package activation or last collection -> Countdown */}
-        {!userLocked && liveActiveHens > 0 && !hasUnpaidMedical && !canCollectNow && (
-          <div className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/70 p-4 text-center space-y-2">
-            <div className="flex items-center justify-center gap-2 text-xs font-semibold text-[#f3df88]">
-              <Clock className="h-4 w-4 text-[#d4af37]" />
-              <span>{strings.nextCollectionIn}:</span>
+                </div>
+                <p className="text-[11px] text-[#f4efe6]/75 leading-relaxed">
+                  {isUr
+                    ? `جیسے ہی ایڈمن آپ کے شیڈ (${shedLabelText}) کا یومیہ فارم ریکارڈ شائع کرتا ہے، آپ کا 50/50 حصہ فعال سرمائے اور فعال دنوں کے مطابق فوراً والٹ میں شامل ہو جاتا ہے۔`
+                    : `Whenever Admin publishes a Daily Farm Entry for ${shedLabelText}, your 50/50 Mudarabah share (by active capital & active days) is instantly posted to your Wallet Balance and Ledger.`}
+                </p>
+              </div>
             </div>
-            <div className="text-2xl sm:text-3xl font-mono font-black tracking-wider text-[#d4af37] drop-shadow-md min-h-[36px] flex items-center justify-center tabular-nums">
-              {formatTimer(
-                eligibility.remainingHours,
-                eligibility.remainingMinutes,
-                eligibility.remainingSeconds
-              )}
-            </div>
-            <p className="text-xs text-[#f4efe6]/60">
-              {isUr
-                ? 'قاعدہ: ہر 24 گھنٹے بعد حقیقی فارم ریکارڈ کے مطابق 50/50 مضاربہ حصہ وصول کرنے کا بٹن خود بخود فعال ہو جائے گا۔'
-                : 'Rule: Collection unlocks every 24 hours and distributes strictly from actual recorded farm performance under 50/50 Mudarabah.'}
-            </p>
-            {midCycleHens > 0 && (
-              <p className="text-[11px] text-[#f3df88]/80 font-medium pt-1 border-t border-[#d4af37]/20">
-                {strings.midCycleHensNoteFooter}
-              </p>
+
+            {onViewLedger && (
+              <button
+                type="button"
+                onClick={onViewLedger}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-4 py-2.5 text-xs font-black text-[#051a10] hover:brightness-105 active:scale-95 transition-all cursor-pointer shadow-md shadow-[#d4af37]/25 whitespace-nowrap shrink-0"
+              >
+                <Wallet className="h-4 w-4" />
+                <span>{isUr ? 'شفافیت لیجر دیکھیں' : 'View Wallet & Ledger'}</span>
+              </button>
             )}
           </div>
         )}

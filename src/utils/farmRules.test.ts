@@ -61,7 +61,7 @@ test('accumulateHens adds new package hens to existing hens and never overwrites
   assert.equal(accumulateHens(8, 5), 13);
 });
 
-test('calculateActiveHens sums hens from active packages within 90 days', () => {
+test('calculateActiveHens sums hens from all active ongoing Mudarabah packages (no 90-day expiry)', () => {
   const now = new Date('2026-10-31T05:00:00Z');
   const packages: PurchasedPackage[] = [
     {
@@ -93,14 +93,24 @@ test('calculateActiveHens sums hens from active packages within 90 days', () => 
       purchasePrice: 1800,
       purchasedAt: '2026-01-01T00:00:00Z',
       approvedAt: '2026-01-01T00:00:00Z',
-      expiresAt: '2026-04-01T00:00:00Z', // Expired > 90 days
+      expiresAt: '2026-04-01T00:00:00Z', // Legacy >90 days old, STILL ACTIVE under ongoing Mudarabah!
       tid: 'TID789',
       active: true,
+    },
+    {
+      id: 'p4',
+      packageId: 'pkg-1',
+      hens: 3,
+      purchasePrice: 3000,
+      purchasedAt: '2026-05-01T00:00:00Z',
+      approvedAt: '2026-05-01T00:00:00Z',
+      tid: 'TID-CLOSED',
+      active: false, // Explicitly settled/closed -> excluded
     },
   ];
 
   const totalHens = calculateActiveHens(packages, now);
-  assert.equal(totalHens, 6); // 1 + 5 = 6 (expired 2 excluded)
+  assert.equal(totalHens, 8); // 1 + 5 + 2 = 8 (ongoing Mudarabah keeps legacy >90d active; only active:false excluded)
 });
 
 test('checkCollectionEligibility enforces 24-hour collection interval and Rs. 30 per egg rate', () => {
@@ -582,38 +592,36 @@ test('calculateCatchUpCycles enforces strictly single 24h cycle and never bulk-c
   assert.equal(res1.missedDays, 1);
 });
 
-test('90-Day Package Expiry: isPackageActive enforces strict 90-day window from purchase/approval', () => {
+test('Ongoing Mudarabah (No 90-Day Limit): isPackageActive stays active past 90 days unless explicitly closed', () => {
   const purchaseDate = new Date('2026-08-01T00:00:00Z');
   const day89 = new Date('2026-10-29T23:59:59Z'); // 89 days later
   const day90Start = new Date('2026-10-30T00:00:00Z'); // 90 days later
-  const day91 = new Date('2026-10-31T00:00:00Z'); // 91 days later
+  const day180 = new Date('2027-01-28T00:00:00Z'); // 180 days later
 
   const pkg: PurchasedPackage = {
-    id: 'pkg-90',
+    id: 'pkg-ongoing',
     packageId: 'pkg-3',
     hens: 5,
     purchasePrice: 4000,
     purchasedAt: purchaseDate.toISOString(),
     approvedAt: purchaseDate.toISOString(),
-    expiresAt: new Date(purchaseDate.getTime() + 90 * 86400000).toISOString(),
+    expiresAt: new Date(purchaseDate.getTime() + 90 * 86400000).toISOString(), // Legacy field ignored
     tid: 'TID90',
     active: true,
   };
 
-  // Active on day 89
+  // Ongoing Mudarabah: remains active on day 89, day 90, and day 180!
   assert.equal(isPackageActive(pkg, day89), true);
+  assert.equal(isPackageActive(pkg, day90Start), true);
+  assert.equal(isPackageActive(pkg, day180), true);
 
-  // Expired at or after 90 days
-  assert.equal(isPackageActive(pkg, day90Start), false);
-  assert.equal(isPackageActive(pkg, day91), false);
-
-  // Manually deactivated package is not active
+  // Only explicitly closed/deactivated package is inactive
   assert.equal(isPackageActive({ ...pkg, active: false }, day89), false);
 });
 
-test('90-Day Package Expiry: getPackageExpiryDetails returns accurate countdown, dates, and status', () => {
+test('Ongoing Mudarabah: getPackageExpiryDetails tracks ongoing elapsed days with no 90-day expiry', () => {
   const purchaseDate = new Date('2026-08-01T00:00:00Z');
-  const nowDay30 = new Date('2026-08-31T00:00:00Z'); // 30 days into 90-day period
+  const nowDay30 = new Date('2026-08-31T00:00:00Z');
 
   const pkg: PurchasedPackage = {
     id: 'pkg-det',
@@ -622,7 +630,6 @@ test('90-Day Package Expiry: getPackageExpiryDetails returns accurate countdown,
     purchasePrice: 1800,
     purchasedAt: purchaseDate.toISOString(),
     approvedAt: purchaseDate.toISOString(),
-    expiresAt: new Date(purchaseDate.getTime() + 90 * 86400000).toISOString(),
     tid: 'TID-DET',
     active: true,
   };
@@ -630,21 +637,19 @@ test('90-Day Package Expiry: getPackageExpiryDetails returns accurate countdown,
   const detailsActive = getPackageExpiryDetails(pkg, nowDay30);
   assert.equal(detailsActive.isExpired, false);
   assert.equal(detailsActive.daysElapsed, 30);
-  assert.equal(detailsActive.daysRemaining, 60);
-  assert.equal(detailsActive.percentElapsed, 33); // 30/90 = 33%
   assert.equal(detailsActive.statusText, 'Active');
 
-  // After 90 days (day 95)
+  // Past 90 days (day 95) is STILL Active with 95 elapsed days
   const nowDay95 = new Date('2026-11-04T00:00:00Z');
-  const detailsExpired = getPackageExpiryDetails(pkg, nowDay95);
-  assert.equal(detailsExpired.isExpired, true);
-  assert.equal(detailsExpired.daysRemaining, 0);
-  assert.equal(detailsExpired.statusText, 'Expired');
+  const detailsOngoing = getPackageExpiryDetails(pkg, nowDay95);
+  assert.equal(detailsOngoing.isExpired, false);
+  assert.equal(detailsOngoing.daysElapsed, 95);
+  assert.equal(detailsOngoing.statusText, 'Active');
 });
 
-test('90-Day Package Expiry: syncUserPackagesExpiry deactivates expired packages, stops daily income, and preserves wallet balance', () => {
+test('Ongoing Mudarabah: syncUserPackagesExpiry never expires packages after 90 days and preserves wallet & hens', () => {
   const purchaseDate = new Date('2026-07-01T00:00:00Z'); // Over 90 days ago
-  const recentPurchase = new Date('2026-10-15T00:00:00Z'); // Recent (< 90 days)
+  const recentPurchase = new Date('2026-10-15T00:00:00Z');
   const evalDate = new Date('2026-11-01T00:00:00Z');
 
   const user: UserAccount = {
@@ -688,28 +693,20 @@ test('90-Day Package Expiry: syncUserPackagesExpiry deactivates expired packages
 
   const syncResult = syncUserPackagesExpiry(user, evalDate);
 
-  // 1. Detected expired package
-  assert.equal(syncResult.hasExpiredChanges, true);
-  assert.equal(syncResult.expiredPackages.length, 1);
-  assert.equal(syncResult.expiredPackages[0].id, 'pkg-old');
-  assert.equal(syncResult.activePackages.length, 1);
-  assert.equal(syncResult.activePackages[0].id, 'pkg-new');
+  // 1. Both packages remain active under ongoing Mudarabah (zero auto-expiry)
+  assert.equal(syncResult.expiredPackages.length, 0);
+  assert.equal(syncResult.activePackages.length, 2);
 
-  // 2. Active hens adjusted to strictly active packages (2 hens instead of 7)
-  assert.equal(syncResult.updatedUser.activeHens, 2);
+  // 2. All 7 active hens and full wallet balance strictly preserved
+  assert.equal(syncResult.updatedUser.activeHens, 7);
+  assert.equal(syncResult.updatedUser.walletBalance, 7004);
 
-  // 3. User packages updated with active=false on expired package
+  // 3. Old package (>90 days) stays active under ongoing Mudarabah
   const oldPkgInUser = syncResult.updatedUser.packages?.find((p) => p.id === 'pkg-old');
-  assert.equal(oldPkgInUser?.active, false);
+  assert.equal(oldPkgInUser?.active, true);
 
   // 4. PRESERVATION: Wallet balance is 100% untouched and safe (Rs. 7004)
   assert.equal(syncResult.updatedUser.walletBalance, 7004);
-
-  // 5. Daily Income stops for expired package:
-  // Before expiry: 7 hens * 30 = Rs. 210
-  // After expiry: only 2 hens * 30 = Rs. 60
-  const dailyIncome = syncResult.updatedUser.activeHens * 30;
-  assert.equal(dailyIncome, 60);
 });
 
 test('Strict Payment Method Filtering: only explicitly active accounts are returned and zero fallbacks exist', () => {
@@ -1023,15 +1020,14 @@ test('Part 1 Multi-Shed Isolation: user with hens in Shed-101 and Shed-102 recei
         shedId: 'Shed-102',
       },
       {
-        id: 'p-expired',
+        id: 'p-closed',
         packageId: 'pkg-1',
         hens: 50,
         purchasePrice: 40000,
         purchasedAt: '2026-01-01T00:00:00Z',
         approvedAt: '2026-01-01T00:00:00Z',
-        expiresAt: '2026-04-01T00:00:00Z', // Expired > 90 days -> excluded!
         tid: 'T-OLD',
-        active: true,
+        active: false, // Explicitly closed -> excluded!
         shedId: 'Shed-103',
       },
     ],

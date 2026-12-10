@@ -26,6 +26,7 @@ import {
   Unsubscribe,
   runTransaction,
   writeBatch,
+  increment,
 } from 'firebase/firestore';
 import {
   UserAccount,
@@ -42,7 +43,6 @@ import {
   PaymentMethodType,
   PaymentSettings,
   FarmBanner,
-  FarmGalleryItem,
   FarmProfileSettings,
   MudarabahPeriodInput,
   MudarabahPeriodRecord,
@@ -51,14 +51,20 @@ import {
   PayoutAccountLock,
   DailyFarmRecordInput,
   DailyFarmRecord,
+  AdminNotification,
 } from '../types/farm';
+import {
+  AppConfigVersionDoc,
+  DEFAULT_APP_CONFIG_VERSION,
+  buildNextAppConfigVersion,
+  normalizeAppConfigVersion,
+} from '../utils/smartConfigCache';
 import {
   PACKAGE_VALIDITY_DAYS,
   EGG_PRICE_PKR,
   isAdminEmail,
   OFFICIAL_INFO,
   DEFAULT_BANNERS,
-  DEFAULT_GALLERY_ITEMS,
   DEFAULT_FARM_PROFILE,
   calculateReferralCommission,
   deductWithdrawalBalance,
@@ -119,7 +125,16 @@ import {
   CAPITAL_EXIT_NOTICE_MONTHS,
   calculateDailyFarmRecordFinancials,
   calculateUserDailyCollectionFromFarmRecord,
+  calculateDailyAutoDistributions,
+  validateDailyFarmEntryTarget,
+  resolveCollectionRecordDate,
+  getUserAssignedShedIds,
 } from '../utils/mudarabahRules';
+import {
+  buildAdminAlertFromCapitalExitSubmission,
+  buildAdminAlertFromCapitalExitCancellation,
+  buildAdminAlertFromWithdrawalSubmission,
+} from '../utils/adminAlertRules';
 
 // --------------------------------------------------------------------------------------
 // FIREBASE CONFIG PLACEHOLDER (PASTE YOUR KEYS HERE IF USING YOUR OWN PROJECT)
@@ -718,7 +733,7 @@ export async function cloudAddPaymentMethod(
   method: Omit<PaymentAccount, 'id' | 'createdAt'>
 ): Promise<PaymentAccount> {
   const pmRef = collection(db, 'paymentMethods');
-  const snap = await getDocs(pmRef);
+  const snap = await getDocs(query(pmRef, limit(25)));
   const accountDocs = snap.docs.filter((d) => d.id !== 'settings' && d.id !== 'customGreeting');
   if (accountDocs.length >= 10) {
     throw new Error('Maximum limit of 10 active payment accounts reached. Please edit or delete an existing method.');
@@ -742,6 +757,7 @@ export async function cloudAddPaymentMethod(
   };
 
   await setDoc(doc(db, 'paymentMethods', id), newAccount);
+  await cloudBumpAppConfigVersion({ updatedSection: 'payment_methods' }).catch(() => {});
   return newAccount;
 }
 
@@ -772,11 +788,13 @@ export async function cloudUpdatePaymentMethod(
     cleanUpdates.status = enabledFlag ? 'active' : 'disabled';
   }
   await updateDoc(ref, cleanUpdates);
+  await cloudBumpAppConfigVersion({ updatedSection: 'payment_methods' }).catch(() => {});
 }
 
 export async function cloudDeletePaymentMethod(id: string): Promise<void> {
   const ref = doc(db, 'paymentMethods', id);
   await deleteDoc(ref);
+  await cloudBumpAppConfigVersion({ updatedSection: 'payment_methods' }).catch(() => {});
 }
 
 export function subscribeToPaymentSettings(callback: (settings: PaymentSettings) => void): Unsubscribe {
@@ -806,6 +824,7 @@ export function subscribeToPaymentSettings(callback: (settings: PaymentSettings)
 export async function cloudUpdatePaymentSettings(updates: Partial<PaymentSettings>): Promise<void> {
   const settingsRef = doc(db, 'paymentSettings', 'global');
   await setDoc(settingsRef, { ...updates, updatedAt: new Date().toISOString() }, { merge: true });
+  await cloudBumpAppConfigVersion({ updatedSection: 'payment_settings' }).catch(() => {});
 }
 
 export function subscribeToFarmProfile(callback: (profile: FarmProfileSettings) => void): Unsubscribe {
@@ -848,6 +867,7 @@ export async function cloudSaveFarmProfile(profile: FarmProfileSettings): Promis
   const profileDocRef = doc(db, 'settings', 'farm_profile');
   const sanitized = JSON.parse(JSON.stringify(profile));
   await setDoc(profileDocRef, sanitized, { merge: true });
+  await cloudBumpAppConfigVersion({ updatedSection: 'farm_profile' }).catch(() => {});
   try {
     localStorage.setItem('adminFarmName', profile.farmName);
     localStorage.setItem('adminBio', profile.farmBio);
@@ -1088,9 +1108,6 @@ export async function cloudApproveOrder(
 
     const now = new Date();
     const nowIso = now.toISOString();
-    const expiresAt = new Date(
-      now.getTime() + PACKAGE_VALIDITY_DAYS * 24 * 60 * 60 * 1000
-    ).toISOString();
 
     assignedShedId = assignAvailableShed(currentSheds, currentOrder.hensCount);
 
@@ -1109,7 +1126,6 @@ export async function cloudApproveOrder(
       purchasedAt: currentOrder.submittedAt,
       approvedAt: nowIso,
       activatedAt: nowIso,
-      expiresAt,
       tid: currentOrder.tid,
       active: true,
       shedId: assignedShedId,
@@ -1182,7 +1198,7 @@ export async function cloudApproveOrder(
         );
         const commissionAmount = calculateReferralCommission(currentOrder.amount, commissionRate);
 
-        const refsSnap = await getDocs(query(usersRef, where('referredBy', '==', cleanRefCode)));
+        const refsSnap = await getDocs(query(usersRef, where('referredBy', '==', cleanRefCode), limit(150)));
         const allReferrals: UserAccount[] = [];
         refsSnap.forEach((d) => {
           allReferrals.push(d.data() as UserAccount);
@@ -1253,7 +1269,7 @@ export async function cloudClaimReferralMilestone(
   const userInitial = userSnapInitial.data() as UserAccount;
 
   const usersRef = collection(db, 'users');
-  const refsQuery = query(usersRef, where('referredBy', '==', userInitial.referralCode));
+  const refsQuery = query(usersRef, where('referredBy', '==', userInitial.referralCode), limit(150));
   const refsSnap = await getDocs(refsQuery);
   const allReferrals: UserAccount[] = [];
   refsSnap.forEach((d) => allReferrals.push(d.data() as UserAccount));
@@ -1457,6 +1473,17 @@ export async function cloudRequestWithdrawal(
     };
 
     transaction.set(wRef, withdrawal);
+
+    // Persist real-time Admin Alert for new withdrawal request
+    const adminAlert = buildAdminAlertFromWithdrawalSubmission(
+      withdrawal,
+      userData,
+      new Date(nowStr)
+    );
+    transaction.set(
+      doc(db, 'adminAlerts', adminAlert.id),
+      sanitizeFirestorePayload(adminAlert)
+    );
 
     createdWithdrawal = withdrawal;
     finalUpdatedUser = {
@@ -1726,7 +1753,11 @@ export async function cloudGetCollections(userId: string, limitCount = 60): Prom
   const snap = await getDocs(q);
   const records: EggCollectionRecord[] = [];
   snap.forEach((d) => records.push(d.data() as EggCollectionRecord));
-  records.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  records.sort((a, b) => {
+    const dateDiff = resolveCollectionRecordDate(b).localeCompare(resolveCollectionRecordDate(a));
+    if (dateDiff !== 0) return dateDiff;
+    return new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime();
+  });
   return records;
 }
 
@@ -1869,7 +1900,7 @@ export function subscribeToUserAlerts(userId: string, callback: (alerts: UserAle
 export async function cloudMarkAlertsAsRead(userId: string, alertIds?: string[]): Promise<void> {
   try {
     const alertsRef = collection(db, 'alerts');
-    const q = query(alertsRef, where('userId', '==', userId));
+    const q = query(alertsRef, where('userId', '==', userId), limit(60));
     const snap = await getDocs(q);
     const batch = writeBatch(db);
     let count = 0;
@@ -2479,6 +2510,7 @@ export async function cloudSaveBanners(banners: FarmBanner[]): Promise<void> {
     banners,
     updatedAt: new Date().toISOString(),
   }, { merge: true });
+  await cloudBumpAppConfigVersion({ updatedSection: 'banners' }).catch(() => {});
 }
 
 export async function cloudUpdateBanner(banner: FarmBanner): Promise<void> {
@@ -2500,104 +2532,7 @@ export async function cloudUpdateBanner(banner: FarmBanner): Promise<void> {
     banners: updatedList,
     updatedAt: new Date().toISOString(),
   }, { merge: true });
-}
-
-/**
- * Realtime listener for Farm Gallery Photos & Videos
- */
-export function subscribeToGallery(callback: (items: FarmGalleryItem[]) => void): Unsubscribe {
-  const galleryDocRef = doc(db, 'settings', 'farm_gallery');
-  return onSnapshot(
-    galleryDocRef,
-    (snap) => {
-      if (snap.exists() && snap.data()?.items && Array.isArray(snap.data().items)) {
-        const rawItems = snap.data().items as FarmGalleryItem[];
-        const cleaned = rawItems.map((item) => ({
-          ...item,
-          location: item.location
-            ? item.location.replace(/,?\s*Sargodha,?\s*(Punjab)?/gi, '').replace(/\(\s*\)/g, '').trim() || 'Pak Hen Farm (Facility)'
-            : 'Pak Hen Farm (Facility)',
-        }));
-        callback(cleaned);
-      } else {
-        callback(DEFAULT_GALLERY_ITEMS);
-      }
-    },
-    (err) => {
-      console.warn('Gallery listener error, using defaults:', err);
-      callback(DEFAULT_GALLERY_ITEMS);
-    }
-  );
-}
-
-function sanitizeGalleryItems(items: FarmGalleryItem[]): FarmGalleryItem[] {
-  return JSON.parse(JSON.stringify(items));
-}
-
-export async function cloudSaveGallery(items: FarmGalleryItem[]): Promise<void> {
-  const galleryDocRef = doc(db, 'settings', 'farm_gallery');
-  await setDoc(galleryDocRef, {
-    items: sanitizeGalleryItems(items),
-    updatedAt: new Date().toISOString(),
-  }, { merge: true });
-}
-
-export async function cloudAddGalleryItem(item: FarmGalleryItem): Promise<void> {
-  const galleryDocRef = doc(db, 'settings', 'farm_gallery');
-  const snap = await getDoc(galleryDocRef);
-  let currentList = DEFAULT_GALLERY_ITEMS;
-  if (snap.exists() && snap.data()?.items && Array.isArray(snap.data().items)) {
-    currentList = snap.data().items as FarmGalleryItem[];
-  }
-  const updatedList = [item, ...currentList];
-  await setDoc(galleryDocRef, {
-    items: sanitizeGalleryItems(updatedList),
-    updatedAt: new Date().toISOString(),
-  }, { merge: true });
-}
-
-export async function cloudDeleteGalleryItem(id: string): Promise<void> {
-  const galleryDocRef = doc(db, 'settings', 'farm_gallery');
-  const snap = await getDoc(galleryDocRef);
-  let currentList = DEFAULT_GALLERY_ITEMS;
-  if (snap.exists() && snap.data()?.items && Array.isArray(snap.data().items)) {
-    currentList = snap.data().items as FarmGalleryItem[];
-  }
-  const updatedList = currentList.filter((item) => item.id !== id);
-  await setDoc(galleryDocRef, {
-    items: sanitizeGalleryItems(updatedList),
-    updatedAt: new Date().toISOString(),
-  }, { merge: true });
-}
-
-export async function cloudToggleGalleryItemActive(id: string, active: boolean): Promise<void> {
-  const galleryDocRef = doc(db, 'settings', 'farm_gallery');
-  const snap = await getDoc(galleryDocRef);
-  let currentList = DEFAULT_GALLERY_ITEMS;
-  if (snap.exists() && snap.data()?.items && Array.isArray(snap.data().items)) {
-    currentList = snap.data().items as FarmGalleryItem[];
-  }
-  const updatedList = currentList.map((item) => (item.id === id ? { ...item, active, isActive: active } : item));
-  await setDoc(galleryDocRef, {
-    items: sanitizeGalleryItems(updatedList),
-    updatedAt: new Date().toISOString(),
-  }, { merge: true });
-}
-
-export async function cloudLikeGalleryItem(id: string): Promise<void> {
-  const galleryDocRef = doc(db, 'settings', 'farm_gallery');
-  const snap = await getDoc(galleryDocRef);
-  let currentList = DEFAULT_GALLERY_ITEMS;
-  if (snap.exists() && snap.data()?.items && Array.isArray(snap.data().items)) {
-    currentList = snap.data().items as FarmGalleryItem[];
-  }
-  const updatedList = currentList.map((item) =>
-    item.id === id ? { ...item, likesCount: (item.likesCount || 0) + 1 } : item
-  );
-  await setDoc(galleryDocRef, {
-    items: sanitizeGalleryItems(updatedList),
-    updatedAt: new Date().toISOString(),
-  }, { merge: true });
+  await cloudBumpAppConfigVersion({ updatedSection: 'banners' }).catch(() => {});
 }
 
 // ======================================================================================
@@ -2696,20 +2631,6 @@ export async function cloudGetBanners(): Promise<FarmBanner[]> {
     return snap.data().banners as FarmBanner[];
   }
   return DEFAULT_BANNERS;
-}
-
-export async function cloudGetGallery(): Promise<FarmGalleryItem[]> {
-  const snap = await getDoc(doc(db, 'settings', 'farm_gallery'));
-  if (snap.exists() && Array.isArray(snap.data()?.items)) {
-    const rawItems = snap.data().items as FarmGalleryItem[];
-    return rawItems.map((item) => ({
-      ...item,
-      location: item.location
-        ? item.location.replace(/,?\s*Sargodha,?\s*(Punjab)?/gi, '').replace(/\(\s*\)/g, '').trim() || 'Pak Hen Farm (Facility)'
-        : 'Pak Hen Farm (Facility)',
-    }));
-  }
-  return DEFAULT_GALLERY_ITEMS;
 }
 
 export async function cloudGetUserAlerts(userId: string, limitCount = 50): Promise<UserAlert[]> {
@@ -3200,11 +3121,17 @@ export async function cloudRequestCapitalExit(
       tx.set(lockRef, sanitizeFirestorePayload(lockPayload));
     }
 
+    const userShedIds = getUserAssignedShedIds(userData, now);
+    const activeHensAtReq = calculateActiveHens(userData.packages || [], now) || Math.max(0, Number(userData.activeHens) || 0);
+
     const exitRequest: CapitalExitRequest = {
       id: reqId,
       userId: user.id,
       userName: userData.fullName || user.fullName,
       userEmail: userData.email || user.email,
+      userPhone: userData.phone || user.phone || cleanNum,
+      userShedIds,
+      userActiveHens: activeHensAtReq,
       requestedCapitalPkr: Math.round(details.requestedCapitalPkr),
       activeCapitalAtRequestPkr: activePrincipalCapitalPkr,
       noticeMonths: CAPITAL_EXIT_NOTICE_MONTHS,
@@ -3221,6 +3148,10 @@ export async function cloudRequestCapitalExit(
     };
 
     tx.set(reqRef, sanitizeFirestorePayload(exitRequest));
+
+    // Persist real-time Admin Alert for new 2-Month Capital Exit Notice
+    const adminAlert = buildAdminAlertFromCapitalExitSubmission(exitRequest, userData, now);
+    tx.set(doc(db, 'adminAlerts', adminAlert.id), sanitizeFirestorePayload(adminAlert));
 
     createdRequest = exitRequest;
     updatedUser = {
@@ -3262,6 +3193,15 @@ export async function cloudCancelCapitalExit(
       cancelledAt: nowIso,
       adminNote: reason?.trim() || req.adminNote || `Cancelled by ${actorUser.role}`,
     });
+
+    // Persist real-time Admin Alert for Capital Exit Notice cancellation
+    const cancelAlert = buildAdminAlertFromCapitalExitCancellation(
+      req,
+      actorUser,
+      reason,
+      nowIso
+    );
+    tx.set(doc(db, 'adminAlerts', cancelAlert.id), sanitizeFirestorePayload(cancelAlert));
   });
 }
 
@@ -3484,24 +3424,42 @@ export async function cloudGetDailyFarmRecords(limitCount = 45): Promise<DailyFa
   const ref = collection(db, 'dailyFarmRecords');
   let snap;
   try {
-    snap = await getDocs(query(ref, orderBy('recordedAt', 'desc'), limit(limitCount + 1)));
+    snap = await getDocs(query(ref, orderBy('recordedAt', 'desc'), limit(limitCount + 15)));
   } catch {
-    snap = await getDocs(query(ref, limit(limitCount + 1)));
+    snap = await getDocs(query(ref, limit(limitCount + 15)));
   }
   const list: DailyFarmRecord[] = [];
   snap.forEach((d) => {
-    if (d.id === 'latest') return;
-    list.push(d.data() as DailyFarmRecord);
+    if (d.id === 'latest' || d.id.startsWith('latest_') || d.id.startsWith('autoCreditLock_')) {
+      return;
+    }
+    const data = d.data() as DailyFarmRecord;
+    if (data && data.id) {
+      list.push({
+        ...data,
+        shedId: data.shedId || 'ALL',
+      });
+    }
   });
-  list.sort((a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime());
+  list.sort((a, b) => {
+    const dateDiff = String(b.recordDate || '').localeCompare(String(a.recordDate || ''));
+    if (dateDiff !== 0) return dateDiff;
+    return new Date(b.recordedAt || 0).getTime() - new Date(a.recordedAt || 0).getTime();
+  });
   return list.slice(0, limitCount);
 }
 
 /**
- * Records an actual daily or periodic farm performance entry from Admin Portal.
- * Saves both an immutable historical log doc and updates the fast `dailyFarmRecords/latest`
- * pointer used by the User Dashboard and Collect Daily Eggs transaction.
- * Strictly preserves all existing user balances, active hens, and transaction history.
+ * Records an actual daily or periodic farm performance entry from Admin Portal AND
+ * automatically calculates & credits every eligible investor's 50/50 Mudarabah share
+ * directly to their Wallet Balance with a transparent ledger/transaction entry.
+ *
+ * Strict Guarantees:
+ * - Mandatory Shed selection (Shed-101 to Shed-105) + any valid past or current YYYY-MM-DD date (backdated catch-up supported; future dates blocked).
+ * - Idempotent lock per (recordDate + shedId + periodType) prevents duplicate credits on double-click/slow internet.
+ * - Uses ONLY additive `increment(...)` on `walletBalance` — NEVER resets, overwrites, or reduces any existing balance, hens, or history.
+ * - Filters eligible investors strictly by the target shed AND strictly active on that selected recordDate (no retroactive profit before package purchase).
+ * - Preserves newer `latest` / `latest_<shed>` pointers when submitting older backdated catch-up dates.
  */
 export async function cloudSaveDailyFarmRecord(
   adminUser: UserAccount,
@@ -3510,55 +3468,208 @@ export async function cloudSaveDailyFarmRecord(
   if (adminUser.role !== 'admin') {
     throw new Error('Only Admin can record daily/periodic farm figures.');
   }
-  if (!input.recordDate?.trim()) {
-    throw new Error('Please select a record date.');
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const todayStr = nowIso.slice(0, 10);
+
+  const targetCheck = validateDailyFarmEntryTarget(input.shedId, input.recordDate, todayStr);
+  if (!targetCheck.valid || !targetCheck.shedId || !targetCheck.recordDate) {
+    throw new Error(targetCheck.errorEn || 'Please select a valid Shed (Shed 101 to Shed 105) and date.');
   }
+
   if ((Number(input.aliveHensCount) || 0) <= 0) {
     throw new Error('Alive hens count must be greater than 0.');
   }
 
   const calc = calculateDailyFarmRecordFinancials(input);
-  const nowIso = new Date().toISOString();
-  const cleanDate = input.recordDate.trim().slice(0, 10);
+  const cleanDate = targetCheck.recordDate;
+  const targetShedId = targetCheck.shedId;
+  const shedSlug = targetShedId.replace(/[^A-Za-z0-9_-]/g, '');
+  const periodType: 'daily' | 'periodic' = input.periodType === 'periodic' ? 'periodic' : 'daily';
+
   const recordId =
-    `DFR-${cleanDate}-` + Date.now().toString(36).toUpperCase().slice(-5);
+    `DFR-${cleanDate}-${shedSlug}-` + Date.now().toString(36).toUpperCase().slice(-5);
 
-  const record: DailyFarmRecord = {
-    id: recordId,
-    recordDate: cleanDate,
-    periodType: input.periodType === 'periodic' ? 'periodic' : 'daily',
-    periodLabel: input.periodLabel?.trim() || `${cleanDate} (${input.periodType === 'periodic' ? 'Periodic' : 'Daily'} Farm Record)`,
-    aliveHensCount: calc.aliveHensCount,
-    naturalMortalityCount: calc.naturalMortalityCount,
-    eggsProduced: calc.eggsProduced,
-    eggsSold: calc.eggsSold,
-    eggMarketPricePkr: calc.eggMarketPricePkr,
-    otherFarmIncomePkr: calc.otherFarmIncomePkr,
-    eggSalesRevenuePkr: calc.eggSalesRevenuePkr,
-    grossRevenuePkr: calc.grossRevenuePkr,
-    feedCostPkr: calc.feedCostPkr,
-    medicineVaccineCostPkr: calc.medicineVaccineCostPkr,
-    staffSalariesPkr: calc.staffSalariesPkr,
-    otherFarmExpensesPkr: calc.otherFarmExpensesPkr,
-    totalExpensesPkr: calc.totalExpensesPkr,
-    netProfitOrLossPkr: calc.netProfitOrLossPkr,
-    outcome: calc.outcome,
-    mudaribSharePkr: calc.mudaribSharePkr,
-    investorPoolSharePkr: calc.investorPoolSharePkr,
-    investorProfitPerAliveHenPkr: calc.investorProfitPerAliveHenPkr,
-    eggsProducedPerAliveHen: calc.eggsProducedPerAliveHen,
-    notes: input.notes?.trim() || undefined,
-    recordedAt: nowIso,
-    recordedBy: adminUser.email || adminUser.fullName,
-  };
+  // Idempotency lock: prevent duplicate daily auto-credit for the same shed & date
+  const lockKey =
+    periodType === 'daily'
+      ? `autoCreditLock_${cleanDate}_${shedSlug}`
+      : `autoCreditLock_${cleanDate}_${shedSlug}_periodic_${Date.now().toString(36)}`;
+  const lockRef = doc(db, 'dailyFarmRecords', lockKey);
 
-  const payload = sanitizeFirestorePayload(record);
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'dailyFarmRecords', recordId), payload);
-  batch.set(doc(db, 'dailyFarmRecords', 'latest'), payload);
-  await batch.commit();
+  await runTransaction(db, async (tx) => {
+    const existingLock = await tx.get(lockRef);
+    if (existingLock.exists()) {
+      throw new Error(
+        `A daily farm entry for ${targetShedId} on ${cleanDate} has already been published and auto-credited to wallets. Duplicate credits are prevented.`
+      );
+    }
+    tx.set(lockRef, {
+      id: lockKey,
+      recordId,
+      recordDate: cleanDate,
+      shedId: targetShedId,
+      periodType,
+      lockedAt: nowIso,
+      lockedBy: adminUser.email || adminUser.fullName,
+    });
+  });
 
-  return record;
+  try {
+    // 1. Fetch all users once to compute exact shed-specific 50/50 Mudarabah auto-credits
+    const usersSnap = await getDocs(collection(db, 'users'));
+    const allUsers: UserAccount[] = [];
+    usersSnap.forEach((uDoc) => {
+      allUsers.push(uDoc.data() as UserAccount);
+    });
+
+    const draftRecord: DailyFarmRecord = {
+      id: recordId,
+      shedId: targetShedId,
+      recordDate: cleanDate,
+      periodType,
+      periodLabel:
+        input.periodLabel?.trim() ||
+        `${cleanDate} • ${targetShedId} (${periodType === 'periodic' ? 'Periodic' : 'Daily'} Farm Record)`,
+      aliveHensCount: calc.aliveHensCount,
+      naturalMortalityCount: calc.naturalMortalityCount,
+      eggsProduced: calc.eggsProduced,
+      eggsSold: calc.eggsSold,
+      eggMarketPricePkr: calc.eggMarketPricePkr,
+      otherFarmIncomePkr: calc.otherFarmIncomePkr,
+      eggSalesRevenuePkr: calc.eggSalesRevenuePkr,
+      grossRevenuePkr: calc.grossRevenuePkr,
+      feedCostPkr: calc.feedCostPkr,
+      medicineVaccineCostPkr: calc.medicineVaccineCostPkr,
+      staffSalariesPkr: calc.staffSalariesPkr,
+      otherFarmExpensesPkr: calc.otherFarmExpensesPkr,
+      totalExpensesPkr: calc.totalExpensesPkr,
+      netProfitOrLossPkr: calc.netProfitOrLossPkr,
+      outcome: calc.outcome,
+      mudaribSharePkr: calc.mudaribSharePkr,
+      investorPoolSharePkr: calc.investorPoolSharePkr,
+      investorProfitPerAliveHenPkr: calc.investorProfitPerAliveHenPkr,
+      eggsProducedPerAliveHen: calc.eggsProducedPerAliveHen,
+      notes: input.notes?.trim() || undefined,
+      recordedAt: nowIso,
+      recordedBy: adminUser.email || adminUser.fullName,
+    };
+
+    const plan = calculateDailyAutoDistributions(draftRecord, allUsers, now);
+
+    const finalRecord: DailyFarmRecord = {
+      ...draftRecord,
+      autoCreditedInvestorsCount: plan.eligibleInvestorsCount,
+      totalAutoCreditedPkr: plan.totalWalletCreditPkr,
+      autoCreditedAt: nowIso,
+    };
+
+    // 2. Commit DailyFarmRecord + latest pointers (only overwrite latest pointers if cleanDate is >= existing latest recordDate so backdated catch-up entries never clobber newer dates!)
+    const [existingGlobalLatestSnap, existingShedLatestSnap] = await Promise.all([
+      getDoc(doc(db, 'dailyFarmRecords', 'latest')),
+      getDoc(doc(db, 'dailyFarmRecords', `latest_${shedSlug}`)),
+    ]);
+
+    const existingGlobalLatestDate = existingGlobalLatestSnap.exists()
+      ? String(existingGlobalLatestSnap.data()?.recordDate || '')
+      : '';
+    const existingShedLatestDate = existingShedLatestSnap.exists()
+      ? String(existingShedLatestSnap.data()?.recordDate || '')
+      : '';
+
+    const shouldUpdateGlobalLatest = !existingGlobalLatestDate || cleanDate >= existingGlobalLatestDate;
+    const shouldUpdateShedLatest = !existingShedLatestDate || cleanDate >= existingShedLatestDate;
+
+    const payload = sanitizeFirestorePayload(finalRecord);
+    const metaBatch = writeBatch(db);
+    metaBatch.set(doc(db, 'dailyFarmRecords', recordId), payload);
+    if (shouldUpdateGlobalLatest) {
+      metaBatch.set(doc(db, 'dailyFarmRecords', 'latest'), payload);
+    }
+    if (shouldUpdateShedLatest) {
+      metaBatch.set(doc(db, 'dailyFarmRecords', `latest_${shedSlug}`), payload);
+      metaBatch.set(
+        doc(db, 'sheds', targetShedId),
+        {
+          id: targetShedId,
+          dailyEggCollection: calc.eggsProduced,
+          lastUpdated: nowIso,
+        },
+        { merge: true }
+      );
+    }
+    await metaBatch.commit();
+
+    // 3. Automatically credit each eligible investor's wallet & write clear ledger/transaction entry
+    // Chunked at 180 investors (<= 360 Firestore ops per batch, well under 500-op Firestore limit)
+    const CHUNK_SIZE = 180;
+    for (let i = 0; i < plan.allocations.length; i += CHUNK_SIZE) {
+      const slice = plan.allocations.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+
+      for (const alloc of slice) {
+        const ledgerId =
+          periodType === 'daily'
+            ? `autoDaily_${cleanDate}_${shedSlug}_${alloc.userId}`
+            : `autoPeriodic_${recordId}_${alloc.userId}`;
+
+        const ledgerEntry: EggCollectionRecord = {
+          id: ledgerId,
+          userId: alloc.userId,
+          timestamp: nowIso,
+          date: cleanDate,
+          shedId: targetShedId,
+          hensCount: alloc.activeHensInShed,
+          eggsCollected: alloc.eggsShare,
+          cashEarned: alloc.walletCreditPkr,
+          finalCredit: alloc.walletCreditPkr,
+          shedLossDeduction: alloc.proportionalLossNotePkr,
+          dailyFarmRecordId: recordId,
+          dailyFarmRecordDate: cleanDate,
+          farmOutcome: finalRecord.outcome,
+          farmGrossRevenuePkr: finalRecord.grossRevenuePkr,
+          farmTotalExpensesPkr: finalRecord.totalExpensesPkr,
+          farmNetProfitOrLossPkr: finalRecord.netProfitOrLossPkr,
+          farmEggMarketPricePkr: finalRecord.eggMarketPricePkr,
+          mudarabahInvestorPoolPkr: finalRecord.investorPoolSharePkr,
+          mudarabahMudaribSharePkr: finalRecord.mudaribSharePkr,
+          mudarabahBasis: 'actual_farm_record',
+          autoCredited: true,
+          activeCapitalInShedPkr: alloc.activeCapitalInShedPkr,
+          activeDays: alloc.activeDays,
+          shareRatio: alloc.shareRatio,
+        };
+
+        batch.set(doc(db, 'collections', ledgerId), sanitizeFirestorePayload(ledgerEntry));
+
+        const userRef = doc(db, 'users', alloc.userId);
+        if (alloc.walletCreditPkr > 0) {
+          // Strictly additive increment — NEVER resets or overwrites existing walletBalance!
+          batch.update(userRef, {
+            walletBalance: increment(alloc.walletCreditPkr),
+            lastEggCollectionAt: nowIso,
+          });
+        } else {
+          batch.update(userRef, {
+            lastEggCollectionAt: nowIso,
+          });
+        }
+      }
+
+      await batch.commit();
+    }
+
+    return finalRecord;
+  } catch (err) {
+    // Release idempotency lock only if record commit failed before completion
+    try {
+      await deleteDoc(lockRef);
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
 }
 
 // ---------------- PART 3: MUDARABAH AGREEMENT ACCEPTANCE (ADDITIVE ONLY) ----------------
@@ -3586,7 +3697,143 @@ export async function cloudAcceptMudarabahAgreement(
   return { acceptedAt, version: cleanVersion };
 }
 
+// ---------------- ADMIN REAL-TIME ALERTS & LIVE CAPITAL EXIT NOTICES QUEUE ----------------
 
+export async function cloudGetAdminAlerts(limitCount = 50): Promise<AdminNotification[]> {
+  const ref = collection(db, 'adminAlerts');
+  let snap;
+  try {
+    snap = await getDocs(query(ref, orderBy('createdAt', 'desc'), limit(limitCount)));
+  } catch {
+    snap = await getDocs(query(ref, limit(limitCount)));
+  }
+  const list: AdminNotification[] = [];
+  snap.forEach((d) => {
+    const data = d.data() as AdminNotification;
+    if (data && data.id) list.push(data);
+  });
+  list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  return list;
+}
 
+/**
+ * Bounded real-time listener for persistent Admin Alerts (capital exit submissions, cancellations, withdrawals).
+ */
+export function subscribeToAdminAlerts(
+  onUpdate: (alerts: AdminNotification[]) => void,
+  limitCount = 50
+): Unsubscribe {
+  const q = query(collection(db, 'adminAlerts'), orderBy('createdAt', 'desc'), limit(limitCount));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: AdminNotification[] = [];
+      snap.forEach((d) => {
+        const data = d.data() as AdminNotification;
+        if (data && data.id) list.push(data);
+      });
+      list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('subscribeToAdminAlerts listener error:', err);
+    }
+  );
+}
 
+/**
+ * Bounded real-time listener for all Capital Exit Notices so both past/existing active notices
+ * and newly submitted/cancelled/settled notices appear live in Admin Portal.
+ */
+export function subscribeToAdminCapitalExits(
+  onUpdate: (notices: CapitalExitRequest[]) => void,
+  limitCount = 120
+): Unsubscribe {
+  const q = query(
+    collection(db, 'capitalExitRequests'),
+    orderBy('requestedAt', 'desc'),
+    limit(limitCount)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: CapitalExitRequest[] = [];
+      snap.forEach((d) => {
+        const data = d.data() as CapitalExitRequest;
+        if (data && data.id) list.push(data);
+      });
+      list.sort((a, b) => new Date(b.requestedAt || 0).getTime() - new Date(a.requestedAt || 0).getTime());
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('subscribeToAdminCapitalExits listener error:', err);
+    }
+  );
+}
 
+export async function cloudMarkAdminAlertRead(
+  alertId: string,
+  adminUser: Pick<UserAccount, 'email' | 'fullName'>
+): Promise<void> {
+  const cleanId = (alertId || '').trim();
+  if (!cleanId) return;
+  const nowIso = new Date().toISOString();
+  await updateDoc(doc(db, 'adminAlerts', cleanId), {
+    read: true,
+    readAt: nowIso,
+    readBy: adminUser.email || adminUser.fullName || 'admin',
+  });
+}
+
+export async function cloudMarkAllAdminAlertsRead(
+  alertIds: string[],
+  adminUser: Pick<UserAccount, 'email' | 'fullName'>
+): Promise<void> {
+  const validIds = (alertIds || []).map((id) => (id || '').trim()).filter(Boolean);
+  if (validIds.length === 0) return;
+  const nowIso = new Date().toISOString();
+  const readBy = adminUser.email || adminUser.fullName || 'admin';
+  const batch = writeBatch(db);
+  for (const id of validIds.slice(0, 400)) {
+    batch.update(doc(db, 'adminAlerts', id), {
+      read: true,
+      readAt: nowIso,
+      readBy,
+    });
+  }
+  await batch.commit();
+}
+
+// ---------------- SMART LOCAL CACHE VERSION CHECK (app_config/version) ----------------
+
+/**
+ * Reads ONLY the single `app_config/version` document (1 Firestore read).
+ * Users compare `version` & `last_updated` against localStorage before fetching
+ * any general/non-financial app config (banners, farm profile, payment settings/methods).
+ */
+export async function cloudGetAppConfigVersion(): Promise<AppConfigVersionDoc> {
+  const ref = doc(db, 'app_config', 'version');
+  const snap = await getDoc(ref);
+  if (snap.exists()) {
+    return normalizeAppConfigVersion(snap.data());
+  }
+  return { ...DEFAULT_APP_CONFIG_VERSION };
+}
+
+/**
+ * Increments `version` and updates `last_updated` on `app_config/version` whenever
+ * Admin updates general/non-financial content so all users' localStorage caches auto-refresh.
+ */
+export async function cloudBumpAppConfigVersion(options?: {
+  updatedBy?: string;
+  updatedSection?: string;
+}): Promise<AppConfigVersionDoc> {
+  const ref = doc(db, 'app_config', 'version');
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    const current = snap.exists() ? normalizeAppConfigVersion(snap.data()) : null;
+    const next = buildNextAppConfigVersion(current, options);
+    tx.set(ref, next, { merge: true });
+    return next;
+  });
+}

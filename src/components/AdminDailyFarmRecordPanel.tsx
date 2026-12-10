@@ -4,8 +4,14 @@ import {
   DailyFarmRecord,
   DailyFarmRecordInput,
   DailyFarmRecordType,
+  FarmShed,
 } from '../types/farm';
-import { calculateDailyFarmRecordFinancials } from '../utils/mudarabahRules';
+import {
+  FARM_SHED_IDS,
+  FarmShedId,
+  calculateDailyFarmRecordFinancials,
+  validateDailyFarmEntryTarget,
+} from '../utils/mudarabahRules';
 import { apiSaveDailyFarmRecord, getFriendlyErrorMessage } from '../services/api';
 import { useActionLock } from '../utils/actionLock';
 import {
@@ -22,22 +28,37 @@ import {
   Calendar,
   HeartPulse,
   ShieldCheck,
+  Warehouse,
+  ChevronLeft,
+  ChevronRight,
+  AlertTriangle,
+  History,
 } from 'lucide-react';
 
 interface AdminDailyFarmRecordPanelProps {
   adminUser: UserAccount;
   lang: 'en' | 'ur';
   records: DailyFarmRecord[];
+  sheds?: FarmShed[];
   suggestedAliveHens?: number;
   isRefreshing: boolean;
   onRefresh: () => void;
   onRecordSaved: (record: DailyFarmRecord) => void;
 }
 
+function shiftIsoDate(isoDate: string, deltaDays: number, maxIsoDate: string): string {
+  const parsed = new Date(`${isoDate.slice(0, 10)}T12:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return maxIsoDate;
+  parsed.setUTCDate(parsed.getUTCDate() + deltaDays);
+  const next = parsed.toISOString().slice(0, 10);
+  return next > maxIsoDate ? maxIsoDate : next;
+}
+
 export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps> = ({
   adminUser,
   lang,
   records,
+  sheds = [],
   suggestedAliveHens = 0,
   isRefreshing,
   onRefresh,
@@ -47,10 +68,22 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
   const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), []);
 
   const [recordDate, setRecordDate] = useState(todayStr);
+  const [selectedShedId, setSelectedShedId] = useState<FarmShedId>('Shed-101');
   const [periodType, setPeriodType] = useState<DailyFarmRecordType>('daily');
   const [periodLabel, setPeriodLabel] = useState('');
+  const [historyShedFilter, setHistoryShedFilter] = useState<string>('ALL');
+
+  const selectedShedSuggestedHens = useMemo(() => {
+    const found = sheds.find((s) => s.id === selectedShedId);
+    return found ? Math.max(0, Number(found.totalHens) || 0) : 0;
+  }, [selectedShedId, sheds]);
+
   const [aliveHensCount, setAliveHensCount] = useState(
-    suggestedAliveHens > 0 ? String(suggestedAliveHens) : ''
+    selectedShedSuggestedHens > 0
+      ? String(selectedShedSuggestedHens)
+      : suggestedAliveHens > 0
+      ? String(suggestedAliveHens)
+      : ''
   );
   const [naturalMortalityCount, setNaturalMortalityCount] = useState('0');
   const [eggsProduced, setEggsProduced] = useState('');
@@ -68,9 +101,49 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
 
   const { isSubmitting, runLocked } = useActionLock();
 
+  const handleSelectShed = (shedId: FarmShedId) => {
+    setSelectedShedId(shedId);
+    setErrorMsg(null);
+    const match = sheds.find((s) => s.id === shedId);
+    if (match && Number(match.totalHens) > 0) {
+      setAliveHensCount(String(match.totalHens));
+    }
+  };
+
+  const handleShiftDate = (deltaDays: number) => {
+    setErrorMsg(null);
+    setRecordDate((prev) => shiftIsoDate(prev || todayStr, deltaDays, todayStr));
+  };
+
+  const isBackdatedEntry = recordDate < todayStr;
+  const alreadyRecordedForTarget = useMemo(
+    () =>
+      periodType === 'daily' &&
+      records.some(
+        (r) =>
+          r.recordDate === recordDate &&
+          r.shedId === selectedShedId &&
+          (r.periodType || 'daily') === 'daily'
+      ),
+    [records, recordDate, selectedShedId, periodType]
+  );
+
+  const filteredHistoryRecords = useMemo(() => {
+    const base =
+      historyShedFilter === 'ALL'
+        ? records
+        : records.filter((r) => (r.shedId || '') === historyShedFilter);
+    return [...base].sort((a, b) => {
+      const dateDiff = String(b.recordDate || '').localeCompare(String(a.recordDate || ''));
+      if (dateDiff !== 0) return dateDiff;
+      return new Date(b.recordedAt || 0).getTime() - new Date(a.recordedAt || 0).getTime();
+    });
+  }, [records, historyShedFilter]);
+
   const liveInput: DailyFarmRecordInput = useMemo(
     () => ({
       recordDate,
+      shedId: selectedShedId,
       periodType,
       periodLabel: periodLabel.trim() || undefined,
       aliveHensCount: Math.max(0, Math.floor(Number(aliveHensCount) || 0)),
@@ -87,6 +160,7 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
     }),
     [
       recordDate,
+      selectedShedId,
       periodType,
       periodLabel,
       aliveHensCount,
@@ -110,10 +184,20 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
     setSuccessMsg(null);
     setErrorMsg(null);
 
-    if (!liveInput.recordDate) {
-      setErrorMsg(isUr ? 'براہ کرم تاریخ منتخب کریں۔' : 'Please select a record date.');
+    const targetValidation = validateDailyFarmEntryTarget(
+      selectedShedId,
+      liveInput.recordDate,
+      todayStr
+    );
+    if (!targetValidation.valid) {
+      setErrorMsg(
+        isUr
+          ? targetValidation.errorUr || 'براہ کرم درست شیڈ اور تاریخ منتخب کریں۔'
+          : targetValidation.errorEn || 'Please select a valid Shed (Shed 101 to Shed 105) and date.'
+      );
       return;
     }
+
     if (liveInput.aliveHensCount <= 0) {
       setErrorMsg(
         isUr ? 'زندہ مرغیوں کی تعداد 0 سے زیادہ ہونی چاہیے۔' : 'Alive Hens count must be greater than 0.'
@@ -133,10 +217,12 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
       try {
         const saved = await apiSaveDailyFarmRecord(adminUser, liveInput);
         onRecordSaved(saved);
+        const creditedUsers = saved.autoCreditedInvestorsCount ?? 0;
+        const creditedTotal = saved.totalAutoCreditedPkr ?? 0;
         setSuccessMsg(
           isUr
-            ? `فارم ریکارڈ (${saved.recordDate}) محفوظ کر دیا گیا! خالص نتیجہ: ${saved.netProfitOrLossPkr >= 0 ? '+' : ''}Rs. ${saved.netProfitOrLossPkr.toLocaleString()} (50/50 مضاربہ لاگو)۔`
-            : `Daily farm record (${saved.recordDate}) saved! Net Result: ${saved.netProfitOrLossPkr >= 0 ? '+' : ''}Rs. ${saved.netProfitOrLossPkr.toLocaleString()}. User dashboard & daily collection now reflect this actual performance.`
+            ? `${saved.shedId} فارم ریکارڈ (${saved.recordDate}) محفوظ ہو گیا! اس تاریخ پر ${saved.shedId} کے ${creditedUsers} اہل سرمایہ کاروں کے والٹ میں Rs. ${creditedTotal.toLocaleString()} خودکار کریڈٹ کر دیے گئے۔`
+            : `${saved.shedId} Entry (${saved.recordDate}) saved! Auto-credited Rs. ${creditedTotal.toLocaleString()} directly to ${creditedUsers} eligible ${saved.shedId} investor wallet(s) for ${saved.recordDate}.`
         );
         setNaturalMortalityCount('0');
         setEggsProduced('');
@@ -154,7 +240,15 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
     });
   };
 
-  const latestRecord = records[0] || null;
+  const latestRecord = useMemo(() => {
+    if (records.length === 0) return null;
+    const sorted = [...records].sort((a, b) => {
+      const dateDiff = String(b.recordDate || '').localeCompare(String(a.recordDate || ''));
+      if (dateDiff !== 0) return dateDiff;
+      return new Date(b.recordedAt || 0).getTime() - new Date(a.recordedAt || 0).getTime();
+    });
+    return sorted[0] || null;
+  }, [records]);
 
   return (
     <div className="space-y-6">
@@ -165,14 +259,14 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
             <ClipboardList className="h-6 w-6 text-[#d4af37]" />
             <h3 className="text-lg font-extrabold text-[#f4efe6]">
               {isUr
-                ? 'روزانہ / دورانیہ فارم ریکارڈ انٹری (50/50 مضاربہ)'
-                : 'Daily / Periodic Real Farm Record Entry (50/50 Mudarabah)'}
+                ? 'شیڈ اور تاریخ وار یومیہ فارم انٹری (خودکار والٹ کریڈٹ)'
+                : 'Shed-Wise & Date-Wise Daily Farm Entry (Auto-Credit)'}
             </h3>
           </div>
           <p className="text-xs text-[#f3df88]/80 mt-1">
             {isUr
-              ? 'حقیقی زندہ مرغیاں، قدرتی اموات، انڈوں کی پیداوار و فروخت، مارکیٹ ریٹ اور اخراجات درج کریں — مجموعی آمدن، کل اخراجات، خالص نفع/نقصان اور 50/50 مضاربہ خودکار حساب ہوگا۔'
-              : 'Record actual alive hens, natural mortality, eggs produced & sold, market price, and farm costs. Auto-calculates Gross Revenue, Total Expenses, Net Profit/Loss, and 50/50 Mudarabah shares.'}
+              ? 'لازمی شیڈ (Shed 101 تا Shed 105) اور موجودہ یا گزشتہ تاریخ (Backdated) منتخب کریں — صرف اسی شیڈ اور تاریخ کے اہل سرمایہ کاروں کا 50/50 مضاربہ حصہ والٹ میں فوری کریڈٹ ہوگا۔ غیر درج شدہ دنوں پر کوئی خودکار منافع نہیں بنتا۔'
+              : 'Select the mandatory Shed (Shed 101 to Shed 105) alongside any current or past catch-up date. Distributes 50/50 Mudarabah shares strictly to investors active in that shed on that date. No automatic payout is generated for unsubmitted days.'}
           </p>
         </div>
         <button
@@ -208,8 +302,8 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
             <div>
               <span className="font-bold text-emerald-200 block">
                 {isUr
-                  ? `موجودہ فعال فارم ریکارڈ: ${latestRecord.recordDate} (${latestRecord.periodLabel || latestRecord.periodType})`
-                  : `Active Published Farm Record: ${latestRecord.recordDate} (${latestRecord.periodLabel || latestRecord.periodType})`}
+                  ? `تازہ ترین فارم ریکارڈ: ${latestRecord.recordDate} • ${latestRecord.shedId}`
+                  : `Latest Recorded Farm Entry: ${latestRecord.recordDate} • ${latestRecord.shedId}`}
               </span>
               <span className="text-[11px] text-[#f4efe6]/70 font-mono">
                 {isUr
@@ -246,23 +340,192 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
         onSubmit={handleSave}
         className="rounded-3xl border border-[#d4af37]/35 bg-[#0a2618]/90 p-5 sm:p-6 shadow-xl space-y-5"
       >
-        {/* Row 1: Date, Record Type & Optional Label */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div>
-            <label className="block text-[11px] font-bold text-[#f3df88] mb-1">
-              <span className="inline-flex items-center gap-1">
-                <Calendar className="h-3.5 w-3.5" />
-                {isUr ? 'ریکارڈ تاریخ *' : 'Record Date *'}
-              </span>
-            </label>
-            <input
-              type="date"
-              value={recordDate}
-              onChange={(e) => setRecordDate(e.target.value)}
-              className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3 py-2.5 text-xs text-[#f4efe6] font-mono focus:border-[#d4af37] focus:outline-none"
-              required
-            />
+        {/* PRIMARY ROW: Date Selector (Current or Backdated) ALONGSIDE Mandatory Shed Selector (Shed 101 - Shed 105) */}
+        <div className="rounded-2xl border border-[#d4af37]/35 bg-[#051a10]/85 p-4 space-y-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {/* Left: Date Selector + Quick Catch-Up Day Stepper */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="daily-entry-record-date"
+                  className="text-[11px] font-bold text-[#f3df88] inline-flex items-center gap-1.5"
+                >
+                  <Calendar className="h-3.5 w-3.5 text-[#d4af37]" />
+                  <span>
+                    {isUr
+                      ? 'ریکارڈ تاریخ (آج یا گزشتہ / Backdated) *'
+                      : 'Record Date (Current or Past Catch-Up) *'}
+                  </span>
+                </label>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleShiftDate(-1)}
+                    title={isUr ? 'پچھلا دن' : 'Previous Day'}
+                    className="rounded-lg border border-[#d4af37]/35 bg-[#0a2618] px-2 py-0.5 text-[10px] font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer inline-flex items-center gap-0.5"
+                  >
+                    <ChevronLeft className="h-3 w-3" />
+                    <span>{isUr ? 'پچھلا' : '-1d'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRecordDate(todayStr)}
+                    className="rounded-lg border border-[#d4af37]/35 bg-[#0a2618] px-2 py-0.5 text-[10px] font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
+                  >
+                    {isUr ? 'آج' : 'Today'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleShiftDate(1)}
+                    disabled={recordDate >= todayStr}
+                    title={isUr ? 'اگلا دن' : 'Next Day'}
+                    className="rounded-lg border border-[#d4af37]/35 bg-[#0a2618] px-2 py-0.5 text-[10px] font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer inline-flex items-center gap-0.5 disabled:opacity-35 disabled:cursor-not-allowed"
+                  >
+                    <span>{isUr ? 'اگلا' : '+1d'}</span>
+                    <ChevronRight className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+              <input
+                id="daily-entry-record-date"
+                type="date"
+                value={recordDate}
+                max={todayStr}
+                onChange={(e) => {
+                  setErrorMsg(null);
+                  setRecordDate(e.target.value);
+                }}
+                className="w-full rounded-xl border border-[#d4af37]/40 bg-[#0a2618] px-3 py-2.5 text-xs text-[#f4efe6] font-mono focus:border-[#d4af37] focus:outline-none"
+                required
+              />
+            </div>
+
+            {/* Right: Mandatory Shed Selector (Shed 101 to Shed 105) */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="daily-entry-shed-select"
+                  className="text-[11px] font-bold text-[#f3df88] inline-flex items-center gap-1.5"
+                >
+                  <Warehouse className="h-3.5 w-3.5 text-[#d4af37]" />
+                  <span>
+                    {isUr
+                      ? 'لازمی شیڈ منتخب کریں (Shed 101 تا Shed 105) *'
+                      : 'Select Shed (Shed 101 to Shed 105) *'}
+                  </span>
+                </label>
+                <span className="text-[11px] font-mono text-emerald-300">
+                  {selectedShedId}: {selectedShedSuggestedHens.toLocaleString()}{' '}
+                  {isUr ? 'مرغیاں' : 'Hens'}
+                </span>
+              </div>
+              <select
+                id="daily-entry-shed-select"
+                value={selectedShedId}
+                onChange={(e) => handleSelectShed(e.target.value as FarmShedId)}
+                required
+                className="w-full rounded-xl border border-[#d4af37]/40 bg-[#0a2618] px-3 py-2.5 text-xs text-[#f4efe6] font-bold focus:border-[#d4af37] focus:outline-none cursor-pointer"
+              >
+                {FARM_SHED_IDS.map((sid) => {
+                  const shedObj = sheds.find((s) => s.id === sid);
+                  const henCount = Number(shedObj?.totalHens) || 0;
+                  const displayName = sid.replace('-', ' ');
+                  return (
+                    <option key={sid} value={sid}>
+                      {displayName} ({henCount.toLocaleString()} {isUr ? 'فعال مرغیاں' : 'Active Hens'})
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
           </div>
+
+          {/* Quick Shed 101 - Shed 105 Selector Chips */}
+          <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+            {FARM_SHED_IDS.map((sid) => {
+              const isSelected = selectedShedId === sid;
+              const shedObj = sheds.find((s) => s.id === sid);
+              const henCount = Number(shedObj?.totalHens) || 0;
+              const hasEntryOnDate = records.some(
+                (r) =>
+                  r.recordDate === recordDate &&
+                  r.shedId === sid &&
+                  (r.periodType || 'daily') === 'daily'
+              );
+              return (
+                <button
+                  key={sid}
+                  type="button"
+                  onClick={() => handleSelectShed(sid)}
+                  className={`rounded-xl px-2.5 py-2 text-xs font-bold border transition-all cursor-pointer text-center relative ${
+                    isSelected
+                      ? 'bg-[#d4af37] text-[#051a10] border-[#fff2b2] shadow-md shadow-[#d4af37]/25'
+                      : 'bg-[#0a2618] text-[#f4efe6]/85 border-[#d4af37]/30 hover:border-[#d4af37]/60'
+                  }`}
+                >
+                  <span className="block font-mono">{sid.replace('-', ' ')}</span>
+                  <span
+                    className={`block text-[10px] font-mono ${
+                      isSelected ? 'text-[#051a10]/80' : 'text-[#f3df88]/70'
+                    }`}
+                  >
+                    {henCount.toLocaleString()}h{hasEntryOnDate ? ' • ✓' : ''}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Live Target Date + Shed Status Bar */}
+          <div
+            className={`rounded-xl px-3.5 py-2.5 text-[11px] flex flex-wrap items-center justify-between gap-2 border ${
+              alreadyRecordedForTarget
+                ? 'border-amber-500/45 bg-amber-950/45 text-amber-200'
+                : isBackdatedEntry
+                ? 'border-sky-500/40 bg-sky-950/35 text-sky-200'
+                : 'border-emerald-500/35 bg-emerald-950/35 text-emerald-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 font-semibold">
+              {alreadyRecordedForTarget ? (
+                <>
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    {isUr
+                      ? `${selectedShedId} کا ${recordDate} کا یومیہ ریکارڈ پہلے ہی محفوظ اور کریڈٹ ہو چکا ہے — ڈبل کریڈٹ بلاک ہے۔`
+                      : `Daily entry for ${selectedShedId} on ${recordDate} is already published & credited. Duplicate credits are blocked.`}
+                  </span>
+                </>
+              ) : isBackdatedEntry ? (
+                <>
+                  <History className="h-4 w-4 shrink-0 text-sky-300" />
+                  <span>
+                    {isUr
+                      ? `گزشتہ تاریخ (Backdated Catch-Up) انٹری: ${selectedShedId} • ${recordDate} — صرف اس تاریخ پر فعال سرمایہ کاروں کو کریڈٹ ملے گا۔`
+                      : `Backdated Catch-Up Entry: ${selectedShedId} • ${recordDate} — credits strictly investors active in ${selectedShedId} on ${recordDate}.`}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span>
+                    {isUr
+                      ? `تیار: ${selectedShedId} • ${recordDate} — محفوظ کرتے ہی اہل والٹس میں خودکار کریڈٹ ہوگا۔`
+                      : `Ready: ${selectedShedId} • ${recordDate} — eligible wallets will be auto-credited immediately on save.`}
+                  </span>
+                </>
+              )}
+            </div>
+            <span className="text-[10px] opacity-80">
+              {isUr
+                ? 'بغیر اندراج شدہ دنوں پر کوئی خودکار منافع نہیں'
+                : 'No auto-payout for unsubmitted dates'}
+            </span>
+          </div>
+        </div>
+
+        {/* Row 1: Entry Type & Optional Label */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div>
             <label className="block text-[11px] font-bold text-[#f3df88] mb-1">
               {isUr ? 'ریکارڈ کی قسم' : 'Entry Type'}
@@ -300,7 +563,11 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
               type="text"
               value={periodLabel}
               onChange={(e) => setPeriodLabel(e.target.value)}
-              placeholder={isUr ? 'مثلاً 8 دسمبر فارم رپورٹ' : 'e.g. Dec 8 Daily Farm Report'}
+              placeholder={
+                isUr
+                  ? `مثلاً ${recordDate} ${selectedShedId} فارم رپورٹ`
+                  : `e.g. ${recordDate} ${selectedShedId} Daily Report`
+              }
               className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] px-3 py-2.5 text-xs text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
             />
           </div>
@@ -315,15 +582,15 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
                 <Egg className="h-4 w-4" />
                 <span>{isUr ? 'فلاک، انڈوں کی پیداوار اور آمدن' : 'Flock, Egg Production & Revenue'}</span>
               </div>
-              {suggestedAliveHens > 0 && (
+              {selectedShedSuggestedHens > 0 && (
                 <button
                   type="button"
-                  onClick={() => setAliveHensCount(String(suggestedAliveHens))}
+                  onClick={() => setAliveHensCount(String(selectedShedSuggestedHens))}
                   className="text-[10px] font-mono text-[#f3df88] underline hover:text-[#d4af37] cursor-pointer"
                 >
                   {isUr
-                    ? `فعال فلاک بھریں (${suggestedAliveHens.toLocaleString()})`
-                    : `Use Active Flock (${suggestedAliveHens.toLocaleString()})`}
+                    ? `${selectedShedId} فعال فلاک بھریں (${selectedShedSuggestedHens.toLocaleString()})`
+                    : `Use ${selectedShedId} Flock (${selectedShedSuggestedHens.toLocaleString()})`}
                 </button>
               )}
             </div>
@@ -527,8 +794,8 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
               <Scale className="h-5 w-5 text-[#d4af37]" />
               <span className="text-sm font-black text-[#f3df88]">
                 {isUr
-                  ? 'خودکار 50/50 مضاربہ حساب (لائیو پیش نظارہ)'
-                  : 'Automatic 50/50 Mudarabah Calculation (Live Preview)'}
+                  ? `خودکار 50/50 مضاربہ حساب (${selectedShedId} • ${recordDate})`
+                  : `Automatic 50/50 Mudarabah Preview (${selectedShedId} • ${recordDate})`}
               </span>
             </div>
             <span
@@ -613,21 +880,34 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
 
           <button
             type="submit"
-            disabled={isSubmitting}
-            className="w-full rounded-2xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] py-3.5 px-5 text-sm font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-[0.99] transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
+            disabled={isSubmitting || alreadyRecordedForTarget}
+            className="w-full rounded-2xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] py-3.5 px-5 text-sm font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-[0.99] transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-55 disabled:cursor-not-allowed"
           >
             {isSubmitting ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>{isUr ? 'فارم ریکارڈ محفوظ ہو رہا ہے...' : 'Saving Daily Farm Record...'}</span>
+                <span>
+                  {isUr
+                    ? 'شائع اور خودکار والٹ کریڈٹ ہو رہا ہے...'
+                    : 'Publishing & Auto-Crediting Wallets...'}
+                </span>
+              </>
+            ) : alreadyRecordedForTarget ? (
+              <>
+                <CheckCircle2 className="h-4 w-4" />
+                <span>
+                  {isUr
+                    ? `${selectedShedId} (${recordDate}) پہلے ہی محفوظ ہے — اگلی تاریخ منتخب کریں`
+                    : `${selectedShedId} (${recordDate}) Already Published — Select Another Date`}
+                </span>
               </>
             ) : (
               <>
                 <TrendingUp className="h-4 w-4" />
                 <span>
                   {isUr
-                    ? 'روزانہ / دورانیہ فارم ریکارڈ محفوظ کریں اور شائع کریں'
-                    : 'Save & Publish Daily Farm Record'}
+                    ? `${selectedShedId} انٹری (${recordDate}) شائع کریں اور والٹس میں خودکار کریڈٹ کریں`
+                    : `Publish ${selectedShedId} Entry (${recordDate}) & Auto-Credit Wallets`}
                 </span>
               </>
             )}
@@ -635,44 +915,70 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
         </div>
       </form>
 
-      {/* Historical Daily Farm Records Table */}
+      {/* Historical Daily Farm Records Table with Shed Filter */}
       <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-5 shadow-xl space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <h4 className="text-sm font-extrabold text-[#f4efe6]">
-            {isUr ? 'محفوظ شدہ یومیہ / دورانیہ فارم ریکارڈز' : 'Recorded Daily & Periodic Farm History'}
-          </h4>
-          <span className="text-[11px] font-mono text-[#f3df88]/75">
-            {records.length} {isUr ? 'ریکارڈز' : 'records'}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-sm font-extrabold text-[#f4efe6]">
+              {isUr ? 'محفوظ شدہ تاریخ وار و شیڈ وار فارم ریکارڈز' : 'Recorded Date-Wise & Shed-Wise Farm History'}
+            </h4>
+            <p className="text-[11px] text-[#f4efe6]/55">
+              {isUr
+                ? 'ریکارڈ تاریخ کے مطابق ترتیب شدہ (تازہ تاریخ سب سے اوپر)'
+                : 'Ordered by canonical record date (newest date first)'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['ALL', ...FARM_SHED_IDS] as const).map((sid) => {
+              const active = historyShedFilter === sid;
+              return (
+                <button
+                  key={sid}
+                  type="button"
+                  onClick={() => setHistoryShedFilter(sid)}
+                  className={`rounded-lg px-2.5 py-1 text-[10px] font-bold border transition-all cursor-pointer ${
+                    active
+                      ? 'bg-[#d4af37] text-[#051a10] border-[#fff2b2]'
+                      : 'bg-[#051a10] text-[#f3df88]/80 border-[#d4af37]/25 hover:border-[#d4af37]/60'
+                  }`}
+                >
+                  {sid === 'ALL' ? (isUr ? 'تمام' : 'All') : sid.replace('-', ' ')}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {records.length === 0 ? (
+        {filteredHistoryRecords.length === 0 ? (
           <div className="rounded-2xl border border-[#d4af37]/15 bg-[#051a10]/60 p-6 text-center text-xs text-[#f4efe6]/55">
             {isUr
-              ? 'ابھی تک کوئی روزانہ فارم ریکارڈ محفوظ نہیں کیا گیا۔ پہلی انٹری محفوظ کرتے ہی صارف ڈیش بورڈ اور وصولی اس کے مطابق اپ ڈیٹ ہو جائے گی۔'
-              : 'No daily farm records posted yet. Publish your first entry above to drive transparent 50/50 Mudarabah distributions on the User Dashboard.'}
+              ? 'اس شیڈ کے لیے ابھی تک کوئی روزانہ فارم ریکارڈ محفوظ نہیں کیا گیا۔'
+              : 'No daily farm records posted yet for this filter. Publish an entry above to auto-credit eligible investors.'}
           </div>
         ) : (
           <div className="overflow-x-auto rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/80">
             <table className="w-full text-left text-[11px]">
               <thead className="bg-[#0a2618] text-[#f3df88]/85 uppercase font-bold">
                 <tr>
-                  <th className="px-3 py-2.5">{isUr ? 'تاریخ' : 'Date'}</th>
+                  <th className="px-3 py-2.5">{isUr ? 'تاریخ / شیڈ' : 'Date / Shed'}</th>
                   <th className="px-3 py-2.5">{isUr ? 'زندہ / اموات' : 'Alive / Dead'}</th>
                   <th className="px-3 py-2.5">{isUr ? 'پیدا / فروخت' : 'Prod / Sold'}</th>
                   <th className="px-3 py-2.5">{isUr ? 'ریٹ' : 'Price'}</th>
                   <th className="px-3 py-2.5">{isUr ? 'آمدن / اخراجات' : 'Rev / Exp'}</th>
                   <th className="px-3 py-2.5">{isUr ? 'خالص P&L' : 'Net P&L'}</th>
-                  <th className="px-3 py-2.5 text-right">{isUr ? '50/50 حصے' : '50/50 Shares'}</th>
+                  <th className="px-3 py-2.5 text-right">{isUr ? '50/50 و آٹو کریڈٹ' : '50/50 & Auto-Credit'}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#d4af37]/15 text-[#f4efe6]/85 font-mono">
-                {records.map((r) => (
+                {filteredHistoryRecords.map((r) => (
                   <tr key={r.id}>
                     <td className="px-3 py-2.5 font-sans font-bold text-[#f4efe6]">
                       {r.recordDate}
-                      <span className="block text-[10px] font-normal text-[#f4efe6]/50 capitalize">
-                        {r.periodType}
+                      <span className="block text-[10px] font-mono font-bold text-[#d4af37]">
+                        {r.shedId || 'Shed-101'} •{' '}
+                        <span className="font-sans font-normal text-[#f4efe6]/55 capitalize">
+                          {r.periodType}
+                        </span>
                       </span>
                     </td>
                     <td className="px-3 py-2.5">
@@ -711,6 +1017,11 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
                       <span className="text-emerald-300 block">
                         I: Rs. {r.investorPoolSharePkr.toLocaleString()}
                       </span>
+                      {typeof r.autoCreditedInvestorsCount === 'number' && (
+                        <span className="text-[10px] text-emerald-200/80 block">
+                          Auto: {r.autoCreditedInvestorsCount}u • Rs. {(r.totalAutoCreditedPkr || 0).toLocaleString()}
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))}

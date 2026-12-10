@@ -414,7 +414,9 @@ export const PackagesView: React.FC<PackagesViewProps> = ({ user, onOrderPlaced,
             <div className="flex items-center justify-between text-xs font-bold text-[#f3df88]/80">
               <span>{isUr ? 'فوری انتخاب (Quick Select):' : 'Quick Select Flock Size:'}</span>
               <span className="text-[11px] text-[#f4efe6]/60">
-                {isUr ? '90 دن کی مکمل دیکھ بھال' : '90 Days Total Physical Care'}
+                {isUr
+                  ? 'مسلسل شرعی مضاربہ دیکھ بھال (بغیر مقررہ میعاد)'
+                  : 'Ongoing Shariah Mudarabah Care (No Fixed Expiry)'}
               </span>
             </div>
 
@@ -961,7 +963,9 @@ export const PackagesView: React.FC<PackagesViewProps> = ({ user, onOrderPlaced,
                       Rs. {pkg.price.toLocaleString()}
                     </div>
                     <div className="text-[11px] text-[#f4efe6]/60 mt-0.5">
-                      {isUr ? '90 دن کی مکمل پیداواری مدت' : 'One-time partnership for 90 days'}
+                      {isUr
+                        ? 'مسلسل 50/50 شرعی مضاربہ شراکت داری'
+                        : 'Ongoing 50/50 Shariah Mudarabah partnership'}
                     </div>
                   </div>
 
