@@ -17,11 +17,11 @@ import {
   SHED_CAPACITY,
 } from '../utils/farmRules';
 import {
-  calculateUserDailyCollectionFromFarmRecord,
   hasAcceptedCurrentMudarabahAgreement,
   getUserAssignedShedIds,
   filterShedsForUser,
   filterDailyFarmRecordsForUserSheds,
+  resolveUserLatestFarmShare,
 } from '../utils/mudarabahRules';
 import { apiGetSheds, apiGetDailyFarmRecords, getFriendlyErrorMessage } from '../services/api';
 import { t } from '../utils/translations';
@@ -167,17 +167,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const userShedFarmRecords = filterDailyFarmRecordsForUserSheds(dailyFarmRecords, assignedShedIds);
   const latestFarmRecord = userShedFarmRecords[0] || null;
 
-  // Transparent 50/50 Mudarabah actual farm performance calculation for user's shed(s)
-  const hensInLatestRecordShed =
-    latestFarmRecord && latestFarmRecord.shedId && latestFarmRecord.shedId !== 'ALL'
-      ? userHensByShed[latestFarmRecord.shedId] || 0
-      : liveActiveHens;
-
-  const actualDailyShare = calculateUserDailyCollectionFromFarmRecord(
-    hensInLatestRecordShed,
-    latestFarmRecord
+  // Unified Latest Farm Share strictly from most recent submitted entry date for user's shed(s)
+  const latestShare = resolveUserLatestFarmShare(
+    { activeHens: liveActiveHens, packages: allUserPackages },
+    collections,
+    dailyFarmRecords,
+    now
   );
-  const dailyEggs = actualDailyShare.hasFarmRecord ? actualDailyShare.eggsShare : 0;
+  const dailyEggs = latestShare.hasEntry ? latestShare.eggsShare : 0;
 
   const userYieldPreview = calculateMultiShedCollectionYield(
     { activeHens: liveActiveHens, packages: allUserPackages },
@@ -342,8 +339,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   {isUr ? 'مضاربہ 50/50 حصہ' : '50/50 Mudarabah Share'}
                 </span>
                 <span className="font-black text-emerald-300 font-mono">
-                  {actualDailyShare.hasFarmRecord
-                    ? `Rs. ${actualDailyShare.finalWalletCreditPkr.toLocaleString()}`
+                  {latestShare.hasEntry
+                    ? `Rs. ${latestShare.walletCreditPkr.toLocaleString()}`
                     : isUr
                     ? 'رپورٹ زیرِ انتظار'
                     : 'Pending Report'}
@@ -642,7 +639,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             </div>
             <div className="text-lg sm:text-2xl lg:text-3xl font-black text-[#051a10] font-mono tracking-tight">
-              {actualDailyShare.hasFarmRecord ? (
+              {latestShare.hasEntry ? (
                 <>
                   {dailyEggs.toLocaleString()}{' '}
                   <span className="text-xs sm:text-sm font-bold text-[#143d24]">{strings.eggsPerDay}</span>
@@ -656,10 +653,10 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] font-bold text-[#143d24] w-full">
             <span className="truncate">
-              {actualDailyShare.hasFarmRecord && latestFarmRecord
+              {latestShare.hasEntry && latestShare.date
                 ? isUr
-                  ? `${liveActiveHens} مرغیاں • ${latestFarmRecord.shedId} (${latestFarmRecord.recordDate})`
-                  : `${liveActiveHens} Active Hens • ${latestFarmRecord.shedId} (${latestFarmRecord.recordDate})`
+                  ? `${liveActiveHens} مرغیاں • ${latestShare.shedIds.join(', ')} (${latestShare.date})`
+                  : `${liveActiveHens} Active Hens • ${latestShare.shedIds.join(', ')} (${latestShare.date})`
                 : isUr
                 ? `${liveActiveHens} مرغیاں • حقیقی شیڈ پیداوار`
                 : `${liveActiveHens} Active Hens • Actual Shed Output`}
@@ -668,7 +665,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           </div>
         </button>
 
-        {/* 6. Est. Daily Income (Actual 50/50 Mudarabah Farm Performance — Auto-Credited) */}
+        {/* 6. Latest Farm Share (Actual 50/50 Mudarabah Farm Performance — Most Recent Submitted Date) */}
         <button
           onClick={() => onNavigate('profit')}
           className="group relative overflow-hidden rounded-3xl p-3.5 sm:p-5 bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] text-[#051a10] border-2 border-[#fff2b2] shadow-xl shadow-[#d4af37]/35 hover:shadow-2xl hover:shadow-[#d4af37]/50 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer flex flex-col justify-between min-h-[135px] sm:min-h-[155px] text-left min-w-0"
@@ -683,8 +680,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             </div>
             <div className="text-lg sm:text-2xl lg:text-3xl font-black text-[#051a10] font-mono tracking-tight">
-              {actualDailyShare.hasFarmRecord ? (
-                `Rs. ${actualDailyShare.finalWalletCreditPkr.toLocaleString()}`
+              {latestShare.hasEntry ? (
+                latestShare.outcome === 'loss' && latestShare.lossNotePkr > 0 ? (
+                  <span className="text-rose-950">
+                    -Rs. {latestShare.lossNotePkr.toLocaleString()}
+                  </span>
+                ) : (
+                  `Rs. ${latestShare.walletCreditPkr.toLocaleString()}`
+                )
               ) : (
                 <span className="text-sm sm:text-lg font-black text-[#051a10]">
                   {isUr ? 'رپورٹ زیرِ انتظار' : 'Pending Report'}
@@ -694,14 +697,18 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] font-bold text-[#143d24] w-full">
             <span className="truncate">
-              {!actualDailyShare.hasFarmRecord ? (
+              {!latestShare.hasEntry ? (
                 isUr ? '50/50 مضاربہ • خودکار والٹ کریڈٹ' : '50/50 Mudarabah • Auto-Credited'
-              ) : actualDailyShare.farmOutcome === 'loss' ? (
+              ) : latestShare.outcome === 'loss' ? (
                 <span className="text-rose-950 font-black">
-                  {isUr ? 'خالص نقصان کا دن • 50/50 مضاربہ' : 'Net Loss Day • No Fixed Guarantee'}
+                  {isUr
+                    ? `نقصان دن (${latestShare.date || ''}) • والٹ/سرمایہ ایڈجسٹمنٹ`
+                    : `Loss Day (${latestShare.date || ''}) • Wallet/Capital Adj.`}
                 </span>
               ) : (
-                isUr ? '50/50 مضاربہ • خودکار والٹ کریڈٹ' : '50/50 Mudarabah • Auto-Credited'
+                isUr
+                  ? `${latestShare.date || ''} • 50/50 خودکار والٹ کریڈٹ`
+                  : `${latestShare.date || ''} • 50/50 Auto-Credited`
               )}
             </span>
             <span className="text-[#051a10] font-black text-xs shrink-0 group-hover:translate-x-1 transition-transform">→</span>

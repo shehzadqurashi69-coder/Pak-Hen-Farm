@@ -77,6 +77,12 @@ export interface EggCollectionRecord {
   activeCapitalInShedPkr?: number;
   activeDays?: number;
   shareRatio?: number;
+  walletDeductionPkr?: number; // Amount deducted from walletBalance on a Loss Day (may push balance negative)
+  walletBalanceAfterPkr?: number; // Post-entry wallet balance snapshot (can be negative e.g. -200)
+  capitalLossDeductionPkr?: number; // Principal capital deducted on heavy mortality or major uncovered loss
+  hensReduced?: number; // Active hens reduced proportionally due to heavy mortality / major capital loss
+  capitalAdjustmentReason?: 'heavy_mortality' | 'uncovered_loss' | 'both';
+  reserveOffsetAppliedPkr?: number;
 }
 
 export type UserStatus = 'active' | 'suspended' | 'banned';
@@ -512,6 +518,9 @@ export interface DailyFarmRecordInput {
   medicineVaccineCostPkr: number; // Actual medicine/vaccine cost
   staffSalariesPkr: number; // Actual staff salaries
   otherFarmExpensesPkr: number; // Actual other operational farm expenses
+  naturalMortalityLossAdjustmentPkr?: number; // Optional financial loss adjustment for natural mortality
+  mudaribNegligenceRecorded?: boolean; // True ONLY if proven Mudarib negligence/breach caused loss
+  negligenceNote?: string; // Optional audit note when negligence is recorded
   notes?: string;
 }
 
@@ -520,13 +529,23 @@ export interface DailyFarmRecord extends DailyFarmRecordInput {
   shedId: string; // Target shed ('Shed-101'..'Shed-105' or 'ALL')
   eggSalesRevenuePkr: number; // eggsSold * eggMarketPricePkr
   grossRevenuePkr: number; // eggSalesRevenuePkr + otherFarmIncomePkr
-  totalExpensesPkr: number; // feed + medicine/vaccines + staff salaries + other farm expenses
+  totalExpensesPkr: number; // feed + medicine/vaccines + staff salaries + other farm expenses + mortality adjustment
   netProfitOrLossPkr: number; // grossRevenuePkr - totalExpensesPkr
   outcome: 'profit' | 'loss' | 'breakeven';
   mudaribSharePkr: number; // 50% of Net Profit when > 0; Rs. 0 on loss/break-even
   investorPoolSharePkr: number; // 50% of Net Profit when > 0; Rs. 0 on loss/break-even
   investorProfitPerAliveHenPkr: number; // investorPoolSharePkr / aliveHensCount (exact float rounded to 2 decimals)
+  netProfitOrLossPerAliveHenPkr?: number; // netProfitOrLossPkr / aliveHensCount
+  netProfitOrLossPerEggPkr?: number; // netProfitOrLossPkr / (eggsSold || eggsProduced)
+  investorProfitPerEggPkr?: number; // investorPoolSharePkr / (eggsSold || eggsProduced)
   eggsProducedPerAliveHen: number; // eggsProduced / aliveHensCount
+  reserveOffsetUsedPkr?: number; // Amount deducted from undistributed profit reserve on a Net Loss day
+  investorCapitalLossPoolPkr?: number; // Remaining normal loss borne proportionally by active investors' capital/wallet
+  mudaribLiabilityPkr?: number; // Loss borne by Pak Hen Farm if proven negligence/breach was recorded
+  heavyMortalityTriggered?: boolean; // True when single-entry mortality triggered proportional hen & capital adjustment
+  totalWalletDeductedPkr?: number; // Total PKR deducted across affected investor wallets on a Loss Day
+  totalCapitalDeductedPkr?: number; // Total Principal Capital deducted across affected investors
+  totalHensReduced?: number; // Total active hens proportionally reduced on heavy mortality / major capital loss
   autoCreditedInvestorsCount?: number; // Number of eligible investors auto-credited on publish
   totalAutoCreditedPkr?: number; // Total PKR automatically credited across eligible wallets
   autoCreditedAt?: string; // ISO timestamp when auto-credit completed

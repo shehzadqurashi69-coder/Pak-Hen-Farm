@@ -94,6 +94,9 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
   const [medicineVaccineCostPkr, setMedicineVaccineCostPkr] = useState('0');
   const [staffSalariesPkr, setStaffSalariesPkr] = useState('0');
   const [otherFarmExpensesPkr, setOtherFarmExpensesPkr] = useState('0');
+  const [naturalMortalityLossAdjustmentPkr, setNaturalMortalityLossAdjustmentPkr] = useState('0');
+  const [mudaribNegligenceRecorded, setMudaribNegligenceRecorded] = useState(false);
+  const [negligenceNote, setNegligenceNote] = useState('');
   const [notes, setNotes] = useState('');
 
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -156,6 +159,9 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
       medicineVaccineCostPkr: Math.max(0, Number(medicineVaccineCostPkr) || 0),
       staffSalariesPkr: Math.max(0, Number(staffSalariesPkr) || 0),
       otherFarmExpensesPkr: Math.max(0, Number(otherFarmExpensesPkr) || 0),
+      naturalMortalityLossAdjustmentPkr: Math.max(0, Number(naturalMortalityLossAdjustmentPkr) || 0),
+      mudaribNegligenceRecorded,
+      negligenceNote: mudaribNegligenceRecorded ? negligenceNote.trim() || undefined : undefined,
       notes: notes.trim() || undefined,
     }),
     [
@@ -173,6 +179,9 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
       medicineVaccineCostPkr,
       staffSalariesPkr,
       otherFarmExpensesPkr,
+      naturalMortalityLossAdjustmentPkr,
+      mudaribNegligenceRecorded,
+      negligenceNote,
       notes,
     ]
   );
@@ -219,11 +228,22 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
         onRecordSaved(saved);
         const creditedUsers = saved.autoCreditedInvestorsCount ?? 0;
         const creditedTotal = saved.totalAutoCreditedPkr ?? 0;
-        setSuccessMsg(
-          isUr
-            ? `${saved.shedId} فارم ریکارڈ (${saved.recordDate}) محفوظ ہو گیا! اس تاریخ پر ${saved.shedId} کے ${creditedUsers} اہل سرمایہ کاروں کے والٹ میں Rs. ${creditedTotal.toLocaleString()} خودکار کریڈٹ کر دیے گئے۔`
-            : `${saved.shedId} Entry (${saved.recordDate}) saved! Auto-credited Rs. ${creditedTotal.toLocaleString()} directly to ${creditedUsers} eligible ${saved.shedId} investor wallet(s) for ${saved.recordDate}.`
-        );
+        const deductedWallet = saved.totalWalletDeductedPkr ?? 0;
+        const deductedCapital = saved.totalCapitalDeductedPkr ?? 0;
+        const hensReduced = saved.totalHensReduced ?? 0;
+        if (saved.outcome === 'loss' || deductedWallet > 0 || deductedCapital > 0 || hensReduced > 0) {
+          setSuccessMsg(
+            isUr
+              ? `${saved.shedId} نقصان ریکارڈ (${saved.recordDate}) محفوظ ہو گیا! ${creditedUsers} سرمایہ کاروں پر لاگو: والٹ کٹوتی Rs. ${deductedWallet.toLocaleString()}، سرمایہ ایڈجسٹمنٹ Rs. ${deductedCapital.toLocaleString()}، کم شدہ مرغیاں ${hensReduced}۔`
+              : `${saved.shedId} Loss Entry (${saved.recordDate}) saved for ${creditedUsers} investor(s): Wallet Deducted -Rs. ${deductedWallet.toLocaleString()}, Capital Adjusted -Rs. ${deductedCapital.toLocaleString()}, Hens Reduced -${hensReduced}.`
+          );
+        } else {
+          setSuccessMsg(
+            isUr
+              ? `${saved.shedId} فارم ریکارڈ (${saved.recordDate}) محفوظ ہو گیا! اس تاریخ پر ${saved.shedId} کے ${creditedUsers} اہل سرمایہ کاروں کے والٹ میں Rs. ${creditedTotal.toLocaleString()} خودکار کریڈٹ کر دیے گئے۔`
+              : `${saved.shedId} Entry (${saved.recordDate}) saved! Auto-credited Rs. ${creditedTotal.toLocaleString()} directly to ${creditedUsers} eligible ${saved.shedId} investor wallet(s) for ${saved.recordDate}.`
+          );
+        }
         setNaturalMortalityCount('0');
         setEggsProduced('');
         setEggsSold('');
@@ -232,6 +252,9 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
         setMedicineVaccineCostPkr('0');
         setStaffSalariesPkr('0');
         setOtherFarmExpensesPkr('0');
+        setNaturalMortalityLossAdjustmentPkr('0');
+        setMudaribNegligenceRecorded(false);
+        setNegligenceNote('');
         setNotes('');
         setPeriodLabel('');
       } catch (err: any) {
@@ -307,8 +330,8 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
               </span>
               <span className="text-[11px] text-[#f4efe6]/70 font-mono">
                 {isUr
-                  ? `زندہ مرغیاں: ${latestRecord.aliveHensCount.toLocaleString()} • اموات: ${latestRecord.naturalMortalityCount} • انڈے فروخت: ${latestRecord.eggsSold.toLocaleString()} @ Rs. ${latestRecord.eggMarketPricePkr}`
-                  : `Alive: ${latestRecord.aliveHensCount.toLocaleString()} • Mortality: ${latestRecord.naturalMortalityCount} • Sold: ${latestRecord.eggsSold.toLocaleString()} @ Rs. ${latestRecord.eggMarketPricePkr}`}
+                  ? `زندہ مرغیاں: ${latestRecord.aliveHensCount.toLocaleString()} • اموات: ${latestRecord.naturalMortalityCount} • انڈے فروخت: ${latestRecord.eggsSold.toLocaleString()} (مارکیٹ ریٹ Rs. ${latestRecord.eggMarketPricePkr})`
+                  : `Alive: ${latestRecord.aliveHensCount.toLocaleString()} • Mortality: ${latestRecord.naturalMortalityCount} • Eggs Sold: ${latestRecord.eggsSold.toLocaleString()} (Market Rs. ${latestRecord.eggMarketPricePkr})`}
               </span>
             </div>
           </div>
@@ -757,6 +780,21 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
                   className="w-full rounded-xl border border-rose-500/30 bg-[#0a2618] px-3 py-2 text-xs text-[#f4efe6] font-mono focus:border-rose-400 focus:outline-none"
                 />
               </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-[#f4efe6]/80 mb-1">
+                  {isUr
+                    ? 'قدرتی اموات نقصان ایڈجسٹمنٹ (Mortality Adjustment - PKR)'
+                    : 'Natural Mortality Loss Adjustment (Optional - PKR)'}
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  value={naturalMortalityLossAdjustmentPkr}
+                  onChange={(e) => setNaturalMortalityLossAdjustmentPkr(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-xl border border-rose-500/30 bg-[#0a2618] px-3 py-2 text-xs text-[#f4efe6] font-mono focus:border-rose-400 focus:outline-none"
+                />
+              </div>
             </div>
 
             <div>
@@ -870,13 +908,58 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
               <span className="font-mono font-black text-emerald-300 text-sm">
                 Rs. {calc.investorPoolSharePkr.toLocaleString()}
               </span>
-              {calc.aliveHensCount > 0 && calc.investorProfitPerAliveHenPkr > 0 && (
-                <span className="block text-[10px] font-mono text-[#f3df88]/75 mt-0.5">
-                  ≈ Rs. {calc.investorProfitPerAliveHenPkr}/hen
+              {calc.aliveHensCount > 0 && calc.outcome === 'profit' && (
+                <span className="block text-[10px] font-mono text-[#f3df88]/85 mt-0.5">
+                  Rs. {calc.investorProfitPerAliveHenPkr}/hen
+                  {calc.investorProfitPerEggPkr > 0 ? ` • Rs. ${calc.investorProfitPerEggPkr}/egg` : ''}
+                </span>
+              )}
+              {calc.aliveHensCount > 0 && calc.outcome === 'loss' && (
+                <span className="block text-[10px] font-mono text-rose-300/85 mt-0.5">
+                  {calc.netProfitOrLossPerAliveHenPkr}/hen
+                  {calc.netProfitOrLossPerEggPkr !== 0 ? ` • ${calc.netProfitOrLossPerEggPkr}/egg` : ''}
                 </span>
               )}
             </div>
           </div>
+
+          {calc.outcome === 'loss' && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-950/30 p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-rose-200 font-semibold">
+                  {isUr
+                    ? 'خالص نقصان مضاربہ اصول: مضارب کا حصہ Rs. 0۔ پہلے ریزرو پھر ہر متاثرہ سرمایہ کار کے والٹ سے کٹوتی (منفی بیلنس -Rs. تک جا سکتا ہے)؛ بڑی اموات (≥5% یا ≥10 مرغیاں) یا بڑے نقصان پر فعال سرمایہ اور مرغیوں کی تعداد بھی متناسب کم ہوگی۔'
+                    : 'Net Loss Rule: Rs. 0 Mudarib share. Absorbed by Reserve first, then deducted from each investor’s Wallet balance (may go negative -Rs. ...); heavy mortality (≥5% or ≥10 dead hens) or major uncovered loss also proportionally reduces Active Capital & Active Hens.'}
+                </span>
+              </div>
+              <label className="flex items-center gap-2 text-[11px] text-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mudaribNegligenceRecorded}
+                  onChange={(e) => setMudaribNegligenceRecorded(e.target.checked)}
+                  className="rounded border-amber-400/50 bg-[#051a10]"
+                />
+                <span>
+                  {isUr
+                    ? 'ثابت شدہ مضارب غفلت / معاہدے کی خلاف ورزی (نقصان 100% پاک ہین فارم برداشت کرے گا)'
+                    : 'Proven Mudarib negligence / breach (100% of loss borne by Pak Hen Farm, Rs. 0 deducted from reserve or investors)'}
+                </span>
+              </label>
+              {mudaribNegligenceRecorded && (
+                <input
+                  type="text"
+                  value={negligenceNote}
+                  onChange={(e) => setNegligenceNote(e.target.value)}
+                  placeholder={
+                    isUr
+                      ? 'غفلت / ذمہ داری کی تفصیل درج کریں'
+                      : 'Audit note for proven negligence / breach liability'
+                  }
+                  className="w-full rounded-xl border border-amber-500/40 bg-[#051a10] px-3 py-1.5 text-xs text-[#f4efe6] focus:border-amber-400 focus:outline-none"
+                />
+              )}
+            </div>
+          )}
 
           <button
             type="submit"

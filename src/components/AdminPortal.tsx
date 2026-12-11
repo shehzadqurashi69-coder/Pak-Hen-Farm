@@ -4683,8 +4683,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                   </div>
                   <p className="text-xs text-[#f4efe6]/60 leading-relaxed">
                     {isUr
-                      ? 'اس شیڈ کے روزانہ انڈے اور ٹوٹے ہوئے انڈوں کی تعداد درج کریں۔ نقصان صرف اسی شیڈ کے سرمایہ کاروں میں ان کی فعال مرغیوں کے تناسب سے تقسیم ہو گا۔'
-                      : 'Log daily collected eggs and cracked/damaged eggs for this shed independently. Cracked-egg loss (Count × Rs. 30) is deducted proportionally strictly from investors holding active hens in this shed.'}
+                      ? 'اس شیڈ کے روزانہ انڈے اور ٹوٹے ہوئے انڈوں کی تعداد درج کریں۔ حقیقی پیداوار اور نقصان کی تقسیم صرف اسی شیڈ کے فعال سرمایہ کاروں میں فی مرغی تناسب سے ہوتی ہے۔'
+                      : 'Log daily collected eggs and cracked/damaged eggs for this shed independently. Actual shed output and loss tracking applies strictly to active investors in this shed on a fair per-hen Mudarabah basis.'}
                   </p>
                   <form onSubmit={handleUpdateCracking} className="space-y-3">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -4819,8 +4819,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                     </p>
                     <p className="text-[11px] font-mono text-[#f4efe6]/75">
                       {isUr
-                        ? 'مثال: اگر شیڈ میں 5,000 مرغیاں ہوں اور 50 انڈے ٹوٹیں → 1,000 مرغیوں والے کا نقصان 10 انڈے (300 روپے) اور 500 مرغیوں والے کا نقصان 5 انڈے (150 روپے) ہو گا۔'
-                        : 'Example: 5,000 hens & 50 cracked eggs → 1,000-hen investor bears 10 eggs (-Rs. 300 → Net Rs. 29,700); 500-hen investor bears 5 eggs (-Rs. 150 → Net Rs. 14,850).'}
+                        ? 'اصول: یومیہ فارم انٹری میں حقیقی آمدن مائنس حقیقی اخراجات سے خالص نفع 50/50 تقسیم ہوتا ہے اور ہر شیڈ میں ہر فعال مرغی کو یکساں فی مرغی حصہ ملتا ہے۔'
+                        : 'Formula: Daily Farm Entry calculates Actual Revenue minus Actual Expenses, splits Net Profit 50/50, and distributes the 50% Investor Pool equally per active hen in that shed.'}
                     </p>
                   </div>
                 )}

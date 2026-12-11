@@ -203,7 +203,11 @@ export const WalletView: React.FC<WalletViewProps> = ({
                 : `Rs. ${user.walletBalance.toLocaleString()}`}
             </div>
             <p className="text-xs text-[#143d24] font-bold mt-1">
-              {isUr
+              {user.walletBalance < 0
+                ? isUr
+                  ? 'نقصان والے دن والٹ سے کٹوتی کے باعث منفی بیلنس — آئندہ فارم منافع پہلے اسے پورا کرے گا (قابلِ نکلوائی: Rs. 0)'
+                  : 'Negative balance after Mudarabah loss deduction — future farm profits offset this first (Withdrawable: Rs. 0)'
+                : isUr
                 ? '100% حقیقی نقد رقم • 50/50 شرعی مضاربہ نفع و نقصان شراکت داری (کوئی مقررہ ریٹ نہیں)'
                 : '100% Real Cash Balance • 50/50 Shariah Mudarabah Profit & Loss Sharing'}
             </p>
@@ -460,19 +464,33 @@ export const WalletView: React.FC<WalletViewProps> = ({
               Mudarabah
             </div>
             <span className="text-[11px] text-[#f4efe6]/60 block mt-0.5">
-              {isUr ? 'مرغی منہا نہیں ہوتی، مالی کٹوتی مساوی ہوتی ہے' : 'Hens never deducted; losses shared proportionally'}
+              {isUr
+                ? 'پہلے والٹ سے کٹوتی؛ بڑی اموات یا بڑے نقصان پر سرمایہ اور مرغیاں متناسب ایڈجسٹ'
+                : 'Wallet deducted first; heavy mortality or uncovered loss adjusts capital & hens'}
             </span>
           </div>
 
           <div className="rounded-2xl border border-emerald-500/30 bg-[#051a10]/80 p-4">
             <span className="text-[10px] font-bold text-emerald-300 uppercase block mb-1">
-              {isUr ? 'خالص والٹ کریڈٹ' : 'Net Wallet Credit'}
+              {isUr ? 'خالص والٹ بیلنس' : 'Net Wallet Balance'}
             </span>
-            <div className="text-xl font-black font-mono text-emerald-400">
-              Rs. {(user.walletBalance || 0).toLocaleString()}
+            <div
+              className={`text-xl font-black font-mono ${
+                (user.walletBalance || 0) < 0 ? 'text-rose-400' : 'text-emerald-400'
+              }`}
+            >
+              {(user.walletBalance || 0) < 0
+                ? `-Rs. ${Math.abs(user.walletBalance || 0).toLocaleString()}`
+                : `Rs. ${(user.walletBalance || 0).toLocaleString()}`}
             </div>
             <span className="text-[11px] text-[#f4efe6]/60 block mt-0.5">
-              {isUr ? 'نکلوائی کیلئے مکمل دستیاب' : 'Ready for Instant Withdrawal'}
+              {(user.walletBalance || 0) < 0
+                ? isUr
+                  ? 'نقصان ایڈجسٹمنٹ باقی (قابلِ نکلوائی: Rs. 0)'
+                  : 'Loss adjustment due (Withdrawable: Rs. 0)'
+                : isUr
+                ? 'نکلوائی کیلئے مکمل دستیاب'
+                : 'Ready for Instant Withdrawal'}
             </span>
           </div>
         </div>
@@ -486,44 +504,89 @@ export const WalletView: React.FC<WalletViewProps> = ({
           {recentCollections.length === 0 ? (
             <div className="rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/60 p-6 text-center text-xs text-[#f4efe6]/50">
               <Egg className="h-6 w-6 text-[#d4af37]/50 mx-auto mb-1.5" />
-              <p>{isUr ? 'ابھی تک کوئی یومیہ کلیکشن ریکارڈ موجود نہیں ہے۔' : 'No daily collection records yet. Click "Collect Daily Eggs" on your dashboard every 24 hours.'}</p>
+              <p>{isUr ? 'ابھی تک کوئی یومیہ کلیکشن ریکارڈ موجود نہیں ہے۔' : 'No daily distribution records yet. Entries post automatically whenever Admin submits a Daily Farm Entry.'}</p>
             </div>
           ) : (
             <div className="space-y-2">
-              {recentCollections.map((col) => (
-                <div
-                  key={col.id}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/80 p-3.5 text-xs"
-                >
-                  <div>
-                    <div className="flex items-center gap-2 mb-1 flex-wrap">
-                      <span className="font-bold text-[#f3df88]">
-                        +{col.eggsCollected} {isUr ? 'انڈے' : 'Eggs'}
-                      </span>
-                      <span className="font-mono text-[11px] text-[#f4efe6]/60">
-                        (Gross: Rs. {((col.normalIncome || col.cashEarned || 0) + (col.shedLossDeduction || 0)).toLocaleString()})
-                      </span>
-                      {col.shedLossDeduction && col.shedLossDeduction > 0 ? (
-                        <span className="px-2 py-0.5 rounded-full bg-rose-950/80 text-rose-300 border border-rose-500/40 text-[10px] font-bold">
-                          -{col.shedLossDeduction} Rs. {isUr ? 'شیڈ نقصان' : 'Shed Loss'}
+              {recentCollections.map((col) => {
+                const isLossDay =
+                  col.farmOutcome === 'loss' ||
+                  (Number(col.walletDeductionPkr) || 0) > 0 ||
+                  (Number(col.capitalLossDeductionPkr) || 0) > 0;
+                const totalLoss = Math.max(
+                  Number(col.shedLossDeduction) || 0,
+                  (Number(col.walletDeductionPkr) || 0) + (Number(col.capitalLossDeductionPkr) || 0)
+                );
+                return (
+                  <div
+                    key={col.id}
+                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border p-3.5 text-xs ${
+                      isLossDay
+                        ? 'border-rose-500/35 bg-rose-950/20'
+                        : 'border-[#d4af37]/20 bg-[#051a10]/80'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center gap-2 mb-1 flex-wrap">
+                        <span className="font-bold text-[#f3df88]">
+                          +{col.eggsCollected} {isUr ? 'انڈے' : 'Eggs'}
                         </span>
-                      ) : null}
+                        {col.shedId && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#0a2618] border border-[#d4af37]/30 font-mono text-[10px] font-bold text-[#f3df88]">
+                            {col.shedId}
+                          </span>
+                        )}
+                        {(Number(col.walletDeductionPkr) || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-rose-950/80 text-rose-300 border border-rose-500/40 text-[10px] font-bold font-mono">
+                            {isUr ? 'والٹ کٹوتی:' : 'Wallet:'} -Rs. {(col.walletDeductionPkr || 0).toLocaleString()}
+                          </span>
+                        )}
+                        {(Number(col.capitalLossDeductionPkr) || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-950/80 text-amber-200 border border-amber-500/40 text-[10px] font-bold font-mono">
+                            {isUr ? 'سرمایہ ایڈجسٹمنٹ:' : 'Capital:'} -Rs. {(col.capitalLossDeductionPkr || 0).toLocaleString()}
+                          </span>
+                        )}
+                        {(Number(col.hensReduced) || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-rose-950/90 text-rose-200 border border-rose-400/50 text-[10px] font-bold font-mono">
+                            -{col.hensReduced} {isUr ? 'مرغیاں' : 'Hens'}
+                          </span>
+                        )}
+                        {!isLossDay && col.shedLossDeduction && col.shedLossDeduction > 0 ? (
+                          <span className="px-2 py-0.5 rounded-full bg-rose-950/80 text-rose-300 border border-rose-500/40 text-[10px] font-bold">
+                            -{col.shedLossDeduction} Rs. {isUr ? 'شیڈ نقصان' : 'Shed Loss'}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="text-[11px] text-[#f4efe6]/50">
+                        {col.dailyFarmRecordDate || col.date || new Date(col.timestamp).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')} • {col.hensCount}{' '}
+                        {isUr ? 'مرغیاں' : 'Hens'}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[#f4efe6]/50">
-                      {new Date(col.timestamp).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')} • {col.hensCount} {isUr ? 'مرغیاں' : 'Hens'}
-                    </div>
-                  </div>
 
-                  <div className="text-right">
-                    <div className="font-bold text-sm text-emerald-400 font-mono">
-                      +Rs. {col.cashEarned.toLocaleString()}
+                    <div className="text-right">
+                      {isLossDay ? (
+                        <>
+                          <div className="font-bold text-sm text-rose-400 font-mono">
+                            -Rs. {totalLoss.toLocaleString()}
+                          </div>
+                          <span className="text-[10px] text-rose-300/85 font-bold">
+                            {isUr ? 'نقصان دن کٹوتی' : 'Loss Day Deduction'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <div className="font-bold text-sm text-emerald-400 font-mono">
+                            +Rs. {col.cashEarned.toLocaleString()}
+                          </div>
+                          <span className="text-[10px] text-emerald-300/80 font-bold">
+                            {isUr ? 'والٹ میں شامل' : 'Credited to Wallet'}
+                          </span>
+                        </>
+                      )}
                     </div>
-                    <span className="text-[10px] text-emerald-300/80 font-bold">
-                      {isUr ? 'والٹ میں شامل' : 'Credited to Wallet'}
-                    </span>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -737,20 +737,24 @@ export interface DailyFarmRecordCalculation {
   medicineVaccineCostPkr: number;
   staffSalariesPkr: number;
   otherFarmExpensesPkr: number;
+  naturalMortalityLossAdjustmentPkr: number;
   totalExpensesPkr: number;
   netProfitOrLossPkr: number;
   outcome: 'profit' | 'loss' | 'breakeven';
   mudaribSharePkr: number; // 50% Pak Hen Farm (Mudarib) on Net Profit > 0; strictly Rs. 0 on Loss/Break-even
   investorPoolSharePkr: number; // 50% Investor Pool on Net Profit > 0; Rs. 0 on Loss/Break-even
   investorProfitPerAliveHenPkr: number;
+  netProfitOrLossPerAliveHenPkr: number;
+  netProfitOrLossPerEggPkr: number;
+  investorProfitPerEggPkr: number;
   eggsProducedPerAliveHen: number;
 }
 
 /**
- * Automatically computes Gross Revenue, Total Expenses, Net Profit/Loss, and 50/50 Mudarabah Shares
- * from Admin's actual daily/periodic farm figures:
+ * Automatically computes Gross Revenue, Total Expenses, Net Profit/Loss, per-hen/per-egg rates,
+ * and 50/50 Mudarabah Shares from Admin's actual daily/periodic farm figures:
  *   Gross Revenue = (Eggs Sold * Actual Egg Market Price) + Other Farm Income
- *   Total Expenses = Feed + Medicine/Vaccines + Staff Salaries + Other Farm Expenses
+ *   Total Expenses = Feed + Medicine/Vaccines + Staff Salaries + Other Farm Expenses + Mortality Adjustment
  *   Net Profit/Loss = Gross Revenue - Total Expenses
  *   If Net Profit > 0 -> 50% Mudarib / 50% Investor Pool
  *   If Net Loss <= 0  -> Rs. 0 Mudarib share & fee, Rs. 0 profit pool (loss handled per Reserve-first Mudarabah rules)
@@ -768,6 +772,7 @@ export function calculateDailyFarmRecordFinancials(
     | 'medicineVaccineCostPkr'
     | 'staffSalariesPkr'
     | 'otherFarmExpensesPkr'
+    | 'naturalMortalityLossAdjustmentPkr'
   >
 ): DailyFarmRecordCalculation {
   const aliveHensCount = Math.max(0, Math.floor(Number(input.aliveHensCount) || 0));
@@ -781,12 +786,21 @@ export function calculateDailyFarmRecordFinancials(
   const medicineVaccineCostPkr = Math.max(0, Number(input.medicineVaccineCostPkr) || 0);
   const staffSalariesPkr = Math.max(0, Number(input.staffSalariesPkr) || 0);
   const otherFarmExpensesPkr = Math.max(0, Number(input.otherFarmExpensesPkr) || 0);
+  const naturalMortalityLossAdjustmentPkr = Math.max(
+    0,
+    Number(input.naturalMortalityLossAdjustmentPkr) || 0
+  );
 
   const eggSalesRevenuePkr = Math.round(eggsSold * eggMarketPricePkr * 100) / 100;
   const grossRevenuePkr = Math.round((eggSalesRevenuePkr + otherFarmIncomePkr) * 100) / 100;
   const totalExpensesPkr =
     Math.round(
-      (feedCostPkr + medicineVaccineCostPkr + staffSalariesPkr + otherFarmExpensesPkr) * 100
+      (feedCostPkr +
+        medicineVaccineCostPkr +
+        staffSalariesPkr +
+        otherFarmExpensesPkr +
+        naturalMortalityLossAdjustmentPkr) *
+        100
     ) / 100;
 
   const netProfitOrLossPkr = Math.round((grossRevenuePkr - totalExpensesPkr) * 100) / 100;
@@ -803,6 +817,18 @@ export function calculateDailyFarmRecordFinancials(
   const investorProfitPerAliveHenPkr =
     aliveHensCount > 0 && investorPoolSharePkr > 0
       ? Math.round((investorPoolSharePkr / aliveHensCount) * 100) / 100
+      : 0;
+
+  const netProfitOrLossPerAliveHenPkr =
+    aliveHensCount > 0 ? Math.round((netProfitOrLossPkr / aliveHensCount) * 100) / 100 : 0;
+
+  const eggDenominator = eggsSold > 0 ? eggsSold : eggsProduced;
+  const netProfitOrLossPerEggPkr =
+    eggDenominator > 0 ? Math.round((netProfitOrLossPkr / eggDenominator) * 100) / 100 : 0;
+
+  const investorProfitPerEggPkr =
+    eggDenominator > 0 && investorPoolSharePkr > 0
+      ? Math.round((investorPoolSharePkr / eggDenominator) * 100) / 100
       : 0;
 
   const eggsProducedPerAliveHen =
@@ -823,12 +849,16 @@ export function calculateDailyFarmRecordFinancials(
     medicineVaccineCostPkr,
     staffSalariesPkr,
     otherFarmExpensesPkr,
+    naturalMortalityLossAdjustmentPkr,
     totalExpensesPkr,
     netProfitOrLossPkr,
     outcome,
     mudaribSharePkr,
     investorPoolSharePkr,
     investorProfitPerAliveHenPkr,
+    netProfitOrLossPerAliveHenPkr,
+    netProfitOrLossPerEggPkr,
+    investorProfitPerEggPkr,
     eggsProducedPerAliveHen,
   };
 }
@@ -1003,12 +1033,22 @@ export function filterDailyFarmRecordsForUserSheds(
     return [];
   }
   const assignedSet = new Set(assignedShedIds);
-  return records.filter((r) => {
-    if (!r || !r.id) return false;
-    const sid = (r.shedId || 'ALL').trim();
-    return sid === 'ALL' || assignedSet.has(sid);
-  });
+  return records
+    .filter((r) => {
+      if (!r || !r.id) return false;
+      const sid = (r.shedId || 'ALL').trim();
+      return sid === 'ALL' || assignedSet.has(sid);
+    })
+    .sort((a, b) => {
+      const dateCmp = String(b.recordDate || '').localeCompare(String(a.recordDate || ''));
+      if (dateCmp !== 0) return dateCmp;
+      return String(b.recordedAt || '').localeCompare(String(a.recordedAt || ''));
+    });
 }
+
+export const HEAVY_MORTALITY_RATIO_THRESHOLD = 0.05; // >= 5% single-entry flock drop triggers proportional hen & capital reduction
+export const HEAVY_MORTALITY_COUNT_THRESHOLD = 10; // OR >= 10 dead hens in a single shed entry
+export const HEN_UNIT_CAPITAL_PKR = 1000; // Canonical capital unit per hen (Rs. 1,000)
 
 export interface DailyAutoDistributionAllocation {
   userId: string;
@@ -1019,10 +1059,18 @@ export interface DailyAutoDistributionAllocation {
   activeCapitalInShedPkr: number;
   activeDays: number;
   capitalTimeWeight: number;
-  shareRatio: number; // 0..1
+  shareRatio: number; // 0..1 (strictly proportional to activeHensInShed / effectiveShedHens)
   eggsShare: number;
   walletCreditPkr: number; // > 0 on Net Profit days; 0 on Net Loss / Break-Even days
-  proportionalLossNotePkr: number;
+  walletDeductionPkr: number; // > 0 on Net Loss days (deducted from walletBalance first, may push wallet negative)
+  walletDeltaPkr: number; // +walletCreditPkr on profit days, -walletDeductionPkr on loss days
+  walletBalanceBeforePkr: number;
+  walletBalanceAfterPkr: number; // Can be negative (-Rs. ...) when wallet reaches 0 or is already 0
+  proportionalLossNotePkr: number; // Total transparent loss share for this date (wallet + capital)
+  capitalLossDeductionPkr: number; // Principal capital deducted on heavy mortality or major uncovered loss
+  hensReduced: number; // Active hens reduced proportionally in this shed on heavy mortality / major uncovered loss
+  activeHensAfterInShed: number;
+  capitalAdjustmentReason?: 'heavy_mortality' | 'uncovered_loss' | 'both';
 }
 
 export interface DailyAutoDistributionPlan {
@@ -1030,23 +1078,150 @@ export interface DailyAutoDistributionPlan {
   recordDate: string;
   eligibleInvestorsCount: number;
   totalEligibleHensInShed: number;
+  effectiveShedHens: number;
+  perHenInvestorProfitPkr: number;
+  perEggInvestorProfitPkr: number;
   totalEligibleCapitalInShedPkr: number;
   totalCapitalTimeWeight: number;
   totalWalletCreditPkr: number;
+  totalWalletDeductionPkr: number;
+  reserveBeforePkr: number;
+  reserveOffsetUsedPkr: number;
+  reserveAfterPkr: number;
+  investorCapitalLossPoolPkr: number;
+  mudaribLiabilityPkr: number;
+  heavyMortalityTriggered: boolean;
+  mortalityDropRatio: number;
+  totalCapitalLossDeductionPkr: number;
+  totalHensReduced: number;
   allocations: DailyAutoDistributionAllocation[];
 }
 
 /**
- * Calculates every eligible investor's automatic wallet credit when Admin submits/publishes
- * a Daily Farm Entry for a specific shed (or 'ALL').
+ * Pure helper that proportionally reduces a user's active hens and active capital in a target shed
+ * when heavy mortality or a major uncovered Mudarabah loss occurs.
+ * - Preserves all packages in history (marks zeroed packages `status: 'settled'` instead of deleting).
+ * - Never touches unrelated sheds, walletBalance, or transaction history.
+ */
+export function applyShedCapitalAndHenReductionToUser(
+  user: Pick<UserAccount, 'packages' | 'activeHens'>,
+  targetShedId: string,
+  hensToReduce: number,
+  capitalToReducePkr: number,
+  now: Date = new Date()
+): {
+  updatedPackages: PurchasedPackage[];
+  updatedActiveHens: number;
+  actualHensReduced: number;
+  actualCapitalReducedPkr: number;
+} {
+  const cleanShed = (targetShedId || 'ALL').trim() || 'ALL';
+  const cleanHensTarget = Math.max(0, Math.floor(Number(hensToReduce) || 0));
+  const cleanCapTarget = Math.max(0, Math.round(Number(capitalToReducePkr) || 0));
+  const origPkgs = Array.isArray(user.packages) ? user.packages : [];
+
+  if (cleanHensTarget <= 0 && cleanCapTarget <= 0) {
+    const activeCount =
+      origPkgs.length > 0
+        ? origPkgs.filter((p) => isPackageActive(p, now)).reduce((s, p) => s + Math.max(0, Number(p.hens) || 0), 0)
+        : Math.max(0, Math.floor(Number(user.activeHens) || 0));
+    return {
+      updatedPackages: origPkgs,
+      updatedActiveHens: activeCount,
+      actualHensReduced: 0,
+      actualCapitalReducedPkr: 0,
+    };
+  }
+
+  // Legacy user with empty packages array
+  if (origPkgs.length === 0) {
+    const legacyHens = Math.max(0, Math.floor(Number(user.activeHens) || 0));
+    const canReduce = cleanShed === 'ALL' || cleanShed === 'Shed-101';
+    const actualHensReduced = canReduce ? Math.min(legacyHens, cleanHensTarget) : 0;
+    const actualCapitalReducedPkr = canReduce
+      ? Math.min(legacyHens * HEN_UNIT_CAPITAL_PKR, Math.max(cleanCapTarget, actualHensReduced * HEN_UNIT_CAPITAL_PKR))
+      : 0;
+    return {
+      updatedPackages: [],
+      updatedActiveHens: Math.max(0, legacyHens - actualHensReduced),
+      actualHensReduced,
+      actualCapitalReducedPkr,
+    };
+  }
+
+  let remainingHens = cleanHensTarget;
+  let remainingCap = cleanCapTarget;
+  let actualHensReduced = 0;
+  let actualCapitalReducedPkr = 0;
+
+  const updatedPackages: PurchasedPackage[] = origPkgs.map((pkg) => {
+    if (remainingHens <= 0 && remainingCap <= 0) return pkg;
+    if (!isPackageActive(pkg, now)) return pkg;
+    const pkgShed = (pkg.shedId || 'Shed-101').trim() || 'Shed-101';
+    if (cleanShed !== 'ALL' && pkgShed !== cleanShed) return pkg;
+
+    const currentHens = Math.max(0, Math.floor(Number(pkg.hens) || 0));
+    const currentCap = Math.max(0, Math.round(Number(pkg.purchasePrice) || currentHens * HEN_UNIT_CAPITAL_PKR));
+    if (currentHens <= 0 && currentCap <= 0) return pkg;
+
+    const unitPrice = currentHens > 0 ? currentCap / currentHens : HEN_UNIT_CAPITAL_PKR;
+    const deductHens = Math.min(currentHens, remainingHens);
+    const desiredCapFromHens = Math.round(deductHens * unitPrice);
+    const deductCap = Math.min(
+      currentCap,
+      remainingCap > 0 ? Math.min(currentCap, Math.max(desiredCapFromHens, Math.min(remainingCap, currentCap))) : desiredCapFromHens
+    );
+
+    const nextHens = Math.max(0, currentHens - deductHens);
+    const nextCap = nextHens === 0 ? 0 : Math.max(0, currentCap - deductCap);
+    const appliedCap = Math.max(0, currentCap - nextCap);
+
+    remainingHens = Math.max(0, remainingHens - deductHens);
+    remainingCap = Math.max(0, remainingCap - appliedCap);
+    actualHensReduced += deductHens;
+    actualCapitalReducedPkr += appliedCap;
+
+    return {
+      ...pkg,
+      hens: nextHens,
+      purchasePrice: nextCap,
+      active: nextHens > 0 ? pkg.active : false,
+    };
+  });
+
+  const updatedActiveHens = updatedPackages
+    .filter((p) => isPackageActive(p, now))
+    .reduce((s, p) => s + Math.max(0, Math.floor(Number(p.hens) || 0)), 0);
+
+  return {
+    updatedPackages,
+    updatedActiveHens,
+    actualHensReduced,
+    actualCapitalReducedPkr,
+  };
+}
+
+/**
+ * Calculates every eligible investor's automatic wallet credit (on Net Profit days),
+ * wallet deduction & negative balance handling (on Net Loss days), and proportional
+ * principal capital + active hen reduction (on heavy mortality or major uncovered losses)
+ * when Admin submits/publishes a Daily Farm Entry for a specific shed (or 'ALL').
  *
  * Rules strictly enforced:
- * - No 90-day package expiry limit (ongoing Mudarabah).
- * - No 24-hour waiting timer: eligible immediately once package is activated on or before recordDate.
- * - Uses ONLY packages in the target shed (or all sheds if record.shedId === 'ALL'), NEVER accountCreatedAt.
- * - Weighted proportionally by (activeCapitalInShedPkr * activeDays) per 50/50 Mudarabah rules.
- * - On Net Profit > 0: distributes 100% of the 50% Investor Pool deterministically with zero rounding drift.
- * - On Net Loss <= 0: posts transparent Rs. 0 ledger entry without ever reducing/wiping existing wallet balances.
+ * - Profit Day (netProfitOrLossPkr > 0): 50% Pak Hen Farm (Mudarib) / 50% Investor Pool,
+ *   fairly per active hen in that shed (`effectiveShedHens = max(aliveHensCount, totalEligibleHensInShed)`).
+ * - Loss Day (netProfitOrLossPkr < 0):
+ *   1. If proven Mudarib negligence/breach is recorded -> 100% borne by Pak Hen Farm (`mudaribLiabilityPkr`),
+ *      Rs. 0 deducted from reserve, wallet, or investor capital.
+ *   2. Normal operational/mortality loss -> Rs. 0 Mudarib share/fee; first absorb from Profit Reserve.
+ *      - Heavy mortality (>= 5% flock drop OR >= 10 dead hens in shed) deducts dead hens proportionally
+ *        from affected investors' active hens and Active Capital in that shed (without double-counting
+ *        any mortality loss adjustment already entered in expenses).
+ *      - Operational loss deducts from each investor's Wallet balance FIRST.
+ *      - If Wallet reaches 0 or is already 0:
+ *        - Routine uncovered remainder (< 1 hen unit = Rs. 1,000) stays clearly as a negative Wallet balance (`-Rs. ...`).
+ *        - Major uncovered loss (>= 1 hen unit = Rs. 1,000) deducts whole hen units from Active Capital & Active Hens,
+ *          and any sub-hen remainder stays visible as a negative Wallet balance (`-Rs. ...`).
  */
 export function calculateDailyAutoDistributions(
   record: DailyFarmRecord,
@@ -1054,9 +1229,10 @@ export function calculateDailyAutoDistributions(
     Pick<
       UserAccount,
       'id' | 'fullName' | 'email' | 'role' | 'status' | 'packages' | 'activeHens' | 'capitalLossAdjustmentsTotal'
-    >
+    > & { walletBalance?: number }
   >,
-  now: Date = new Date()
+  now: Date = new Date(),
+  currentReserveBalancePkr: number = 0
 ): DailyAutoDistributionPlan {
   const targetShedId = (record.shedId || 'ALL').trim() || 'ALL';
   // End-of-day cutoff for recordDate (UTC end-of-day) so any package activated on or before recordDate qualifies
@@ -1069,6 +1245,7 @@ export function calculateDailyAutoDistributions(
     userId: string;
     userName: string;
     userEmail: string;
+    walletBalanceBeforePkr: number;
     activeHensInShed: number;
     activeCapitalInShedPkr: number;
     activeDays: number;
@@ -1080,6 +1257,7 @@ export function calculateDailyAutoDistributions(
     if (u.status === 'banned' || u.status === 'suspended') continue;
 
     const pkgs = Array.isArray(u.packages) ? u.packages : [];
+    const currentWallet = Math.round((Number(u.walletBalance) || 0) * 100) / 100;
 
     // Legacy user without packages array: defaults to Shed-101, 1 active day minimum
     if (pkgs.length === 0) {
@@ -1087,7 +1265,7 @@ export function calculateDailyAutoDistributions(
       if (legacyHens <= 0) continue;
       if (targetShedId !== 'ALL' && targetShedId !== 'Shed-101') continue;
 
-      const grossCap = legacyHens * 1000;
+      const grossCap = legacyHens * HEN_UNIT_CAPITAL_PKR;
       const lossAdj = Math.max(0, Number(u.capitalLossAdjustmentsTotal) || 0);
       const netCap = Math.max(0, grossCap - lossAdj);
       if (netCap <= 0) continue;
@@ -1096,17 +1274,18 @@ export function calculateDailyAutoDistributions(
         userId: u.id,
         userName: u.fullName || 'Investor',
         userEmail: u.email || '',
+        walletBalanceBeforePkr: currentWallet,
         activeHensInShed: legacyHens,
         activeCapitalInShedPkr: netCap,
         activeDays: 1,
-        capitalTimeWeight: netCap,
+        capitalTimeWeight: legacyHens,
       });
       continue;
     }
 
     let hensInShed = 0;
     let grossCapInShed = 0;
-    let weightedSumInShed = 0;
+    let weightedDaysSum = 0;
 
     for (const pkg of pkgs) {
       if (!isPackageActive(pkg, evalDate)) continue;
@@ -1117,22 +1296,22 @@ export function calculateDailyAutoDistributions(
       if (!Number.isFinite(startTs) || startTs > recordEndMs) continue;
 
       const pkgHens = Math.max(0, Math.floor(Number(pkg.hens) || 0));
-      const pkgCap = Math.max(0, Number(pkg.purchasePrice) || pkgHens * 1000);
+      const pkgCap = Math.max(0, Number(pkg.purchasePrice) || pkgHens * HEN_UNIT_CAPITAL_PKR);
       if (pkgHens <= 0 || pkgCap <= 0) continue;
 
-      // Active days strictly from package activation timestamp to recordDate (min 1 day on purchase day)
-      const activeDays = Math.max(1, Math.floor((recordEndMs - startTs) / MS_PER_DAY) + 1);
+      // Informational cumulative active days since activation (min 1 day on purchase day)
+      const pkgActiveDays = Math.max(1, Math.floor((recordEndMs - startTs) / MS_PER_DAY) + 1);
       hensInShed += pkgHens;
       grossCapInShed += pkgCap;
-      weightedSumInShed += pkgCap * activeDays;
+      weightedDaysSum += pkgHens * pkgActiveDays;
     }
 
-    if (hensInShed <= 0 || grossCapInShed <= 0 || weightedSumInShed <= 0) continue;
+    if (hensInShed <= 0 || grossCapInShed <= 0) continue;
 
     // Account for any prior Mudarabah capital loss deductions proportionally
     const totalUserGrossCap = pkgs
       .filter((p) => isPackageActive(p, evalDate))
-      .reduce((s, p) => s + Math.max(0, Number(p.purchasePrice) || (Number(p.hens) || 0) * 1000), 0);
+      .reduce((s, p) => s + Math.max(0, Number(p.purchasePrice) || (Number(p.hens) || 0) * HEN_UNIT_CAPITAL_PKR), 0);
     const totalLossAdj = Math.max(0, Number(u.capitalLossAdjustmentsTotal) || 0);
     const netScale =
       totalUserGrossCap > 0 ? Math.max(0, Math.min(1, (totalUserGrossCap - totalLossAdj) / totalUserGrossCap)) : 1;
@@ -1140,75 +1319,288 @@ export function calculateDailyAutoDistributions(
     const netCapInShed = Math.round(grossCapInShed * netScale);
     if (netCapInShed <= 0) continue;
 
-    const avgActiveDays = Math.max(1, Math.round((weightedSumInShed / grossCapInShed) * 100) / 100);
-    const capitalTimeWeight = Math.round(weightedSumInShed * netScale * 100) / 100;
+    const avgActiveDays = Math.max(1, Math.round((weightedDaysSum / hensInShed) * 100) / 100);
 
     entries.push({
       userId: u.id,
       userName: u.fullName || 'Investor',
       userEmail: u.email || '',
+      walletBalanceBeforePkr: currentWallet,
       activeHensInShed: hensInShed,
       activeCapitalInShedPkr: netCapInShed,
       activeDays: avgActiveDays,
-      capitalTimeWeight,
+      // For a single daily entry, weight is strictly 1 day * activeHensInShed (fair per-hen parity)
+      capitalTimeWeight: hensInShed,
     });
   }
 
   const totalEligibleHensInShed = entries.reduce((s, e) => s + e.activeHensInShed, 0);
   const totalEligibleCapitalInShedPkr = entries.reduce((s, e) => s + e.activeCapitalInShedPkr, 0);
-  const totalCapitalTimeWeight = entries.reduce((s, e) => s + e.capitalTimeWeight, 0);
+  const recordAliveHens = Math.max(0, Math.floor(Number(record.aliveHensCount) || 0));
+  const deadHensCount = Math.max(0, Math.floor(Number(record.naturalMortalityCount) || 0));
+
+  // Heavy mortality detection: >= 5% single-entry flock drop OR >= 10 dead hens in that shed
+  const preMortalityShedHens = Math.max(recordAliveHens + deadHensCount, totalEligibleHensInShed);
+  const mortalityDropRatio =
+    deadHensCount > 0 && preMortalityShedHens > 0
+      ? Math.min(1, Math.round((deadHensCount / preMortalityShedHens) * 1000000) / 1000000)
+      : 0;
+  const heavyMortalityTriggered =
+    record.mudaribNegligenceRecorded !== true &&
+    deadHensCount > 0 &&
+    (mortalityDropRatio >= HEAVY_MORTALITY_RATIO_THRESHOLD ||
+      deadHensCount >= HEAVY_MORTALITY_COUNT_THRESHOLD);
+
+  // On heavy mortality days, measure each investor's share against pre-mortality flock so proportions stay exact
+  const effectiveShedHens = heavyMortalityTriggered
+    ? Math.max(preMortalityShedHens, totalEligibleHensInShed)
+    : Math.max(recordAliveHens, totalEligibleHensInShed);
+  const totalCapitalTimeWeight = totalEligibleHensInShed;
 
   const isProfitDay = record.netProfitOrLossPkr > 0 && record.investorPoolSharePkr > 0;
   const investorPool = isProfitDay ? Math.round(record.investorPoolSharePkr) : 0;
-  const grossLoss = record.netProfitOrLossPkr < 0 ? Math.abs(record.netProfitOrLossPkr) : 0;
+  const grossLoss =
+    record.netProfitOrLossPkr < 0 ? Math.round(Math.abs(record.netProfitOrLossPkr) * 100) / 100 : 0;
   const totalEggsProduced = Math.max(0, Math.floor(Number(record.eggsProduced) || 0));
+  const totalEggsSold = Math.max(0, Math.floor(Number(record.eggsSold) || 0));
+  const eggDenominator = totalEggsSold > 0 ? totalEggsSold : totalEggsProduced;
 
-  const allocations: DailyAutoDistributionAllocation[] = entries.map((entry) => {
-    const weightRatio = totalCapitalTimeWeight > 0 ? entry.capitalTimeWeight / totalCapitalTimeWeight : 0;
-    const henRatio = totalEligibleHensInShed > 0 ? entry.activeHensInShed / totalEligibleHensInShed : 0;
-    const eggsShare = Math.round(totalEggsProduced * henRatio);
-    const walletCreditPkr = isProfitDay ? Math.floor(investorPool * weightRatio) : 0;
-    const proportionalLossNotePkr = grossLoss > 0 ? Math.round(grossLoss * weightRatio) : 0;
+  const perHenInvestorProfitPkr =
+    isProfitDay && effectiveShedHens > 0
+      ? Math.round((investorPool / effectiveShedHens) * 100) / 100
+      : 0;
+  const perEggInvestorProfitPkr =
+    isProfitDay && eggDenominator > 0
+      ? Math.round((investorPool / eggDenominator) * 100) / 100
+      : 0;
+
+  // Loss absorption waterfall:
+  // 1) Proven Mudarib negligence -> 100% Mudarib liability (Rs. 0 from reserve, wallet, or investor capital)
+  // 2) Normal loss -> Reserve absorbs first; remainder split into heavy mortality capital reduction + operational wallet/capital deduction
+  const reserveBeforePkr = Math.round(Math.max(0, Number(currentReserveBalancePkr) || 0) * 100) / 100;
+  let reserveOffsetUsedPkr = 0;
+  let reserveAfterPkr = reserveBeforePkr;
+  let postReserveLossPoolPkr = 0;
+  let mudaribLiabilityPkr = 0;
+
+  if (grossLoss > 0) {
+    if (record.mudaribNegligenceRecorded === true) {
+      mudaribLiabilityPkr = grossLoss;
+      reserveOffsetUsedPkr = 0;
+      reserveAfterPkr = reserveBeforePkr;
+      postReserveLossPoolPkr = 0;
+    } else {
+      reserveOffsetUsedPkr = Math.round(Math.min(reserveBeforePkr, grossLoss) * 100) / 100;
+      reserveAfterPkr = Math.round(Math.max(0, reserveBeforePkr - reserveOffsetUsedPkr) * 100) / 100;
+      postReserveLossPoolPkr = Math.round(Math.max(0, grossLoss - reserveOffsetUsedPkr) * 100) / 100;
+    }
+  }
+
+  // Avoid double-charging mortality loss adjustment when heavy mortality already reduces principal capital & hens
+  const recordedMortalityAdj = Math.max(0, Number(record.naturalMortalityLossAdjustmentPkr) || 0);
+  const operationalLossPoolPkr = heavyMortalityTriggered
+    ? Math.max(0, Math.round((postReserveLossPoolPkr - Math.min(postReserveLossPoolPkr, recordedMortalityAdj)) * 100) / 100)
+    : postReserveLossPoolPkr;
+
+  const isFullyInvestorOwnedShed =
+    totalEligibleHensInShed > 0 &&
+    totalEligibleHensInShed >= (heavyMortalityTriggered ? preMortalityShedHens : recordAliveHens);
+
+  const rawRows = entries.map((entry) => {
+    const henShareRatio = effectiveShedHens > 0 ? entry.activeHensInShed / effectiveShedHens : 0;
+    const eggsShare = Math.round(totalEggsProduced * henShareRatio);
+    const exactCredit = isProfitDay ? investorPool * henShareRatio : 0;
+    const baseWalletCreditPkr = isProfitDay
+      ? isFullyInvestorOwnedShed
+        ? Math.floor(exactCredit)
+        : Math.round(exactCredit)
+      : 0;
+    const fractionalPart = isProfitDay ? exactCredit - Math.floor(exactCredit) : 0;
+
+    // 1. Heavy mortality proportional hen & principal capital reduction
+    const avgHenPrice =
+      entry.activeHensInShed > 0
+        ? entry.activeCapitalInShedPkr / entry.activeHensInShed
+        : HEN_UNIT_CAPITAL_PKR;
+    const mortalityHensReduced = heavyMortalityTriggered
+      ? Math.min(entry.activeHensInShed, Math.round(entry.activeHensInShed * mortalityDropRatio))
+      : 0;
+    const mortalityCapReductionPkr =
+      mortalityHensReduced > 0
+        ? Math.min(entry.activeCapitalInShedPkr, Math.round(mortalityHensReduced * avgHenPrice))
+        : 0;
+
+    // 2. Operational net loss deduction: Wallet FIRST -> major uncovered loss (>= 1 hen unit) to Principal Capital -> remainder as negative Wallet balance
+    const userOperationalLossPkr =
+      operationalLossPoolPkr > 0 && record.mudaribNegligenceRecorded !== true
+        ? Math.round(operationalLossPoolPkr * henShareRatio)
+        : 0;
+
+    let walletDeductionPkr = 0;
+    let uncoveredHensReduced = 0;
+    let uncoveredCapReductionPkr = 0;
+
+    if (userOperationalLossPkr > 0) {
+      const positiveWalletAvailable = Math.max(0, entry.walletBalanceBeforePkr);
+      const coveredByPositiveWallet = Math.min(positiveWalletAvailable, userOperationalLossPkr);
+      const uncoveredOperationalLoss = Math.max(0, userOperationalLossPkr - coveredByPositiveWallet);
+
+      const remainingHensAfterMortality = Math.max(0, entry.activeHensInShed - mortalityHensReduced);
+      const remainingCapAfterMortality = Math.max(
+        0,
+        entry.activeCapitalInShedPkr - mortalityCapReductionPkr
+      );
+      const unitHenCap =
+        remainingHensAfterMortality > 0
+          ? Math.max(1, Math.round(remainingCapAfterMortality / remainingHensAfterMortality))
+          : HEN_UNIT_CAPITAL_PKR;
+
+      if (uncoveredOperationalLoss >= unitHenCap && remainingHensAfterMortality > 0) {
+        uncoveredHensReduced = Math.min(
+          remainingHensAfterMortality,
+          Math.floor(uncoveredOperationalLoss / unitHenCap)
+        );
+        uncoveredCapReductionPkr = Math.min(
+          remainingCapAfterMortality,
+          uncoveredHensReduced * unitHenCap
+        );
+        const negativeWalletRemainder = Math.max(
+          0,
+          uncoveredOperationalLoss - uncoveredCapReductionPkr
+        );
+        walletDeductionPkr = coveredByPositiveWallet + negativeWalletRemainder;
+      } else {
+        // Routine loss day: deduct directly from wallet (pushes wallet negative if balance hits 0 or is already 0)
+        walletDeductionPkr = userOperationalLossPkr;
+      }
+    }
+
+    const hensReduced = Math.min(entry.activeHensInShed, mortalityHensReduced + uncoveredHensReduced);
+    const activeHensAfterInShed = Math.max(0, entry.activeHensInShed - hensReduced);
+    const capitalLossDeductionPkr = Math.min(
+      entry.activeCapitalInShedPkr,
+      mortalityCapReductionPkr + uncoveredCapReductionPkr
+    );
+    const capitalAdjustmentReason: 'heavy_mortality' | 'uncovered_loss' | 'both' | undefined =
+      mortalityCapReductionPkr > 0 && uncoveredCapReductionPkr > 0
+        ? 'both'
+        : mortalityCapReductionPkr > 0
+        ? 'heavy_mortality'
+        : uncoveredCapReductionPkr > 0
+        ? 'uncovered_loss'
+        : undefined;
+
+    const totalUserLossImpact = walletDeductionPkr + capitalLossDeductionPkr;
+    const proportionalLossNotePkr =
+      record.mudaribNegligenceRecorded === true
+        ? 0
+        : Math.max(
+            grossLoss > 0 ? Math.round(grossLoss * henShareRatio) : 0,
+            totalUserLossImpact
+          );
+
+    const walletDeltaPkr = baseWalletCreditPkr > 0 ? baseWalletCreditPkr : -walletDeductionPkr;
+    const walletBalanceAfterPkr =
+      Math.round((entry.walletBalanceBeforePkr + walletDeltaPkr) * 100) / 100;
 
     return {
-      userId: entry.userId,
-      userName: entry.userName,
-      userEmail: entry.userEmail,
-      shedId: targetShedId,
-      activeHensInShed: entry.activeHensInShed,
-      activeCapitalInShedPkr: entry.activeCapitalInShedPkr,
-      activeDays: entry.activeDays,
-      capitalTimeWeight: entry.capitalTimeWeight,
-      shareRatio: Math.round(weightRatio * 1000000) / 1000000,
-      eggsShare,
-      walletCreditPkr,
-      proportionalLossNotePkr,
+      fractionalPart,
+      allocation: {
+        userId: entry.userId,
+        userName: entry.userName,
+        userEmail: entry.userEmail,
+        shedId: targetShedId,
+        activeHensInShed: entry.activeHensInShed,
+        activeCapitalInShedPkr: entry.activeCapitalInShedPkr,
+        activeDays: entry.activeDays,
+        capitalTimeWeight: entry.capitalTimeWeight,
+        shareRatio: Math.round(henShareRatio * 1000000) / 1000000,
+        eggsShare,
+        walletCreditPkr: baseWalletCreditPkr,
+        walletDeductionPkr,
+        walletDeltaPkr,
+        walletBalanceBeforePkr: entry.walletBalanceBeforePkr,
+        walletBalanceAfterPkr,
+        proportionalLossNotePkr,
+        capitalLossDeductionPkr,
+        hensReduced,
+        activeHensAfterInShed,
+        capitalAdjustmentReason,
+      } as DailyAutoDistributionAllocation,
     };
   });
 
-  // Deterministically distribute any integer rounding remainder of the 50% Investor Pool to largest weights
+  const allocations: DailyAutoDistributionAllocation[] = rawRows.map((r) => r.allocation);
+
   if (isProfitDay && allocations.length > 0 && investorPool > 0) {
-    const allocatedSum = allocations.reduce((s, a) => s + a.walletCreditPkr, 0);
-    let remainder = Math.max(0, investorPool - allocatedSum);
-    const sortedIndices = allocations
-      .map((a, idx) => ({ idx, weight: a.capitalTimeWeight }))
-      .sort((a, b) => b.weight - a.weight);
-    for (let i = 0; i < sortedIndices.length && remainder > 0; i++) {
-      allocations[sortedIndices[i].idx].walletCreditPkr += 1;
-      remainder -= 1;
+    if (isFullyInvestorOwnedShed) {
+      // Distribute integer remainder deterministically (largest fractional part first, then largest hen count)
+      const allocatedSum = allocations.reduce((s, a) => s + a.walletCreditPkr, 0);
+      let remainder = Math.max(0, investorPool - allocatedSum);
+      const sortedIndices = rawRows
+        .map((r, idx) => ({
+          idx,
+          frac: r.fractionalPart,
+          hens: r.allocation.activeHensInShed,
+          userId: r.allocation.userId,
+        }))
+        .sort((a, b) => b.frac - a.frac || b.hens - a.hens || a.userId.localeCompare(b.userId));
+      for (let i = 0; i < sortedIndices.length && remainder > 0; i++) {
+        const target = allocations[sortedIndices[i].idx];
+        target.walletCreditPkr += 1;
+        target.walletDeltaPkr = target.walletCreditPkr;
+        target.walletBalanceAfterPkr =
+          Math.round((target.walletBalanceBeforePkr + target.walletDeltaPkr) * 100) / 100;
+        remainder -= 1;
+      }
+    } else {
+      // Partial investor ownership of shed: cap total so rounding never exceeds investorPool
+      const allocatedSum = allocations.reduce((s, a) => s + a.walletCreditPkr, 0);
+      if (allocatedSum > investorPool) {
+        let excess = allocatedSum - investorPool;
+        const sortedIndices = rawRows
+          .map((r, idx) => ({ idx, frac: r.fractionalPart, hens: r.allocation.activeHensInShed }))
+          .sort((a, b) => a.frac - b.frac || a.hens - b.hens);
+        for (let i = 0; i < sortedIndices.length && excess > 0; i++) {
+          const target = allocations[sortedIndices[i].idx];
+          if (target.walletCreditPkr > 0) {
+            target.walletCreditPkr -= 1;
+            target.walletDeltaPkr = target.walletCreditPkr;
+            target.walletBalanceAfterPkr =
+              Math.round((target.walletBalanceBeforePkr + target.walletDeltaPkr) * 100) / 100;
+            excess -= 1;
+          }
+        }
+      }
     }
   }
 
   const totalWalletCreditPkr = allocations.reduce((s, a) => s + a.walletCreditPkr, 0);
+  const totalWalletDeductionPkr = allocations.reduce((s, a) => s + a.walletDeductionPkr, 0);
+  const totalCapitalLossDeductionPkr = allocations.reduce((s, a) => s + a.capitalLossDeductionPkr, 0);
+  const totalHensReduced = allocations.reduce((s, a) => s + a.hensReduced, 0);
 
   return {
     shedId: targetShedId,
     recordDate: record.recordDate,
     eligibleInvestorsCount: allocations.length,
     totalEligibleHensInShed,
+    effectiveShedHens,
+    perHenInvestorProfitPkr,
+    perEggInvestorProfitPkr,
     totalEligibleCapitalInShedPkr,
     totalCapitalTimeWeight,
     totalWalletCreditPkr,
+    totalWalletDeductionPkr,
+    reserveBeforePkr,
+    reserveOffsetUsedPkr,
+    reserveAfterPkr,
+    investorCapitalLossPoolPkr: postReserveLossPoolPkr,
+    mudaribLiabilityPkr,
+    heavyMortalityTriggered,
+    mortalityDropRatio,
+    totalCapitalLossDeductionPkr,
+    totalHensReduced,
     allocations,
   };
 }
@@ -1294,7 +1686,10 @@ export interface UserDateWisePoint {
   date: string; // Canonical YYYY-MM-DD record date (never overwritten by submit timestamp)
   shedIds: string[];
   walletCreditPkr: number; // Credited profit for this date
-  lossNotePkr: number; // Proportional loss noted on net-loss days
+  walletDeductionPkr: number; // Deducted from wallet on a loss date
+  capitalLossDeductionPkr: number; // Principal capital deducted on heavy mortality / major uncovered loss
+  hensReduced: number; // Active hens reduced proportionally on heavy mortality / major uncovered loss
+  lossNotePkr: number; // Total loss share displayed as -Rs. ... on loss dates
   netSharePkr: number; // Positive on profit day, negative on loss day, 0 on break-even
   eggsShare: number;
   hensCount: number;
@@ -1340,7 +1735,7 @@ export function resolveCollectionRecordDate(
 /**
  * Builds a clean, shed-filtered, date-wise performance series & summary for User Dashboard / Ledger graphs.
  * - Filters strictly to the user's assigned shed(s) when `record.shedId` is set (preserves legacy records without shedId).
- * - Aggregates multi-shed credits on the same calendar date into one clean date point while keeping every shed badge visible.
+ * - Aggregates multi-shed credits/losses on the same calendar date into one clean date point while keeping every shed badge visible.
  * - Never generates synthetic/fabricated points for dates without a submitted Daily Farm Entry.
  */
 export function buildUserDateWisePerformance(
@@ -1355,6 +1750,9 @@ export function buildUserDateWisePerformance(
       date: string;
       shedSet: Set<string>;
       walletCreditPkr: number;
+      walletDeductionPkr: number;
+      capitalLossDeductionPkr: number;
+      hensReduced: number;
       lossNotePkr: number;
       eggsShare: number;
       hensCount: number;
@@ -1380,6 +1778,9 @@ export function buildUserDateWisePerformance(
       date: dateKey,
       shedSet: new Set<string>(),
       walletCreditPkr: 0,
+      walletDeductionPkr: 0,
+      capitalLossDeductionPkr: 0,
+      hensReduced: 0,
       lossNotePkr: 0,
       eggsShare: 0,
       hensCount: 0,
@@ -1393,8 +1794,15 @@ export function buildUserDateWisePerformance(
 
     if (sid) existing.shedSet.add(sid);
     const cash = Math.max(0, Number(col.cashEarned ?? col.finalCredit) || 0);
-    const loss = Math.max(0, Number(col.shedLossDeduction) || 0);
+    const wDed = Math.max(0, Number(col.walletDeductionPkr) || 0);
+    const capDed = Math.max(0, Number(col.capitalLossDeductionPkr) || 0);
+    const hRed = Math.max(0, Math.floor(Number(col.hensReduced) || 0));
+    const loss = Math.max(0, Number(col.shedLossDeduction) || 0, wDed + capDed);
+
     existing.walletCreditPkr += cash;
+    existing.walletDeductionPkr += wDed;
+    existing.capitalLossDeductionPkr += capDed;
+    existing.hensReduced += hRed;
     existing.lossNotePkr += loss;
     existing.eggsShare += Math.max(0, Number(col.eggsCollected) || 0);
     existing.hensCount = Math.max(existing.hensCount, Math.max(0, Number(col.hensCount) || 0));
@@ -1406,7 +1814,9 @@ export function buildUserDateWisePerformance(
         (existing.farmNetProfitOrLossPkr || 0) + col.farmNetProfitOrLossPkr;
     }
     if (col.farmOutcome === 'profit' || cash > 0) existing.hasProfitOutcome = true;
-    if (col.farmOutcome === 'loss' || (cash === 0 && loss > 0)) existing.hasLossOutcome = true;
+    if (col.farmOutcome === 'loss' || (cash === 0 && (loss > 0 || hRed > 0))) {
+      existing.hasLossOutcome = true;
+    }
     if (col.autoCredited) existing.autoCredited = true;
     existing.entriesCount += 1;
 
@@ -1417,22 +1827,27 @@ export function buildUserDateWisePerformance(
     .sort((a, b) => a.date.localeCompare(b.date))
     .map((item) => {
       const outcome: 'profit' | 'loss' | 'breakeven' =
-        item.walletCreditPkr > 0
+        item.walletCreditPkr > 0 && item.lossNotePkr === 0
           ? 'profit'
-          : item.hasLossOutcome || item.lossNotePkr > 0
+          : item.walletCreditPkr > item.lossNotePkr
+          ? 'profit'
+          : item.hasLossOutcome || item.lossNotePkr > 0 || item.hensReduced > 0
           ? 'loss'
           : 'breakeven';
       const netSharePkr =
-        item.walletCreditPkr > 0
-          ? Math.round(item.walletCreditPkr)
-          : item.lossNotePkr > 0
-          ? -Math.round(item.lossNotePkr)
+        outcome === 'profit'
+          ? Math.round(item.walletCreditPkr - item.lossNotePkr)
+          : outcome === 'loss'
+          ? -Math.round(Math.max(item.lossNotePkr - item.walletCreditPkr, 0))
           : 0;
 
       return {
         date: item.date,
         shedIds: Array.from(item.shedSet).sort(),
         walletCreditPkr: Math.round(item.walletCreditPkr),
+        walletDeductionPkr: Math.round(item.walletDeductionPkr),
+        capitalLossDeductionPkr: Math.round(item.capitalLossDeductionPkr),
+        hensReduced: item.hensReduced,
         lossNotePkr: Math.round(item.lossNotePkr),
         netSharePkr,
         eggsShare: Math.round(item.eggsShare),
@@ -1477,6 +1892,119 @@ export function buildUserDateWisePerformance(
     lossDaysCount,
     breakevenDaysCount,
     maxAbsAmountPkr,
+  };
+}
+
+/**
+ * Returns a map of shedId -> active hens count for a user.
+ * Legacy users with activeHens > 0 and empty packages map to { 'Shed-101': activeHens }.
+ */
+export function getUserActiveHensByShed(
+  user: Pick<UserAccount, 'packages' | 'activeHens'> | null | undefined,
+  now: Date = new Date()
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  if (!user) return result;
+  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+
+  for (const pkg of pkgs) {
+    if (!isPackageActive(pkg, now)) continue;
+    const hens = Math.max(0, Math.floor(Number(pkg.hens) || 0));
+    if (hens <= 0) continue;
+    const sid = (pkg.shedId || 'Shed-101').trim() || 'Shed-101';
+    result[sid] = (result[sid] || 0) + hens;
+  }
+
+  if (Object.keys(result).length === 0 && pkgs.length === 0) {
+    const legacy = Math.max(0, Math.floor(Number(user.activeHens) || 0));
+    if (legacy > 0) result['Shed-101'] = legacy;
+  }
+  return result;
+}
+
+export interface UserLatestFarmShareSummary {
+  hasEntry: boolean;
+  date?: string; // Most recent submitted YYYY-MM-DD entry date for this user's shed(s)
+  shedIds: string[];
+  outcome: 'profit' | 'loss' | 'breakeven' | 'pending';
+  walletCreditPkr: number;
+  lossNotePkr: number;
+  netSharePkr: number;
+  eggsShare: number;
+  hensCount: number;
+  source: 'collection' | 'farm_record' | 'none';
+}
+
+/**
+ * Resolves the investor's "Latest Farm Share" strictly from the most recent submitted entry date
+ * across their shed-filtered collection credits and shed-filtered daily farm records.
+ * - Ensures backdated entries submitted later never overwrite a newer calendar date.
+ * - Guarantees shed-scoped per-hen accuracy when falling back to a DailyFarmRecord.
+ */
+export function resolveUserLatestFarmShare(
+  user: Pick<UserAccount, 'packages' | 'activeHens'> | null | undefined,
+  collections: EggCollectionRecord[],
+  dailyFarmRecords: DailyFarmRecord[],
+  now: Date = new Date()
+): UserLatestFarmShareSummary {
+  const assignedShedIds = getUserAssignedShedIds(user, now);
+  const hensByShed = getUserActiveHensByShed(user, now);
+  const totalUserHens = Object.values(hensByShed).reduce((s, h) => s + h, 0);
+
+  const dateWise = buildUserDateWisePerformance(collections, assignedShedIds, 30);
+  const latestPoint = dateWise.descendingPoints[0];
+
+  const userFarmRecords = filterDailyFarmRecordsForUserSheds(dailyFarmRecords, assignedShedIds);
+  const latestRecord = userFarmRecords[0];
+
+  if (latestPoint && (!latestRecord || latestPoint.date >= latestRecord.recordDate)) {
+    return {
+      hasEntry: true,
+      date: latestPoint.date,
+      shedIds: latestPoint.shedIds.length > 0 ? latestPoint.shedIds : assignedShedIds,
+      outcome: latestPoint.outcome,
+      walletCreditPkr: latestPoint.walletCreditPkr,
+      lossNotePkr: latestPoint.lossNotePkr,
+      netSharePkr: latestPoint.netSharePkr,
+      eggsShare: latestPoint.eggsShare,
+      hensCount: latestPoint.hensCount || totalUserHens,
+      source: 'collection',
+    };
+  }
+
+  if (latestRecord) {
+    const sid = (latestRecord.shedId || 'ALL').trim() || 'ALL';
+    const hensInShed = sid === 'ALL' ? totalUserHens : hensByShed[sid] || 0;
+    const calc = calculateUserDailyCollectionFromFarmRecord(hensInShed, latestRecord);
+    return {
+      hasEntry: true,
+      date: latestRecord.recordDate,
+      shedIds: sid === 'ALL' ? assignedShedIds : [sid],
+      outcome: latestRecord.outcome,
+      walletCreditPkr: calc.finalWalletCreditPkr,
+      lossNotePkr: calc.proportionalFarmLossPkr,
+      netSharePkr:
+        calc.finalWalletCreditPkr > 0
+          ? calc.finalWalletCreditPkr
+          : calc.proportionalFarmLossPkr > 0
+          ? -calc.proportionalFarmLossPkr
+          : 0,
+      eggsShare: calc.eggsShare,
+      hensCount: hensInShed,
+      source: 'farm_record',
+    };
+  }
+
+  return {
+    hasEntry: false,
+    shedIds: assignedShedIds,
+    outcome: 'pending',
+    walletCreditPkr: 0,
+    lossNotePkr: 0,
+    netSharePkr: 0,
+    eggsShare: 0,
+    hensCount: totalUserHens,
+    source: 'none',
   };
 }
 

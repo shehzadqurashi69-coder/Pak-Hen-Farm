@@ -21,11 +21,13 @@ import {
   filterShedsForUser,
   filterDailyFarmRecordsForUserSheds,
   calculateDailyAutoDistributions,
+  applyShedCapitalAndHenReductionToUser,
   FARM_SHED_IDS,
   isValidFarmShedId,
   validateDailyFarmEntryTarget,
   resolveCollectionRecordDate,
   buildUserDateWisePerformance,
+  resolveUserLatestFarmShare,
 } from './mudarabahRules';
 import {
   PurchasedPackage,
@@ -846,10 +848,11 @@ test('11. Auto-Credit on Admin Daily Farm Entry distributes 50% Investor Pool st
     recordedBy: 'admin',
   };
 
-  // Investor A: Rs. 10,000 in Shed-101 active for 10 days (weight = 100,000) -> 75% of Shed-101 weight? Wait:
-  // Investor A: activated Dec 1 -> Dec 10 inclusive = 10 days * 10,000 = 100,000
-  // Investor B: activated Dec 10 (SAME DAY — NO 24h timer!) -> 1 day * 25,000 = 25,000
-  // Total weight = 125,000 -> Investor A gets 80% = Rs. 800, Investor B gets 20% = Rs. 200!
+  // Unified Fair Per-Hen / Per-Egg 50/50 Mudarabah Check:
+  // Shed-101 has 100 alive hens, Net Profit = Rs. 2,000 -> 50% Investor Pool = Rs. 1,000 (= Rs. 10/hen).
+  // Investor A: 10 hens (bought 10 days ago) -> Rs. 100 (Rs. 10/hen).
+  // Investor B: 25 hens (bought SAME DAY — NO 24h timer!) -> Rs. 250 (Rs. 10/hen — strictly 2.5x Investor A, NEVER inverted!).
+  // Investor D: 65 hens -> Rs. 650 (Rs. 10/hen). Total across 100 hens = Rs. 1,000 (100% of Investor Pool!).
   // Investor C: holds hens ONLY in Shed-102 -> MUST NOT receive credit for Shed-101 entry!
   const invA: UserAccount = {
     id: 'inv-a',
@@ -896,6 +899,25 @@ test('11. Auto-Credit on Admin Daily Farm Entry distributes 50% Investor Pool st
     ],
   };
 
+  const invD: UserAccount = {
+    ...invA,
+    id: 'inv-d',
+    email: 'd@pakhen.test',
+    fullName: 'Investor D',
+    activeHens: 65,
+    packages: [
+      makePkg({
+        id: 'p-d',
+        hens: 65,
+        purchasePrice: 65000,
+        purchasedAt: '2026-12-05T08:00:00.000Z',
+        approvedAt: '2026-12-05T08:00:00.000Z',
+        activatedAt: '2026-12-05T08:00:00.000Z',
+        shedId: 'Shed-101',
+      }),
+    ],
+  };
+
   const invC: UserAccount = {
     ...invA,
     id: 'inv-c',
@@ -915,17 +937,34 @@ test('11. Auto-Credit on Admin Daily Farm Entry distributes 50% Investor Pool st
     ],
   };
 
-  const plan = calculateDailyAutoDistributions(record, [invA, invB, invC], new Date('2026-12-10T10:00:00.000Z'));
+  // Partial ownership check (only 35 of 100 shed hens held by investors A & B): exact per-hen parity (Rs. 10/hen)
+  const partialPlan = calculateDailyAutoDistributions(
+    record,
+    [invA, invB, invC],
+    new Date('2026-12-10T10:00:00.000Z')
+  );
+  assert.equal(partialPlan.eligibleInvestorsCount, 2); // Only invA & invB in Shed-101 (invC excluded!)
+  assert.equal(partialPlan.perHenInvestorProfitPkr, 10);
+  const partialA = partialPlan.allocations.find((a) => a.userId === 'inv-a')!;
+  const partialB = partialPlan.allocations.find((a) => a.userId === 'inv-b')!;
+  assert.equal(partialA.activeDays, 10);
+  assert.equal(partialB.activeDays, 1);
+  assert.equal(partialA.walletCreditPkr, 100); // 10 hens * Rs. 10/hen
+  assert.equal(partialB.walletCreditPkr, 250); // 25 hens * Rs. 10/hen (strictly 2.5x invA!)
+  assert.ok(partialB.walletCreditPkr > partialA.walletCreditPkr);
+  assert.equal(partialPlan.allocations.find((a) => a.userId === 'inv-c'), undefined);
 
-  assert.equal(plan.eligibleInvestorsCount, 2); // Only invA & invB in Shed-101 (invC excluded!)
-  assert.equal(plan.totalWalletCreditPkr, 1000); // Exact 100% of 50% Investor Pool
-  const allocA = plan.allocations.find((a) => a.userId === 'inv-a')!;
-  const allocB = plan.allocations.find((a) => a.userId === 'inv-b')!;
-  assert.equal(allocA.activeDays, 10);
-  assert.equal(allocB.activeDays, 1);
-  assert.equal(allocA.walletCreditPkr, 800);
-  assert.equal(allocB.walletCreditPkr, 200);
-  assert.equal(plan.allocations.find((a) => a.userId === 'inv-c'), undefined);
+  // Full 100-hen shed ownership check (10 + 25 + 65 = 100 hens): distributes 100% of Rs. 1,000 investor pool
+  const fullPlan = calculateDailyAutoDistributions(
+    record,
+    [invA, invB, invD, invC],
+    new Date('2026-12-10T10:00:00.000Z')
+  );
+  assert.equal(fullPlan.eligibleInvestorsCount, 3);
+  assert.equal(fullPlan.totalWalletCreditPkr, 1000);
+  assert.equal(fullPlan.allocations.find((a) => a.userId === 'inv-a')!.walletCreditPkr, 100);
+  assert.equal(fullPlan.allocations.find((a) => a.userId === 'inv-b')!.walletCreditPkr, 250);
+  assert.equal(fullPlan.allocations.find((a) => a.userId === 'inv-d')!.walletCreditPkr, 650);
 
   // Net Loss day posts Rs. 0 credit (never reduces existing wallet balances)
   const lossPlan = calculateDailyAutoDistributions(
@@ -1063,24 +1102,26 @@ test('13. Backdated catch-up entries (Dates 11-15 submitted on Day 15) credit on
       submittedOnDay15
     );
 
-    assert.equal(plan.totalWalletCreditPkr, 1000);
+    assert.equal(plan.perHenInvestorProfitPkr, 10);
     for (const alloc of plan.allocations) {
       perUserCredits[alloc.userId][d] = alloc.walletCreditPkr;
     }
   }
 
-  // Early Shed-101 investor credited on all 5 dates (11, 12, 13, 14, 15)
+  // Early Shed-101 investor (10 of 100 alive hens @ Rs. 10/hen) receives fair Rs. 100 on all 5 dates (11..15)
   assert.deepEqual(Object.keys(perUserCredits['u-early-s101']), dates);
-  assert.equal(perUserCredits['u-early-s101']['2026-12-11'], 1000);
-  assert.equal(perUserCredits['u-early-s101']['2026-12-12'], 1000);
-  assert.equal(perUserCredits['u-early-s101']['2026-12-13'], 1000);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-11'], 100);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-12'], 100);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-13'], 100);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-14'], 100);
+  assert.equal(perUserCredits['u-early-s101']['2026-12-15'], 100);
 
-  // Late Shed-101 investor (joined Date 14) gets 0 retroactive credits for Dates 11-13, credited ONLY on Dates 14 & 15!
+  // Late Shed-101 investor (10 hens, joined Date 14) gets 0 retroactive credits for Dates 11-13, and identical Rs. 100 on Dates 14 & 15!
   assert.equal(perUserCredits['u-late-s101']['2026-12-11'], undefined);
   assert.equal(perUserCredits['u-late-s101']['2026-12-12'], undefined);
   assert.equal(perUserCredits['u-late-s101']['2026-12-13'], undefined);
-  assert.ok((perUserCredits['u-late-s101']['2026-12-14'] || 0) > 0);
-  assert.ok((perUserCredits['u-late-s101']['2026-12-15'] || 0) > 0);
+  assert.equal(perUserCredits['u-late-s101']['2026-12-14'], 100);
+  assert.equal(perUserCredits['u-late-s101']['2026-12-15'], 100);
 
   // Shed-102 investor receives 0 from Shed-101 entries
   assert.deepEqual(Object.keys(perUserCredits['u-s102']), []);
@@ -1201,6 +1242,514 @@ test('14. User date-wise performance builder separates backdated same-day submis
   assert.equal(lossPoint.outcome, 'loss');
   assert.equal(lossPoint.netSharePkr, -140);
 });
+
+test('15. Mortality loss adjustment & unified per-hen / per-egg Mudarabah calculations', () => {
+  const fin = calculateDailyFarmRecordFinancials({
+    aliveHensCount: 500,
+    naturalMortalityCount: 2,
+    eggsProduced: 450,
+    eggsSold: 400,
+    eggMarketPricePkr: 30, // Egg sales = 12,000
+    otherFarmIncomePkr: 1000, // Gross Revenue = 13,000
+    feedCostPkr: 5000,
+    medicineVaccineCostPkr: 500,
+    staffSalariesPkr: 1000,
+    otherFarmExpensesPkr: 500,
+    naturalMortalityLossAdjustmentPkr: 2000, // Total Expenses = 9,000 -> Net Profit = 4,000
+  });
+
+  assert.equal(fin.grossRevenuePkr, 13000);
+  assert.equal(fin.totalExpensesPkr, 9000);
+  assert.equal(fin.netProfitOrLossPkr, 4000);
+  assert.equal(fin.outcome, 'profit');
+  assert.equal(fin.mudaribSharePkr, 2000);
+  assert.equal(fin.investorPoolSharePkr, 2000);
+  assert.equal(fin.netProfitOrLossPerAliveHenPkr, 8); // 4000 / 500
+  assert.equal(fin.investorProfitPerAliveHenPkr, 4); // 2000 / 500
+  assert.equal(fin.netProfitOrLossPerEggPkr, 10); // 4000 / 400 sold eggs
+  assert.equal(fin.investorProfitPerEggPkr, 5); // 2000 / 400 sold eggs
+});
+
+test('16. Daily Net Loss absorbs from Reserve first, then Wallet (allowing negative balance) & Major Uncovered Loss from Principal Capital (and Mudarib liability on proven negligence)', () => {
+  const inv1 = makeInvestor({
+    id: 'u-loss-1',
+    fullName: 'Investor 40 Hens',
+    walletBalance: 0,
+    activeHens: 40,
+    packages: [
+      makePkg({
+        id: 'p-l1',
+        hens: 40,
+        purchasePrice: 40000,
+        purchasedAt: '2026-11-01T00:00:00.000Z',
+        approvedAt: '2026-11-01T00:00:00.000Z',
+        activatedAt: '2026-11-01T00:00:00.000Z',
+        shedId: 'Shed-103',
+      }),
+    ],
+  });
+  const inv2 = makeInvestor({
+    id: 'u-loss-2',
+    fullName: 'Investor 60 Hens',
+    walletBalance: 0,
+    activeHens: 60,
+    packages: [
+      makePkg({
+        id: 'p-l2',
+        hens: 60,
+        purchasePrice: 60000,
+        purchasedAt: '2026-12-01T00:00:00.000Z',
+        approvedAt: '2026-12-01T00:00:00.000Z',
+        activatedAt: '2026-12-01T00:00:00.000Z',
+        shedId: 'Shed-103',
+      }),
+    ],
+  });
+
+  const lossRec: DailyFarmRecord = {
+    id: 'DFR-2026-12-14-Shed-103',
+    shedId: 'Shed-103',
+    recordDate: '2026-12-14',
+    periodType: 'daily',
+    aliveHensCount: 100,
+    naturalMortalityCount: 3, // < 5% and < 10 -> routine operational loss, not heavy mortality
+    eggsProduced: 40,
+    eggsSold: 40,
+    eggMarketPricePkr: 25,
+    otherFarmIncomePkr: 0,
+    eggSalesRevenuePkr: 1000,
+    grossRevenuePkr: 1000,
+    feedCostPkr: 3000,
+    medicineVaccineCostPkr: 500,
+    staffSalariesPkr: 500,
+    otherFarmExpensesPkr: 0,
+    naturalMortalityLossAdjustmentPkr: 0,
+    totalExpensesPkr: 4000,
+    netProfitOrLossPkr: -3000,
+    outcome: 'loss',
+    mudaribSharePkr: 0,
+    investorPoolSharePkr: 0,
+    investorProfitPerAliveHenPkr: 0,
+    eggsProducedPerAliveHen: 0.4,
+    recordedAt: '2026-12-14T16:00:00.000Z',
+    recordedBy: 'admin@pakhen.test',
+  };
+
+  // Case A: Reserve has Rs. 1,000 -> deduct Rs. 1,000 from reserve, remaining Rs. 2,000 split 40% (800) / 60% (1,200).
+  // inv1 (800 < 1,000 hen unit) -> wallet goes to -Rs. 800, 0 hens reduced.
+  // inv2 (1,200 >= 1,000 hen unit) -> 1 hen (Rs. 1,000) deducted from Principal Capital + Rs. 200 to negative wallet (-Rs. 200).
+  const normalLossPlan = calculateDailyAutoDistributions(
+    lossRec,
+    [inv1, inv2],
+    new Date('2026-12-14T16:00:00.000Z'),
+    1000
+  );
+  assert.equal(normalLossPlan.reserveBeforePkr, 1000);
+  assert.equal(normalLossPlan.reserveOffsetUsedPkr, 1000);
+  assert.equal(normalLossPlan.reserveAfterPkr, 0);
+  assert.equal(normalLossPlan.mudaribLiabilityPkr, 0);
+  assert.equal(normalLossPlan.totalWalletCreditPkr, 0);
+  assert.equal(normalLossPlan.heavyMortalityTriggered, false);
+
+  const alloc1 = normalLossPlan.allocations.find((a) => a.userId === 'u-loss-1')!;
+  const alloc2 = normalLossPlan.allocations.find((a) => a.userId === 'u-loss-2')!;
+  assert.equal(alloc1.walletDeductionPkr, 800);
+  assert.equal(alloc1.walletBalanceAfterPkr, -800);
+  assert.equal(alloc1.capitalLossDeductionPkr, 0);
+  assert.equal(alloc1.hensReduced, 0);
+
+  assert.equal(alloc2.capitalLossDeductionPkr, 1000);
+  assert.equal(alloc2.hensReduced, 1);
+  assert.equal(alloc2.walletDeductionPkr, 200);
+  assert.equal(alloc2.walletBalanceAfterPkr, -200);
+  assert.equal(alloc2.capitalAdjustmentReason, 'uncovered_loss');
+
+  // Case B: Proven Mudarib negligence -> 100% borne by Pak Hen Farm, Rs. 0 from reserve, wallet, or investor capital
+  const negligencePlan = calculateDailyAutoDistributions(
+    { ...lossRec, mudaribNegligenceRecorded: true, negligenceNote: 'Failed ventilation maintenance' },
+    [inv1, inv2],
+    new Date('2026-12-14T16:00:00.000Z'),
+    1000
+  );
+  assert.equal(negligencePlan.mudaribLiabilityPkr, 3000);
+  assert.equal(negligencePlan.reserveOffsetUsedPkr, 0);
+  assert.equal(negligencePlan.reserveAfterPkr, 1000);
+  assert.equal(negligencePlan.totalWalletDeductionPkr, 0);
+  assert.equal(negligencePlan.totalCapitalLossDeductionPkr, 0);
+  assert.equal(negligencePlan.totalHensReduced, 0);
+  assert.equal(negligencePlan.allocations[0].walletDeductionPkr, 0);
+  assert.equal(negligencePlan.allocations[0].capitalLossDeductionPkr, 0);
+});
+
+test('17. Latest Farm Share & shed record sorting always pick the most recent calendar recordDate even after backdated catch-up submissions', () => {
+  const user = makeInvestor({
+    id: 'u-latest',
+    activeHens: 20,
+    packages: [
+      makePkg({
+        id: 'p-latest',
+        hens: 20,
+        purchasePrice: 20000,
+        purchasedAt: '2026-12-01T00:00:00.000Z',
+        approvedAt: '2026-12-01T00:00:00.000Z',
+        activatedAt: '2026-12-01T00:00:00.000Z',
+        shedId: 'Shed-101',
+      }),
+    ],
+  });
+
+  // Backdated Date 11 was submitted LATER (19:00Z) than Date 15 (10:00Z)
+  const unsortedRecords: DailyFarmRecord[] = [
+    {
+      id: 'DFR-2026-12-11-Shed-101',
+      shedId: 'Shed-101',
+      recordDate: '2026-12-11',
+      periodType: 'daily',
+      aliveHensCount: 100,
+      naturalMortalityCount: 0,
+      eggsProduced: 80,
+      eggsSold: 80,
+      eggMarketPricePkr: 25,
+      eggSalesRevenuePkr: 2000,
+      grossRevenuePkr: 2000,
+      feedCostPkr: 1000,
+      medicineVaccineCostPkr: 0,
+      staffSalariesPkr: 0,
+      otherFarmExpensesPkr: 0,
+      totalExpensesPkr: 1000,
+      netProfitOrLossPkr: 1000,
+      outcome: 'profit',
+      mudaribSharePkr: 500,
+      investorPoolSharePkr: 500,
+      investorProfitPerAliveHenPkr: 5,
+      eggsProducedPerAliveHen: 0.8,
+      recordedAt: '2026-12-15T19:00:00.000Z',
+      recordedBy: 'admin',
+    },
+    {
+      id: 'DFR-2026-12-15-Shed-101',
+      shedId: 'Shed-101',
+      recordDate: '2026-12-15',
+      periodType: 'daily',
+      aliveHensCount: 100,
+      naturalMortalityCount: 0,
+      eggsProduced: 95,
+      eggsSold: 95,
+      eggMarketPricePkr: 30,
+      eggSalesRevenuePkr: 2850,
+      grossRevenuePkr: 2850,
+      feedCostPkr: 850,
+      medicineVaccineCostPkr: 0,
+      staffSalariesPkr: 0,
+      otherFarmExpensesPkr: 0,
+      totalExpensesPkr: 850,
+      netProfitOrLossPkr: 2000,
+      outcome: 'profit',
+      mudaribSharePkr: 1000,
+      investorPoolSharePkr: 1000,
+      investorProfitPerAliveHenPkr: 10,
+      eggsProducedPerAliveHen: 0.95,
+      recordedAt: '2026-12-15T10:00:00.000Z',
+      recordedBy: 'admin',
+    },
+  ];
+
+  const sorted = filterDailyFarmRecordsForUserSheds(unsortedRecords, ['Shed-101']);
+  assert.equal(sorted[0].recordDate, '2026-12-15');
+  assert.equal(sorted[1].recordDate, '2026-12-11');
+
+  const latestShare = resolveUserLatestFarmShare(user, [], unsortedRecords, new Date('2026-12-15T20:00:00.000Z'));
+  assert.equal(latestShare.hasEntry, true);
+  assert.equal(latestShare.date, '2026-12-15');
+  assert.equal(latestShare.walletCreditPkr, 200); // 20 hens * Rs. 10/hen on Date 15!
+  assert.equal(latestShare.eggsShare, 19); // 20% of 95 eggs
+});
+
+test('18. Loss Day deducts from Wallet first across positive, crossing-zero, and already-zero wallets (-Rs. negative balance)', () => {
+  const invPositive = makeInvestor({
+    id: 'u-w-pos',
+    walletBalance: 500,
+    activeHens: 25,
+    packages: [makePkg({ id: 'p-wp', hens: 25, purchasePrice: 25000, shedId: 'Shed-101' })],
+  });
+  const invCrossZero = makeInvestor({
+    id: 'u-w-cross',
+    walletBalance: 100,
+    activeHens: 25,
+    packages: [makePkg({ id: 'p-wc', hens: 25, purchasePrice: 25000, shedId: 'Shed-101' })],
+  });
+  const invAlreadyZero = makeInvestor({
+    id: 'u-w-zero',
+    walletBalance: 0,
+    activeHens: 50,
+    packages: [makePkg({ id: 'p-wz', hens: 50, purchasePrice: 50000, shedId: 'Shed-101' })],
+  });
+
+  const lossRec: DailyFarmRecord = {
+    id: 'DFR-2026-12-16-Shed-101',
+    shedId: 'Shed-101',
+    recordDate: '2026-12-16',
+    periodType: 'daily',
+    aliveHensCount: 100,
+    naturalMortalityCount: 0,
+    eggsProduced: 60,
+    eggsSold: 60,
+    eggMarketPricePkr: 20,
+    eggSalesRevenuePkr: 1200,
+    grossRevenuePkr: 1200,
+    feedCostPkr: 2400,
+    medicineVaccineCostPkr: 0,
+    staffSalariesPkr: 0,
+    otherFarmExpensesPkr: 0,
+    naturalMortalityLossAdjustmentPkr: 0,
+    totalExpensesPkr: 2400,
+    netProfitOrLossPkr: -1200,
+    outcome: 'loss',
+    mudaribSharePkr: 0,
+    investorPoolSharePkr: 0,
+    investorProfitPerAliveHenPkr: 0,
+    eggsProducedPerAliveHen: 0.6,
+    recordedAt: '2026-12-16T12:00:00.000Z',
+    recordedBy: 'admin',
+  };
+
+  const plan = calculateDailyAutoDistributions(
+    lossRec,
+    [invPositive, invCrossZero, invAlreadyZero],
+    new Date('2026-12-16T12:00:00.000Z'),
+    0
+  );
+
+  assert.equal(plan.totalWalletCreditPkr, 0);
+  assert.equal(plan.totalWalletDeductionPkr, 1200);
+  assert.equal(plan.totalCapitalLossDeductionPkr, 0);
+  assert.equal(plan.totalHensReduced, 0);
+
+  const aPos = plan.allocations.find((a) => a.userId === 'u-w-pos')!;
+  const aCross = plan.allocations.find((a) => a.userId === 'u-w-cross')!;
+  const aZero = plan.allocations.find((a) => a.userId === 'u-w-zero')!;
+
+  assert.equal(aPos.walletDeductionPkr, 300);
+  assert.equal(aPos.walletDeltaPkr, -300);
+  assert.equal(aPos.walletBalanceAfterPkr, 200);
+
+  assert.equal(aCross.walletDeductionPkr, 300);
+  assert.equal(aCross.walletDeltaPkr, -300);
+  assert.equal(aCross.walletBalanceAfterPkr, -200);
+
+  assert.equal(aZero.walletDeductionPkr, 600);
+  assert.equal(aZero.walletDeltaPkr, -600);
+  assert.equal(aZero.walletBalanceAfterPkr, -600);
+});
+
+test('19. Heavy Mortality proportionally reduces Active Capital & Active Hens in the affected shed without double-charging or touching other sheds', () => {
+  const inv1 = makeInvestor({
+    id: 'u-mort-1',
+    walletBalance: 1500,
+    activeHens: 55,
+    packages: [
+      makePkg({ id: 'p-m1-s101', hens: 40, purchasePrice: 40000, shedId: 'Shed-101' }),
+      makePkg({ id: 'p-m1-s102', hens: 15, purchasePrice: 15000, shedId: 'Shed-102' }),
+    ],
+  });
+  const inv2 = makeInvestor({
+    id: 'u-mort-2',
+    walletBalance: 200,
+    activeHens: 60,
+    packages: [makePkg({ id: 'p-m2-s101', hens: 60, purchasePrice: 60000, shedId: 'Shed-101' })],
+  });
+
+  const heavyMortRec: DailyFarmRecord = {
+    id: 'DFR-2026-12-17-Shed-101',
+    shedId: 'Shed-101',
+    recordDate: '2026-12-17',
+    periodType: 'daily',
+    aliveHensCount: 60,
+    naturalMortalityCount: 40,
+    eggsProduced: 50,
+    eggsSold: 50,
+    eggMarketPricePkr: 20,
+    eggSalesRevenuePkr: 1000,
+    grossRevenuePkr: 1000,
+    feedCostPkr: 2000,
+    medicineVaccineCostPkr: 0,
+    staffSalariesPkr: 0,
+    otherFarmExpensesPkr: 0,
+    naturalMortalityLossAdjustmentPkr: 40000,
+    totalExpensesPkr: 42000,
+    netProfitOrLossPkr: -41000,
+    outcome: 'loss',
+    mudaribSharePkr: 0,
+    investorPoolSharePkr: 0,
+    investorProfitPerAliveHenPkr: 0,
+    eggsProducedPerAliveHen: 0.83,
+    recordedAt: '2026-12-17T12:00:00.000Z',
+    recordedBy: 'admin',
+  };
+
+  const plan = calculateDailyAutoDistributions(
+    heavyMortRec,
+    [inv1, inv2],
+    new Date('2026-12-17T12:00:00.000Z'),
+    0
+  );
+
+  assert.equal(plan.heavyMortalityTriggered, true);
+  assert.equal(plan.mortalityDropRatio, 0.4);
+  assert.equal(plan.totalHensReduced, 40);
+  assert.equal(plan.totalCapitalLossDeductionPkr, 40000);
+  assert.equal(plan.totalWalletDeductionPkr, 1000);
+
+  const a1 = plan.allocations.find((a) => a.userId === 'u-mort-1')!;
+  const a2 = plan.allocations.find((a) => a.userId === 'u-mort-2')!;
+
+  assert.equal(a1.hensReduced, 16);
+  assert.equal(a1.activeHensAfterInShed, 24);
+  assert.equal(a1.capitalLossDeductionPkr, 16000);
+  assert.equal(a1.walletDeductionPkr, 400);
+  assert.equal(a1.walletBalanceAfterPkr, 1100);
+  assert.equal(a1.capitalAdjustmentReason, 'heavy_mortality');
+
+  assert.equal(a2.hensReduced, 24);
+  assert.equal(a2.activeHensAfterInShed, 36);
+  assert.equal(a2.capitalLossDeductionPkr, 24000);
+  assert.equal(a2.walletDeductionPkr, 600);
+  assert.equal(a2.walletBalanceAfterPkr, -400);
+
+  const red1 = applyShedCapitalAndHenReductionToUser(
+    inv1,
+    'Shed-101',
+    a1.hensReduced,
+    a1.capitalLossDeductionPkr,
+    new Date('2026-12-17T12:00:00.000Z')
+  );
+  assert.equal(red1.actualHensReduced, 16);
+  assert.equal(red1.actualCapitalReducedPkr, 16000);
+  assert.equal(red1.updatedActiveHens, 39);
+  const s101Pkg = red1.updatedPackages.find((p) => p.id === 'p-m1-s101')!;
+  const s102Pkg = red1.updatedPackages.find((p) => p.id === 'p-m1-s102')!;
+  assert.equal(s101Pkg.hens, 24);
+  assert.equal(s101Pkg.purchasePrice, 24000);
+  assert.equal(s102Pkg.hens, 15);
+  assert.equal(s102Pkg.purchasePrice, 15000);
+
+  const wipe = applyShedCapitalAndHenReductionToUser(inv2, 'Shed-101', 60, 60000);
+  assert.equal(wipe.updatedActiveHens, 0);
+  assert.equal(wipe.updatedPackages.length, 1);
+  assert.equal(wipe.updatedPackages[0].hens, 0);
+  assert.equal(wipe.updatedPackages[0].purchasePrice, 0);
+  assert.equal(wipe.updatedPackages[0].active, false);
+});
+
+test('20. Major Uncovered Operational Loss deducts positive wallet first, then whole hen units from Active Capital, leaving sub-hen remainder as negative wallet', () => {
+  const inv = makeInvestor({
+    id: 'u-uncovered',
+    walletBalance: 300,
+    activeHens: 10,
+    packages: [makePkg({ id: 'p-unc', hens: 10, purchasePrice: 10000, shedId: 'Shed-104' })],
+  });
+
+  const majorLossRec: DailyFarmRecord = {
+    id: 'DFR-2026-12-18-Shed-104',
+    shedId: 'Shed-104',
+    recordDate: '2026-12-18',
+    periodType: 'daily',
+    aliveHensCount: 10,
+    naturalMortalityCount: 0,
+    eggsProduced: 5,
+    eggsSold: 5,
+    eggMarketPricePkr: 20,
+    eggSalesRevenuePkr: 100,
+    grossRevenuePkr: 100,
+    feedCostPkr: 3600,
+    medicineVaccineCostPkr: 0,
+    staffSalariesPkr: 0,
+    otherFarmExpensesPkr: 0,
+    naturalMortalityLossAdjustmentPkr: 0,
+    totalExpensesPkr: 3600,
+    netProfitOrLossPkr: -3500,
+    outcome: 'loss',
+    mudaribSharePkr: 0,
+    investorPoolSharePkr: 0,
+    investorProfitPerAliveHenPkr: 0,
+    eggsProducedPerAliveHen: 0.5,
+    recordedAt: '2026-12-18T12:00:00.000Z',
+    recordedBy: 'admin',
+  };
+
+  const plan = calculateDailyAutoDistributions(
+    majorLossRec,
+    [inv],
+    new Date('2026-12-18T12:00:00.000Z'),
+    0
+  );
+
+  const alloc = plan.allocations[0];
+  assert.equal(alloc.hensReduced, 3);
+  assert.equal(alloc.activeHensAfterInShed, 7);
+  assert.equal(alloc.capitalLossDeductionPkr, 3000);
+  assert.equal(alloc.walletDeductionPkr, 500);
+  assert.equal(alloc.walletBalanceAfterPkr, -200);
+  assert.equal(alloc.capitalAdjustmentReason, 'uncovered_loss');
+  assert.equal(alloc.walletDeductionPkr + alloc.capitalLossDeductionPkr, 3500);
+});
+
+test('21. Date-Wise Graph builder surfaces wallet deductions, principal capital deductions, and hen reductions on Loss Days', () => {
+  const records: EggCollectionRecord[] = [
+    {
+      id: 'c-profit',
+      userId: 'u1',
+      timestamp: '2026-12-15T12:00:00.000Z',
+      date: '2026-12-15',
+      dailyFarmRecordDate: '2026-12-15',
+      shedId: 'Shed-101',
+      hensCount: 40,
+      eggsCollected: 36,
+      cashEarned: 450,
+      farmOutcome: 'profit',
+      autoCredited: true,
+    },
+    {
+      id: 'c-loss-heavy',
+      userId: 'u1',
+      timestamp: '2026-12-16T12:00:00.000Z',
+      date: '2026-12-16',
+      dailyFarmRecordDate: '2026-12-16',
+      shedId: 'Shed-101',
+      hensCount: 40,
+      eggsCollected: 12,
+      cashEarned: 0,
+      shedLossDeduction: 4400,
+      walletDeductionPkr: 400,
+      walletBalanceAfterPkr: -150,
+      capitalLossDeductionPkr: 4000,
+      hensReduced: 4,
+      capitalAdjustmentReason: 'heavy_mortality',
+      farmOutcome: 'loss',
+      autoCredited: true,
+    },
+  ];
+
+  const perf = buildUserDateWisePerformance(records, ['Shed-101'], 14);
+  assert.equal(perf.profitDaysCount, 1);
+  assert.equal(perf.lossDaysCount, 1);
+  assert.equal(perf.totalWalletCreditedPkr, 450);
+  assert.equal(perf.totalLossNotesPkr, 4400);
+
+  const profitPt = perf.chronologicalPoints.find((p) => p.date === '2026-12-15')!;
+  const lossPt = perf.chronologicalPoints.find((p) => p.date === '2026-12-16')!;
+
+  assert.equal(profitPt.outcome, 'profit');
+  assert.equal(profitPt.netSharePkr, 450);
+
+  assert.equal(lossPt.outcome, 'loss');
+  assert.equal(lossPt.lossNotePkr, 4400);
+  assert.equal(lossPt.netSharePkr, -4400);
+  assert.equal(lossPt.walletDeductionPkr, 400);
+  assert.equal(lossPt.capitalLossDeductionPkr, 4000);
+  assert.equal(lossPt.hensReduced, 4);
+});
+
 
 
 

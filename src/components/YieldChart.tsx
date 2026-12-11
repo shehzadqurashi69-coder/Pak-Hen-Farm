@@ -141,6 +141,11 @@ export const YieldChart: React.FC<YieldChartProps> = ({
               <span className="text-sm sm:text-base font-black font-mono text-emerald-300">
                 +Rs. {perf.totalWalletCreditedPkr.toLocaleString()}
               </span>
+              {perf.totalLossNotesPkr > 0 && (
+                <span className="block text-[10px] font-mono font-bold text-rose-300 mt-0.5">
+                  {isUr ? 'کل نقصان:' : 'Loss:'} -Rs. {perf.totalLossNotesPkr.toLocaleString()}
+                </span>
+              )}
             </div>
             <div className="rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/80 px-3 py-2.5">
               <span className="text-[10px] font-bold uppercase text-[#f3df88]/80 block">
@@ -308,16 +313,14 @@ export const YieldChart: React.FC<YieldChartProps> = ({
                     <Egg className="h-3 w-3 text-[#d4af37]" />
                     {activePoint.eggsShare.toLocaleString()} {isUr ? 'انڈے حصہ' : 'Eggs Share'}
                   </span>
-                  {activePoint.eggMarketPricePkr ? (
-                    <span className="font-mono">
-                      @ Rs. {activePoint.eggMarketPricePkr}/{isUr ? 'انڈا' : 'egg'}
-                    </span>
-                  ) : null}
                   {activePoint.hensCount > 0 && (
                     <span className="font-mono">
                       {activePoint.hensCount} {isUr ? 'مرغیاں' : 'Hens'}
                     </span>
                   )}
+                  <span className="text-[#f3df88]/80 font-semibold">
+                    {isUr ? '50/50 حقیقی مضاربہ' : '50/50 Actual Mudarabah'}
+                  </span>
                 </div>
               </div>
 
@@ -330,20 +333,42 @@ export const YieldChart: React.FC<YieldChartProps> = ({
                     </span>
                   </div>
                 ) : activePoint.outcome === 'loss' ? (
-                  <div className="space-y-0.5">
-                    <div className="inline-flex items-center gap-1.5 rounded-xl bg-rose-950/80 border border-rose-500/40 px-3 py-1">
-                      <TrendingDown className="h-3.5 w-3.5 text-rose-400" />
-                      <span className="font-mono font-black text-xs text-rose-300">
-                        {isUr ? 'نقصان دن • والٹ کریڈٹ Rs. 0' : 'Loss Day • Rs. 0 Wallet Credit'}
+                  <div className="space-y-1">
+                    <div className="inline-flex items-center gap-1.5 rounded-xl bg-rose-950/80 border border-rose-500/45 px-3 py-1.5">
+                      <TrendingDown className="h-4 w-4 text-rose-400" />
+                      <span className="font-mono font-black text-sm text-rose-300">
+                        {activePoint.lossNotePkr > 0
+                          ? `-Rs. ${activePoint.lossNotePkr.toLocaleString()}`
+                          : isUr
+                          ? 'نقصان دن (Rs. 0)'
+                          : 'Loss Day (Rs. 0)'}
                       </span>
                     </div>
-                    {activePoint.lossNotePkr > 0 && (
-                      <span className="block text-[10px] font-mono text-rose-300/85">
-                        {isUr
-                          ? `متناسب نقصان نوٹ: Rs. ${activePoint.lossNotePkr.toLocaleString()}`
-                          : `Proportional Loss Share: -Rs. ${activePoint.lossNotePkr.toLocaleString()}`}
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 text-[10px] font-mono">
+                      {activePoint.walletDeductionPkr > 0 && (
+                        <span className="rounded bg-rose-950/80 border border-rose-500/35 px-1.5 py-0.5 text-rose-200">
+                          {isUr ? 'والٹ کٹوتی:' : 'Wallet:'} -Rs.{' '}
+                          {activePoint.walletDeductionPkr.toLocaleString()}
+                        </span>
+                      )}
+                      {activePoint.capitalLossDeductionPkr > 0 && (
+                        <span className="rounded bg-amber-950/80 border border-amber-500/40 px-1.5 py-0.5 text-amber-200">
+                          {isUr ? 'سرمایہ ایڈجسٹمنٹ:' : 'Capital:'} -Rs.{' '}
+                          {activePoint.capitalLossDeductionPkr.toLocaleString()}
+                        </span>
+                      )}
+                      {activePoint.hensReduced > 0 && (
+                        <span className="rounded bg-rose-950/80 border border-rose-400/40 px-1.5 py-0.5 text-rose-200 font-bold">
+                          -{activePoint.hensReduced} {isUr ? 'مرغیاں' : 'Hens'}
+                        </span>
+                      )}
+                      {activePoint.walletDeductionPkr === 0 &&
+                        activePoint.capitalLossDeductionPkr === 0 && (
+                          <span className="text-rose-300/80">
+                            {isUr ? 'نقصان دن • کوئی منافع کریڈٹ نہیں' : 'Loss Day • No Profit Credited'}
+                          </span>
+                        )}
+                    </div>
                   </div>
                 ) : (
                   <div className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900/80 border border-slate-500/40 px-3 py-1.5">
@@ -400,7 +425,19 @@ export const YieldChart: React.FC<YieldChartProps> = ({
                       </div>
                       <span className="block text-[10px] text-[#f4efe6]/55 mt-0.5">
                         {point.eggsShare.toLocaleString()} {isUr ? 'انڈے' : 'Eggs'}
-                        {point.autoCredited
+                        {point.outcome === 'loss'
+                          ? point.hensReduced > 0
+                            ? isUr
+                              ? ` • -${point.hensReduced} مرغیاں (نقصان ایڈجسٹمنٹ)`
+                              : ` • -${point.hensReduced} Hens (Capital Adj.)`
+                            : point.walletDeductionPkr > 0
+                            ? isUr
+                              ? ' • والٹ سے کٹوتی'
+                              : ' • Wallet Deducted'
+                            : isUr
+                            ? ' • نقصان دن'
+                            : ' • Loss Day'
+                          : point.autoCredited
                           ? isUr
                             ? ' • خودکار والٹ کریڈٹ'
                             : ' • Auto-Credited'
@@ -415,12 +452,24 @@ export const YieldChart: React.FC<YieldChartProps> = ({
                         </span>
                       ) : point.outcome === 'loss' ? (
                         <div className="space-y-0.5">
-                          <span className="inline-block font-mono font-bold text-[11px] text-rose-300 bg-rose-950/70 px-2 py-0.5 rounded-lg border border-rose-500/35">
-                            {isUr ? 'نقصان • Rs. 0' : 'Loss • Rs. 0'}
+                          <span className="inline-block font-mono font-extrabold text-rose-300 bg-rose-950/80 px-2.5 py-1 rounded-lg border border-rose-500/40">
+                            {point.lossNotePkr > 0
+                              ? `-Rs. ${point.lossNotePkr.toLocaleString()}`
+                              : isUr
+                              ? 'نقصان • Rs. 0'
+                              : 'Loss • Rs. 0'}
                           </span>
-                          {point.lossNotePkr > 0 && (
-                            <span className="block text-[9px] font-mono text-rose-300/80">
-                              -Rs. {point.lossNotePkr.toLocaleString()}
+                          {(point.walletDeductionPkr > 0 || point.capitalLossDeductionPkr > 0) && (
+                            <span className="block text-[9px] font-mono text-rose-300/85">
+                              {point.walletDeductionPkr > 0
+                                ? `${isUr ? 'والٹ' : 'W'}: -${point.walletDeductionPkr.toLocaleString()}`
+                                : ''}
+                              {point.walletDeductionPkr > 0 && point.capitalLossDeductionPkr > 0
+                                ? ' • '
+                                : ''}
+                              {point.capitalLossDeductionPkr > 0
+                                ? `${isUr ? 'سرمایہ' : 'Cap'}: -${point.capitalLossDeductionPkr.toLocaleString()}`
+                                : ''}
                             </span>
                           )}
                         </div>

@@ -378,19 +378,29 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
                 {strings.walletBalance} ({isUr ? 'لائیو تصدیق شدہ' : 'Live Synced'})
               </span>
               <span
-                className={`text-2xl sm:text-3xl font-black ${
+                className={`text-2xl sm:text-3xl font-black font-mono ${
                   liveBalance < 0 ? 'text-rose-400' : 'text-emerald-400'
                 }`}
               >
-                Rs. {verifiedAvailableBalance.toLocaleString()}
+                {liveBalance < 0
+                  ? `-Rs. ${Math.abs(liveBalance).toLocaleString()}`
+                  : `Rs. ${verifiedAvailableBalance.toLocaleString()}`}
               </span>
             </div>
           </div>
-          <p className="text-[11px] text-[#f4efe6]/60">
-            {isUr
-              ? 'حقیقی فارم کارکردگی پر مبنی تصدیق شدہ 50/50 مضاربہ بیلنس (کوئی مقررہ ریٹ گارنٹی نہیں)'
-              : 'Verified Mudarabah balance based on actual farm performance (no fixed return guarantee)'}
-          </p>
+          {liveBalance < 0 ? (
+            <p className="text-[11px] text-rose-300 font-semibold">
+              {isUr
+                ? `مضاربہ نقصان کٹوتی کے باعث منفی والٹ بیلنس • قابلِ نکلوائی رقم: Rs. 0 (آئندہ فارم منافع پہلے اس کی تلافی کرے گا)`
+                : `Negative balance from Mudarabah loss deduction • Withdrawable: Rs. 0 (future farm profits offset this first)`}
+            </p>
+          ) : (
+            <p className="text-[11px] text-[#f4efe6]/60">
+              {isUr
+                ? 'حقیقی فارم کارکردگی پر مبنی تصدیق شدہ 50/50 مضاربہ بیلنس (کوئی مقررہ ریٹ گارنٹی نہیں)'
+                : 'Verified Mudarabah balance based on actual farm performance (no fixed return guarantee)'}
+            </p>
+          )}
           {pendingWithdrawalsTotal > 0 && (
             <p className="text-[11px] text-amber-300/90 mt-1 font-mono">
               {isUr

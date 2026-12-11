@@ -126,6 +126,7 @@ import {
   calculateDailyFarmRecordFinancials,
   calculateUserDailyCollectionFromFarmRecord,
   calculateDailyAutoDistributions,
+  applyShedCapitalAndHenReductionToUser,
   validateDailyFarmEntryTarget,
   resolveCollectionRecordDate,
   getUserAssignedShedIds,
@@ -1611,7 +1612,7 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
       throw new Error(`Your account is ${currentUser.status || 'suspended'}. Egg collection is locked. Please contact Admin.`);
     }
 
-    // 90-Day Automatic Package Expiry Verification
+    // Ongoing Mudarabah active hens check (no 90-day expiry limit)
     const { updatedUser: userWithSyncedExpiry, hasExpiredChanges } = syncUserPackagesExpiry(currentUser, now);
     const exactActiveHens = Number(userWithSyncedExpiry.activeHens) || 0;
     if (exactActiveHens <= 0) {
@@ -1621,7 +1622,7 @@ export async function cloudCollectEggs(user: UserAccount): Promise<{ record: Egg
           packages: userWithSyncedExpiry.packages,
         });
       }
-      throw new Error('All packages have completed their 90-day validity window and are expired. Daily egg production has stopped. Please renew or buy a new package to resume.');
+      throw new Error('No active hens found in your Mudarabah portfolio. Please activate a package to participate in actual farm performance.');
     }
 
     const earliestPkgStartIso = getEarliestActivePackageStartIso(userWithSyncedExpiry.packages || [], now);
@@ -3517,11 +3518,21 @@ export async function cloudSaveDailyFarmRecord(
   });
 
   try {
-    // 1. Fetch all users once to compute exact shed-specific 50/50 Mudarabah auto-credits
-    const usersSnap = await getDocs(collection(db, 'users'));
+    // 1. Fetch all users & current undistributed profit reserve once to compute exact shed-specific 50/50 Mudarabah distributions
+    const [usersSnap, currentReserve] = await Promise.all([
+      getDocs(collection(db, 'users')),
+      cloudGetMudarabahReserve(),
+    ]);
     const allUsers: UserAccount[] = [];
+    const usersById = new Map<string, UserAccount>();
     usersSnap.forEach((uDoc) => {
-      allUsers.push(uDoc.data() as UserAccount);
+      const uData = uDoc.data() as UserAccount;
+      allUsers.push(uData);
+      if (uData?.id) {
+        usersById.set(uData.id, uData);
+      } else {
+        usersById.set(uDoc.id, { ...uData, id: uDoc.id });
+      }
     });
 
     const draftRecord: DailyFarmRecord = {
@@ -3544,22 +3555,40 @@ export async function cloudSaveDailyFarmRecord(
       medicineVaccineCostPkr: calc.medicineVaccineCostPkr,
       staffSalariesPkr: calc.staffSalariesPkr,
       otherFarmExpensesPkr: calc.otherFarmExpensesPkr,
+      naturalMortalityLossAdjustmentPkr: calc.naturalMortalityLossAdjustmentPkr,
       totalExpensesPkr: calc.totalExpensesPkr,
       netProfitOrLossPkr: calc.netProfitOrLossPkr,
       outcome: calc.outcome,
       mudaribSharePkr: calc.mudaribSharePkr,
       investorPoolSharePkr: calc.investorPoolSharePkr,
       investorProfitPerAliveHenPkr: calc.investorProfitPerAliveHenPkr,
+      netProfitOrLossPerAliveHenPkr: calc.netProfitOrLossPerAliveHenPkr,
+      netProfitOrLossPerEggPkr: calc.netProfitOrLossPerEggPkr,
+      investorProfitPerEggPkr: calc.investorProfitPerEggPkr,
       eggsProducedPerAliveHen: calc.eggsProducedPerAliveHen,
+      mudaribNegligenceRecorded: Boolean(input.mudaribNegligenceRecorded),
+      negligenceNote: input.negligenceNote?.trim() || undefined,
       notes: input.notes?.trim() || undefined,
       recordedAt: nowIso,
       recordedBy: adminUser.email || adminUser.fullName,
     };
 
-    const plan = calculateDailyAutoDistributions(draftRecord, allUsers, now);
+    const plan = calculateDailyAutoDistributions(
+      draftRecord,
+      allUsers,
+      now,
+      Number(currentReserve.balancePkr) || 0
+    );
 
     const finalRecord: DailyFarmRecord = {
       ...draftRecord,
+      reserveOffsetUsedPkr: plan.reserveOffsetUsedPkr,
+      investorCapitalLossPoolPkr: plan.investorCapitalLossPoolPkr,
+      mudaribLiabilityPkr: plan.mudaribLiabilityPkr,
+      heavyMortalityTriggered: plan.heavyMortalityTriggered,
+      totalWalletDeductedPkr: plan.totalWalletDeductionPkr,
+      totalCapitalDeductedPkr: plan.totalCapitalLossDeductionPkr,
+      totalHensReduced: plan.totalHensReduced,
       autoCreditedInvestorsCount: plan.eligibleInvestorsCount,
       totalAutoCreditedPkr: plan.totalWalletCreditPkr,
       autoCreditedAt: nowIso,
@@ -3589,19 +3618,35 @@ export async function cloudSaveDailyFarmRecord(
     }
     if (shouldUpdateShedLatest) {
       metaBatch.set(doc(db, 'dailyFarmRecords', `latest_${shedSlug}`), payload);
-      metaBatch.set(
-        doc(db, 'sheds', targetShedId),
-        {
-          id: targetShedId,
-          dailyEggCollection: calc.eggsProduced,
-          lastUpdated: nowIso,
-        },
-        { merge: true }
-      );
+      const shedUpdatePayload: Record<string, any> = {
+        id: targetShedId,
+        dailyEggCollection: calc.eggsProduced,
+        lastUpdated: nowIso,
+      };
+      if (calc.naturalMortalityCount > 0) {
+        shedUpdatePayload.totalHens = calc.aliveHensCount;
+        shedUpdatePayload.mortalityCount = increment(calc.naturalMortalityCount);
+      }
+      metaBatch.set(doc(db, 'sheds', targetShedId), shedUpdatePayload, { merge: true });
+    }
+    // Deduct normal operational loss from undistributed profit reserve first (never touches user walletBalance)
+    if (plan.reserveOffsetUsedPkr > 0) {
+      const nextReserve: MudarabahReserveState = {
+        id: 'default',
+        balancePkr: plan.reserveAfterPkr,
+        totalContributionsPkr: Number(currentReserve.totalContributionsPkr) || 0,
+        totalLossOffsetsPkr:
+          Math.round(((Number(currentReserve.totalLossOffsetsPkr) || 0) + plan.reserveOffsetUsedPkr) * 100) /
+          100,
+        lastUpdatedAt: nowIso,
+        lastUpdatedBy: adminUser.email || adminUser.fullName,
+        notes: `Daily Mudarabah loss offset for ${targetShedId} (${cleanDate}): -Rs. ${plan.reserveOffsetUsedPkr.toLocaleString()}`,
+      };
+      metaBatch.set(doc(db, 'mudarabahReserve', 'default'), sanitizeFirestorePayload(nextReserve));
     }
     await metaBatch.commit();
 
-    // 3. Automatically credit each eligible investor's wallet & write clear ledger/transaction entry
+    // 3. Automatically credit each eligible investor's wallet (or record post-reserve capital loss) & write clear ledger entry
     // Chunked at 180 investors (<= 360 Firestore ops per batch, well under 500-op Firestore limit)
     const CHUNK_SIZE = 180;
     for (let i = 0; i < plan.allocations.length; i += CHUNK_SIZE) {
@@ -3625,6 +3670,15 @@ export async function cloudSaveDailyFarmRecord(
           cashEarned: alloc.walletCreditPkr,
           finalCredit: alloc.walletCreditPkr,
           shedLossDeduction: alloc.proportionalLossNotePkr,
+          walletDeductionPkr: alloc.walletDeductionPkr > 0 ? alloc.walletDeductionPkr : undefined,
+          walletBalanceAfterPkr:
+            alloc.walletDeductionPkr > 0 || alloc.walletCreditPkr > 0
+              ? alloc.walletBalanceAfterPkr
+              : undefined,
+          capitalLossDeductionPkr: alloc.capitalLossDeductionPkr,
+          hensReduced: alloc.hensReduced > 0 ? alloc.hensReduced : undefined,
+          capitalAdjustmentReason: alloc.capitalAdjustmentReason,
+          reserveOffsetAppliedPkr: plan.reserveOffsetUsedPkr,
           dailyFarmRecordId: recordId,
           dailyFarmRecordDate: cleanDate,
           farmOutcome: finalRecord.outcome,
@@ -3644,17 +3698,48 @@ export async function cloudSaveDailyFarmRecord(
         batch.set(doc(db, 'collections', ledgerId), sanitizeFirestorePayload(ledgerEntry));
 
         const userRef = doc(db, 'users', alloc.userId);
+        const userUpdate: Record<string, any> = {
+          lastEggCollectionAt: nowIso,
+        };
+
         if (alloc.walletCreditPkr > 0) {
-          // Strictly additive increment — NEVER resets or overwrites existing walletBalance!
-          batch.update(userRef, {
-            walletBalance: increment(alloc.walletCreditPkr),
-            lastEggCollectionAt: nowIso,
-          });
-        } else {
-          batch.update(userRef, {
-            lastEggCollectionAt: nowIso,
-          });
+          // Profit Day: strictly additive credit to walletBalance
+          userUpdate.walletBalance = increment(alloc.walletCreditPkr);
+        } else if (alloc.walletDeductionPkr > 0) {
+          // Loss Day: deduct investor's loss share from walletBalance first (may reach 0 or negative -Rs. ...)
+          userUpdate.walletBalance = increment(-alloc.walletDeductionPkr);
         }
+
+        if (alloc.hensReduced > 0 || alloc.capitalLossDeductionPkr > 0) {
+          const targetUser = usersById.get(alloc.userId);
+          if (targetUser) {
+            const red = applyShedCapitalAndHenReductionToUser(
+              targetUser,
+              targetShedId,
+              alloc.hensReduced,
+              alloc.capitalLossDeductionPkr,
+              now
+            );
+            if (Array.isArray(targetUser.packages) && targetUser.packages.length > 0) {
+              userUpdate.packages = sanitizeFirestorePayload(red.updatedPackages);
+              userUpdate.activeHens = red.updatedActiveHens;
+            } else {
+              userUpdate.activeHens = red.updatedActiveHens;
+            }
+            // Only record unreduced capital loss remainder in capitalLossAdjustmentsTotal so capital is never double-deducted
+            const unreducedCapRemainder = Math.max(
+              0,
+              Math.round((alloc.capitalLossDeductionPkr - red.actualCapitalReducedPkr) * 100) / 100
+            );
+            if (unreducedCapRemainder > 0) {
+              userUpdate.capitalLossAdjustmentsTotal = increment(unreducedCapRemainder);
+            }
+          } else if (alloc.capitalLossDeductionPkr > 0) {
+            userUpdate.capitalLossAdjustmentsTotal = increment(alloc.capitalLossDeductionPkr);
+          }
+        }
+
+        batch.update(userRef, userUpdate);
       }
 
       await batch.commit();

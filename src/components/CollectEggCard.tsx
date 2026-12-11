@@ -219,10 +219,10 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                 </div>
                 <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/15 p-2">
                   <span className="text-[10px] text-[#f4efe6]/60 block">
-                    {isUr ? 'انڈے فروخت @ مارکیٹ ریٹ' : 'Eggs Sold @ Market Price'}
+                    {isUr ? 'فروخت شدہ انڈے (مارکیٹ ریٹ)' : 'Eggs Sold (Market Rate)'}
                   </span>
                   <span className="font-mono font-bold text-[#f3df88]">
-                    {latestFarmRecord.eggsSold.toLocaleString()} @ Rs. {latestFarmRecord.eggMarketPricePkr}
+                    {latestFarmRecord.eggsSold.toLocaleString()} • Rs. {latestFarmRecord.eggMarketPricePkr}
                   </span>
                 </div>
                 <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/15 p-2">
@@ -244,14 +244,35 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                 </div>
                 <div className="rounded-xl bg-[#0a2618]/90 border border-[#d4af37]/25 p-2">
                   <span className="text-[10px] text-[#f3df88]/80 block">
-                    {isUr ? 'آپ کا 50% انویسٹر حصہ' : 'Your 50% Pool Share'}
+                    {actualShare.farmOutcome === 'loss'
+                      ? isUr
+                        ? 'آپ کا نقصان حصہ'
+                        : 'Your Loss Share'
+                      : isUr
+                      ? 'آپ کا 50% انویسٹر حصہ'
+                      : 'Your 50% Pool Share'}
                   </span>
                   <span
                     className={`font-mono font-black ${
-                      displayedWalletShare > 0 ? 'text-emerald-300' : 'text-amber-300'
+                      actualShare.farmOutcome === 'loss'
+                        ? 'text-rose-300'
+                        : displayedWalletShare > 0
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
                     }`}
                   >
-                    Rs. {displayedWalletShare.toLocaleString()}
+                    {actualShare.farmOutcome === 'loss'
+                      ? `-Rs. ${Math.max(
+                          matchesLatestFarmDate
+                            ? Math.max(
+                                Number(latestCreditRecord?.shedLossDeduction) || 0,
+                                (Number(latestCreditRecord?.walletDeductionPkr) || 0) +
+                                  (Number(latestCreditRecord?.capitalLossDeductionPkr) || 0)
+                              )
+                            : 0,
+                          actualShare.proportionalFarmLossPkr
+                        ).toLocaleString()}`
+                      : `Rs. ${displayedWalletShare.toLocaleString()}`}
                   </span>
                 </div>
               </div>
@@ -360,8 +381,8 @@ export const CollectEggCard: React.FC<CollectEggCardProps> = ({
                 </div>
                 <p className="text-[11px] text-[#f4efe6]/75 leading-relaxed">
                   {isUr
-                    ? `جیسے ہی ایڈمن آپ کے شیڈ (${shedLabelText}) کا یومیہ فارم ریکارڈ شائع کرتا ہے، آپ کا 50/50 حصہ فعال سرمائے اور فعال دنوں کے مطابق فوراً والٹ میں شامل ہو جاتا ہے۔`
-                    : `Whenever Admin publishes a Daily Farm Entry for ${shedLabelText}, your 50/50 Mudarabah share (by active capital & active days) is instantly posted to your Wallet Balance and Ledger.`}
+                    ? `جیسے ہی ایڈمن آپ کے شیڈ (${shedLabelText}) کا یومیہ فارم ریکارڈ شائع کرتا ہے، آپ کا منصفانہ فی مرغی 50/50 مضاربہ حصہ فوراً والٹ میں شامل ہو جاتا ہے۔`
+                    : `Whenever Admin publishes a Daily Farm Entry for ${shedLabelText}, your fair per-hen 50/50 Mudarabah share for that shed is instantly posted to your Wallet Balance and Ledger.`}
                 </p>
               </div>
             </div>
