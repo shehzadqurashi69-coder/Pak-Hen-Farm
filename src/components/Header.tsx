@@ -1,5 +1,5 @@
 import React from 'react';
-import { LogOut, ArrowLeft, Languages, Bell } from 'lucide-react';
+import { LogOut, ArrowLeft, Languages, Bell, Volume2, VolumeX } from 'lucide-react';
 import { UserAccount } from '../types/farm';
 import { t } from '../utils/translations';
 
@@ -9,6 +9,8 @@ interface HeaderProps {
   onNavigate: (screen: string) => void;
   lang: 'en' | 'ur';
   onToggleLang: () => void;
+  isSoundMuted?: boolean;
+  onToggleSound?: () => void;
   onLogout: () => void;
   unreadAlertsCount?: number;
 }
@@ -19,6 +21,8 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigate,
   lang,
   onToggleLang,
+  isSoundMuted = false,
+  onToggleSound,
   onLogout,
   unreadAlertsCount = 0,
 }) => {
@@ -100,6 +104,54 @@ export const Header: React.FC<HeaderProps> = ({
                   {unreadAlertsCount > 99 ? '99+' : unreadAlertsCount}
                 </span>
               )}
+            </button>
+          )}
+
+          {/* Subtle Farm Sound On/Off (Mute) Toggle */}
+          {onToggleSound && (
+            <button
+              type="button"
+              data-sound-toggle="true"
+              onClick={onToggleSound}
+              aria-pressed={!isSoundMuted}
+              aria-label={
+                isSoundMuted
+                  ? isUr
+                    ? 'آواز چالو کریں'
+                    : 'Unmute farm sound'
+                  : isUr
+                  ? 'آواز بند کریں'
+                  : 'Mute farm sound'
+              }
+              title={
+                isSoundMuted
+                  ? isUr
+                    ? 'آواز بند ہے — چالو کرنے کے لیے کلک کریں'
+                    : 'Sound Muted — Click to Unmute'
+                  : isUr
+                  ? 'آواز چالو ہے — بند کرنے کے لیے کلک کریں'
+                  : 'Sound On — Click to Mute'
+              }
+              className={`flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-bold transition-colors cursor-pointer active:scale-95 shadow-sm ${
+                isSoundMuted
+                  ? 'border-[#d4af37]/25 bg-[#0a2618]/70 text-[#f4efe6]/60 hover:border-[#d4af37]/50 hover:text-[#f3df88]'
+                  : 'border-[#d4af37]/40 bg-[#0a2618] text-[#f3df88] hover:border-[#d4af37] hover:bg-[#0f3422]'
+              }`}
+            >
+              {isSoundMuted ? (
+                <VolumeX className="h-4 w-4 text-[#f4efe6]/55" />
+              ) : (
+                <Volume2 className="h-4 w-4 text-[#d4af37]" />
+              )}
+              <span className="hidden md:inline">
+                {isSoundMuted
+                  ? isUr
+                    ? 'آواز بند'
+                    : 'Muted'
+                  : isUr
+                  ? 'آواز'
+                  : 'Sound'}
+              </span>
             </button>
           )}
 

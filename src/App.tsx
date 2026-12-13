@@ -19,6 +19,11 @@ import {
 } from './types/farm';
 import { ensureStaticBundlesInLocalStorage } from './utils/smartConfigCache';
 import {
+  getBrowserFarmSoundController,
+  isSoundToggleEventTarget,
+  readFarmSoundMuted,
+} from './utils/farmSound';
+import {
   getCurrentUser,
   setCurrentUser,
   getLanguagePreference,
@@ -84,6 +89,49 @@ export default function App() {
   const [farmProfile, setFarmProfile] = useState<FarmProfileSettings>(initialSmartConfig.farmProfile);
   const [dbNotice, setDbNotice] = useState<string | null>(null);
   const [isRefreshingDashboard, setIsRefreshingDashboard] = useState(false);
+  const [isSoundMuted, setIsSoundMuted] = useState<boolean>(() => readFarmSoundMuted());
+
+  // Natural 5-second real hen farm clucking sound once per session on app open (or first user interaction if autoplay is blocked)
+  useEffect(() => {
+    const controller = getBrowserFarmSoundController();
+    let listenersAttached = false;
+
+    const detachUnlockListeners = () => {
+      if (!listenersAttached) return;
+      listenersAttached = false;
+      window.removeEventListener('pointerdown', onFirstInteraction, true);
+      window.removeEventListener('keydown', onFirstInteraction, true);
+    };
+
+    const onFirstInteraction = (ev: Event) => {
+      const isToggleClick = isSoundToggleEventTarget(ev.target);
+      if (isToggleClick) return;
+      controller.handleFirstUserInteraction(false).then((result) => {
+        if (result === 'played' || controller.isMuted() || controller.hasPlayedThisSession()) {
+          detachUnlockListeners();
+        }
+      });
+    };
+
+    controller.attemptOnAppOpen().then((result) => {
+      if (result === 'deferred' && !controller.isMuted() && !controller.hasPlayedThisSession()) {
+        listenersAttached = true;
+        window.addEventListener('pointerdown', onFirstInteraction, { capture: true, passive: true });
+        window.addEventListener('keydown', onFirstInteraction, { capture: true });
+      }
+    });
+
+    return () => {
+      detachUnlockListeners();
+    };
+  }, []);
+
+  const handleToggleSound = useCallback(() => {
+    const controller = getBrowserFarmSoundController();
+    controller.toggleMuted().then(({ muted }) => {
+      setIsSoundMuted(muted);
+    });
+  }, []);
 
   // Keep HTML lang and dir attribute synced with selected language
   useEffect(() => {
@@ -297,19 +345,23 @@ export default function App() {
         onSuccess={handleLoginSuccess}
         lang={lang}
         onToggleLang={handleToggleLang}
+        isSoundMuted={isSoundMuted}
+        onToggleSound={handleToggleSound}
       />
     );
   }
 
   return (
     <div className="min-h-screen bg-[#051a10] text-[#f4efe6] flex flex-col font-sans selection:bg-[#d4af37] selection:text-[#051a10]">
-      {/* App Header with Back button, Logo, Language Toggle, Sign Out */}
+      {/* App Header with Back button, Logo, Sound Toggle, Language Toggle, Sign Out */}
       <Header
         user={currentUser}
         activeScreen={activeScreen}
         onNavigate={handleNavigate}
         lang={lang}
         onToggleLang={handleToggleLang}
+        isSoundMuted={isSoundMuted}
+        onToggleSound={handleToggleSound}
         onLogout={handleLogout}
         unreadAlertsCount={unreadAlertsCount}
       />

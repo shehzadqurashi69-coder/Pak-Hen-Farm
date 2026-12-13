@@ -5,15 +5,23 @@ import { setCurrentUser } from '../services/storage';
 import { apiLogin, apiRegister, apiResetPassword, classifyFirestoreError } from '../services/api';
 import { TrustBadge } from './TrustBadge';
 import { t, TERMS_MODAL_ITEMS } from '../utils/translations';
-import { Lock, Mail, User, Phone, Gift, Languages, ArrowRight, CheckCircle2, AlertCircle, KeyRound, ArrowLeft, FileText, ShieldCheck, X } from 'lucide-react';
+import { Lock, Mail, User, Phone, Gift, Languages, ArrowRight, CheckCircle2, AlertCircle, KeyRound, ArrowLeft, FileText, ShieldCheck, X, Volume2, VolumeX } from 'lucide-react';
 
 interface AuthScreenProps {
   onSuccess: (user: UserAccount) => void;
   lang: 'en' | 'ur';
   onToggleLang: () => void;
+  isSoundMuted?: boolean;
+  onToggleSound?: () => void;
 }
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess, lang, onToggleLang }) => {
+export const AuthScreen: React.FC<AuthScreenProps> = ({
+  onSuccess,
+  lang,
+  onToggleLang,
+  isSoundMuted = false,
+  onToggleSound,
+}) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
 
@@ -196,8 +204,54 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onSuccess, lang, onToggl
       <div className="absolute top-0 -left-20 w-80 h-80 bg-[#d4af37]/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute bottom-0 -right-20 w-96 h-96 bg-[#0a3821]/30 rounded-full blur-3xl pointer-events-none" />
 
-      {/* Floating Language Switcher on Auth Screen */}
-      <div className="w-full max-w-md flex justify-end mb-3">
+      {/* Floating Sound & Language Controls on Auth Screen */}
+      <div className="w-full max-w-md flex justify-end items-center gap-2 mb-3">
+        {onToggleSound && (
+          <button
+            type="button"
+            data-sound-toggle="true"
+            onClick={onToggleSound}
+            aria-pressed={!isSoundMuted}
+            aria-label={
+              isSoundMuted
+                ? isUr
+                  ? 'آواز چالو کریں'
+                  : 'Unmute farm sound'
+                : isUr
+                ? 'آواز بند کریں'
+                : 'Mute farm sound'
+            }
+            title={
+              isSoundMuted
+                ? isUr
+                  ? 'آواز بند ہے — چالو کرنے کے لیے کلک کریں'
+                  : 'Sound Muted — Click to Unmute'
+                : isUr
+                ? 'آواز چالو ہے — بند کرنے کے لیے کلک کریں'
+                : 'Sound On — Click to Mute'
+            }
+            className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer shadow-md ${
+              isSoundMuted
+                ? 'border-[#d4af37]/25 bg-[#0a2618]/75 text-[#f4efe6]/60 hover:border-[#d4af37]/50 hover:text-[#f3df88]'
+                : 'border-[#d4af37]/40 bg-[#0a2618]/90 text-[#f3df88] hover:border-[#d4af37] hover:bg-[#0f3422]'
+            }`}
+          >
+            {isSoundMuted ? (
+              <VolumeX className="h-3.5 w-3.5 text-[#f4efe6]/55" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5 text-[#d4af37]" />
+            )}
+            <span>
+              {isSoundMuted
+                ? isUr
+                  ? 'خاموش'
+                  : 'Muted'
+                : isUr
+                ? 'آواز'
+                : 'Sound'}
+            </span>
+          </button>
+        )}
         <button
           onClick={onToggleLang}
           className="flex items-center gap-1.5 rounded-full border border-[#d4af37]/40 bg-[#0a2618]/90 px-3.5 py-1.5 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] hover:bg-[#0f3422] transition-colors cursor-pointer shadow-md"
