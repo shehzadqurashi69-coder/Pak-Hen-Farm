@@ -25,6 +25,7 @@ import {
 } from '../services/api';
 import { MudarabahAgreementModal } from './MudarabahAgreementModal';
 import { YieldChart } from './YieldChart';
+import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
 import {
   ArrowLeft,
   Egg,
@@ -50,6 +51,9 @@ interface ProfitViewProps {
   lang: 'en' | 'ur';
   onNavigate: (screen: string) => void;
   onUserUpdated?: (updatedUser: UserAccount) => void;
+  walletSyncStatus?: WalletSyncStatus;
+  isRefreshingBalance?: boolean;
+  onRefreshBalance?: () => Promise<void>;
 }
 
 export const ProfitView: React.FC<ProfitViewProps> = ({
@@ -58,9 +62,17 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
   lang,
   onNavigate,
   onUserUpdated,
+  walletSyncStatus = 'synced',
+  isRefreshingBalance = false,
+  onRefreshBalance,
 }) => {
   const isUr = lang === 'ur';
   const now = new Date();
+  const balanceDisplay = formatWalletBalanceDisplay({
+    balance: user.walletBalance,
+    syncStatus: walletSyncStatus,
+    lang,
+  });
 
   const [ledgerTab, setLedgerTab] = useState<'pnl' | 'withdrawals' | 'transactions'>('pnl');
   const [showAgreementModal, setShowAgreementModal] = useState(false);
@@ -170,12 +182,15 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
 
           <button
             type="button"
-            onClick={() => loadTransparencyData(true)}
-            disabled={loadingLedger}
+            onClick={() => {
+              loadTransparencyData(true);
+              if (onRefreshBalance) onRefreshBalance();
+            }}
+            disabled={loadingLedger || isRefreshingBalance}
             className="flex items-center gap-1.5 rounded-2xl border border-[#d4af37]/40 bg-[#051a10] px-3 py-2 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] transition-all cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingLedger ? 'animate-spin' : ''}`} />
-            <span>{isUr ? 'ریفریش' : 'Refresh'}</span>
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingLedger || isRefreshingBalance ? 'animate-spin' : ''}`} />
+            <span>{isUr ? 'بیلنس و لیجر ریفریش' : 'Refresh Balance'}</span>
           </button>
 
           <button
@@ -274,10 +289,16 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
           </div>
           <div className="text-[11px] text-[#f4efe6]/60">
             {isUr ? 'والٹ بیلنس:' : 'Wallet:'}{' '}
-            <span className={summary.walletBalancePkr < 0 ? 'text-rose-300 font-bold font-mono' : ''}>
-              {summary.walletBalancePkr < 0
-                ? `-Rs. ${Math.abs(summary.walletBalancePkr).toLocaleString()}`
-                : `Rs. ${summary.walletBalancePkr.toLocaleString()}`}
+            <span
+              className={
+                balanceDisplay.isNegative || balanceDisplay.isError
+                  ? 'text-rose-300 font-bold font-mono'
+                  : balanceDisplay.isSyncing
+                  ? 'text-[#f3df88] font-bold'
+                  : 'font-mono'
+              }
+            >
+              {balanceDisplay.text}
             </span>
           </div>
         </div>

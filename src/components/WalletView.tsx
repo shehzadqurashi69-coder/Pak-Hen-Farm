@@ -6,6 +6,7 @@ import { apiUpdateUserProfile } from '../services/api';
 import { setCurrentUser } from '../services/storage';
 import { t } from '../utils/translations';
 import { calculateActiveHens, validateWithdrawalRecipient } from '../utils/farmRules';
+import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
 import {
   ArrowLeft,
   ArrowDownRight,
@@ -19,6 +20,7 @@ import {
   Egg,
   Gift,
   Lock,
+  RefreshCw,
 } from 'lucide-react';
 
 interface WalletViewProps {
@@ -27,6 +29,10 @@ interface WalletViewProps {
   lang: 'en' | 'ur';
   onNavigate: (screen: string) => void;
   onUserUpdated?: (updatedUser: UserAccount) => void;
+  walletSyncStatus?: WalletSyncStatus;
+  isRefreshingBalance?: boolean;
+  walletSyncError?: string | null;
+  onRefreshBalance?: () => Promise<void>;
 }
 
 export const WalletView: React.FC<WalletViewProps> = ({
@@ -35,9 +41,18 @@ export const WalletView: React.FC<WalletViewProps> = ({
   lang,
   onNavigate,
   onUserUpdated,
+  walletSyncStatus = 'synced',
+  isRefreshingBalance = false,
+  walletSyncError = null,
+  onRefreshBalance,
 }) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
+  const balanceDisplay = formatWalletBalanceDisplay({
+    balance: user.walletBalance,
+    syncStatus: walletSyncStatus,
+    lang,
+  });
 
   const lockedAccountNumber = (user.lockedPayoutAccountNumber || '').trim();
   const isPersonalAccountLocked = lockedAccountNumber.length > 0;
@@ -188,29 +203,93 @@ export const WalletView: React.FC<WalletViewProps> = ({
       {/* Hero Wallet Balance Card */}
       <div className="rounded-3xl border-2 border-[#fff2b2] bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] p-6 sm:p-8 shadow-2xl text-[#051a10]">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2 mb-1">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-black uppercase tracking-wider text-[#143d24]">
                 {strings.walletBalance}
               </span>
               <span className="px-2 py-0.5 rounded-full bg-[#051a10] text-[#f3df88] text-[10px] font-mono font-bold">
-                {user.walletBalance < 0 ? 'DUE / ADJUSTMENT' : 'ACTIVE & VERIFIED'}
+                {balanceDisplay.isSyncing
+                  ? isUr
+                    ? 'لائیو سنک جاری'
+                    : 'SYNCING LIVE'
+                  : balanceDisplay.isError
+                  ? isUr
+                    ? 'ریفریش درکار'
+                    : 'SYNC NEEDED'
+                  : balanceDisplay.isNegative
+                  ? 'DUE / ADJUSTMENT'
+                  : 'ACTIVE & VERIFIED'}
               </span>
+              {onRefreshBalance && (
+                <button
+                  type="button"
+                  onClick={() => onRefreshBalance()}
+                  disabled={isRefreshingBalance || balanceDisplay.isSyncing}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#051a10] px-2.5 py-0.5 text-[10px] font-bold text-[#f3df88] hover:bg-[#0d3420] active:scale-95 transition-all cursor-pointer disabled:opacity-60 border border-[#f3df88]/30"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 text-[#d4af37] ${
+                      isRefreshingBalance || balanceDisplay.isSyncing ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>
+                    {isRefreshingBalance || balanceDisplay.isSyncing
+                      ? isUr
+                        ? 'بیلنس لوڈ ہو رہا ہے...'
+                        : 'Syncing...'
+                      : isUr
+                      ? 'بیلنس ریفریش کریں'
+                      : 'Refresh Balance'}
+                  </span>
+                </button>
+              )}
             </div>
-            <div className="text-3xl sm:text-5xl font-black font-mono tracking-tight text-[#051a10]">
-              {user.walletBalance < 0
-                ? `-Rs. ${Math.abs(user.walletBalance).toLocaleString()}`
-                : `Rs. ${user.walletBalance.toLocaleString()}`}
-            </div>
-            <p className="text-xs text-[#143d24] font-bold mt-1">
-              {user.walletBalance < 0
-                ? isUr
-                  ? 'نقصان والے دن والٹ سے کٹوتی کے باعث منفی بیلنس — آئندہ فارم منافع پہلے اسے پورا کرے گا (قابلِ نکلوائی: Rs. 0)'
-                  : 'Negative balance after Mudarabah loss deduction — future farm profits offset this first (Withdrawable: Rs. 0)'
-                : isUr
-                ? '100% حقیقی نقد رقم • 50/50 شرعی مضاربہ نفع و نقصان شراکت داری (کوئی مقررہ ریٹ نہیں)'
-                : '100% Real Cash Balance • 50/50 Shariah Mudarabah Profit & Loss Sharing'}
-            </p>
+
+            {balanceDisplay.isSyncing ? (
+              <div className="space-y-2 py-1" aria-live="polite" aria-busy="true">
+                <div className="h-10 sm:h-12 w-48 sm:w-64 rounded-2xl bg-[#051a10]/20 animate-pulse" />
+                <p className="text-xs font-bold text-[#143d24] flex items-center gap-1.5">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>
+                    {isUr
+                      ? 'سرور سے حقیقی والٹ بیلنس لوڈ ہو رہا ہے...'
+                      : 'Fetching your exact live wallet balance from server...'}
+                  </span>
+                </p>
+              </div>
+            ) : balanceDisplay.isError ? (
+              <div className="space-y-2 py-1" aria-live="polite">
+                <div className="text-xl sm:text-2xl font-black text-rose-950">
+                  {balanceDisplay.text}
+                </div>
+                <p className="text-xs font-bold text-rose-950/85">
+                  {walletSyncError ||
+                    (isUr
+                      ? 'انٹرنیٹ سست ہونے کے باعث بیلنس لوڈ نہیں ہو سکا۔ دوبارہ چیک کرنے کیلئے بیلنس ریفریش کریں۔'
+                      : 'Could not reach server due to slow network. Tap Refresh Balance to load your exact balance.')}
+                </p>
+              </div>
+            ) : (
+              <>
+                <div
+                  className={`text-3xl sm:text-5xl font-black font-mono tracking-tight ${
+                    balanceDisplay.isNegative ? 'text-rose-950' : 'text-[#051a10]'
+                  }`}
+                >
+                  {balanceDisplay.text}
+                </div>
+                <p className="text-xs text-[#143d24] font-bold">
+                  {balanceDisplay.isNegative
+                    ? isUr
+                      ? 'نقصان والے دن والٹ سے کٹوتی کے باعث منفی بیلنس — آئندہ فارم منافع پہلے اسے پورا کرے گا (قابلِ نکلوائی: Rs. 0)'
+                      : 'Negative balance after Mudarabah loss deduction — future farm profits offset this first (Withdrawable: Rs. 0)'
+                    : isUr
+                    ? '100% حقیقی نقد رقم • 50/50 شرعی مضاربہ نفع و نقصان شراکت داری (کوئی مقررہ ریٹ نہیں)'
+                    : '100% Real Cash Balance • 50/50 Shariah Mudarabah Profit & Loss Sharing'}
+                </p>
+              </>
+            )}
           </div>
 
           <div className="flex sm:flex-col items-center sm:items-end justify-between sm:justify-center gap-2.5 pt-2 sm:pt-0 border-t sm:border-t-0 border-[#143d24]/20">
@@ -474,24 +553,33 @@ export const WalletView: React.FC<WalletViewProps> = ({
             <span className="text-[10px] font-bold text-emerald-300 uppercase block mb-1">
               {isUr ? 'خالص والٹ بیلنس' : 'Net Wallet Balance'}
             </span>
-            <div
-              className={`text-xl font-black font-mono ${
-                (user.walletBalance || 0) < 0 ? 'text-rose-400' : 'text-emerald-400'
-              }`}
-            >
-              {(user.walletBalance || 0) < 0
-                ? `-Rs. ${Math.abs(user.walletBalance || 0).toLocaleString()}`
-                : `Rs. ${(user.walletBalance || 0).toLocaleString()}`}
-            </div>
-            <span className="text-[11px] text-[#f4efe6]/60 block mt-0.5">
-              {(user.walletBalance || 0) < 0
-                ? isUr
-                  ? 'نقصان ایڈجسٹمنٹ باقی (قابلِ نکلوائی: Rs. 0)'
-                  : 'Loss adjustment due (Withdrawable: Rs. 0)'
-                : isUr
-                ? 'نکلوائی کیلئے مکمل دستیاب'
-                : 'Ready for Instant Withdrawal'}
-            </span>
+            {balanceDisplay.isSyncing ? (
+              <div className="space-y-1.5 py-0.5">
+                <div className="h-6 w-28 rounded-lg bg-[#d4af37]/20 animate-pulse" />
+                <span className="text-[11px] text-[#f3df88] block">{balanceDisplay.text}</span>
+              </div>
+            ) : balanceDisplay.isError ? (
+              <div className="text-sm font-black text-rose-300">{balanceDisplay.text}</div>
+            ) : (
+              <>
+                <div
+                  className={`text-xl font-black font-mono ${
+                    balanceDisplay.isNegative ? 'text-rose-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {balanceDisplay.text}
+                </div>
+                <span className="text-[11px] text-[#f4efe6]/60 block mt-0.5">
+                  {balanceDisplay.isNegative
+                    ? isUr
+                      ? 'نقصان ایڈجسٹمنٹ باقی (قابلِ نکلوائی: Rs. 0)'
+                      : 'Loss adjustment due (Withdrawable: Rs. 0)'
+                    : isUr
+                    ? 'نکلوائی کیلئے مکمل دستیاب'
+                    : 'Ready for Instant Withdrawal'}
+                </span>
+              </>
+            )}
           </div>
         </div>
 

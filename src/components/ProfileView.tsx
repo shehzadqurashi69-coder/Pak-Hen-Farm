@@ -5,6 +5,7 @@ import { apiUpdateUserProfile } from '../services/api';
 import { setCurrentUser } from '../services/storage';
 import { PaymentLogo } from './PaymentLogos';
 import { getPackageExpiryDetails, calculateActiveHens, validateWithdrawalRecipient } from '../utils/farmRules';
+import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
 import {
   User,
   Mail,
@@ -31,11 +32,26 @@ interface ProfileViewProps {
   user: UserAccount;
   lang: 'en' | 'ur';
   onNavigate?: (tab: string) => void;
+  walletSyncStatus?: WalletSyncStatus;
+  isRefreshingBalance?: boolean;
+  onRefreshBalance?: () => Promise<void>;
 }
 
-export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate }) => {
+export const ProfileView: React.FC<ProfileViewProps> = ({
+  user,
+  lang,
+  onNavigate,
+  walletSyncStatus = 'synced',
+  isRefreshingBalance = false,
+  onRefreshBalance,
+}) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
+  const balanceDisplay = formatWalletBalanceDisplay({
+    balance: user.walletBalance,
+    syncStatus: walletSyncStatus,
+    lang,
+  });
 
   const [copied, setCopied] = useState(false);
   const referralUrl = `${window.location.origin}/?ref=${user.referralCode}`;
@@ -165,8 +181,36 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ user, lang, onNavigate
               <span className="text-xl font-black text-[#d4af37]">{liveActiveHens}</span>
             </div>
             <div className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/80 px-4 py-2.5 text-center">
-              <span className="text-[10px] uppercase font-bold text-[#f3df88]/80 block">{strings.walletBalance}</span>
-              <span className="text-xl font-black text-emerald-400">Rs. {user.walletBalance.toLocaleString()}</span>
+              <div className="flex items-center justify-center gap-1.5">
+                <span className="text-[10px] uppercase font-bold text-[#f3df88]/80 block">{strings.walletBalance}</span>
+                {onRefreshBalance && (
+                  <button
+                    type="button"
+                    onClick={() => onRefreshBalance()}
+                    disabled={isRefreshingBalance || balanceDisplay.isSyncing}
+                    title={isUr ? 'بیلنس ریفریش کریں' : 'Refresh Balance'}
+                    aria-label={isUr ? 'بیلنس ریفریش کریں' : 'Refresh Balance'}
+                    className="text-[#d4af37] hover:text-[#f3df88] cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${
+                        isRefreshingBalance || balanceDisplay.isSyncing ? 'animate-spin' : ''
+                      }`}
+                    />
+                  </button>
+                )}
+              </div>
+              {balanceDisplay.isSyncing ? (
+                <div className="mt-1 h-6 w-20 mx-auto rounded-lg bg-[#d4af37]/20 animate-pulse" />
+              ) : (
+                <span
+                  className={`text-xl font-black font-mono ${
+                    balanceDisplay.isError || balanceDisplay.isNegative ? 'text-rose-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {balanceDisplay.text}
+                </span>
+              )}
             </div>
           </div>
         </div>

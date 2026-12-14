@@ -68,7 +68,26 @@ function getSafeSessionStorage(): Storage | null {
   return null;
 }
 
+const LIVE_FINANCIAL_CACHE_PREFIXES = [
+  'user:',
+  'collections:',
+  'dailyFarmRecords:',
+  'capitalExits:',
+  'withdrawals:',
+  'mudarabah:',
+];
+
+export function isLiveFinancialCacheKey(key: string): boolean {
+  const normalized = String(key || '').trim();
+  return LIVE_FINANCIAL_CACHE_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
 function readFromSessionStorage<T>(key: string): CacheEntry<T> | null {
+  if (isLiveFinancialCacheKey(key)) {
+    // Scrub any legacy financial entry from earlier app versions so stale balances never resurface
+    removeFromSessionStorage(key);
+    return null;
+  }
   const storage = getSafeSessionStorage();
   if (!storage) return null;
   try {
@@ -85,6 +104,10 @@ function readFromSessionStorage<T>(key: string): CacheEntry<T> | null {
 }
 
 function writeToSessionStorage<T>(key: string, entry: CacheEntry<T>): void {
+  if (isLiveFinancialCacheKey(key)) {
+    removeFromSessionStorage(key);
+    return;
+  }
   const storage = getSafeSessionStorage();
   if (!storage) return;
   try {
@@ -270,8 +293,10 @@ export function setCachedValue<T>(
     expiresAt: nowMs + Math.max(1000, ttlMs),
   };
   memoryCache.set(key, entry);
-  if (options?.persist !== false) {
+  if (options?.persist !== false && !isLiveFinancialCacheKey(key)) {
     writeToSessionStorage(key, entry);
+  } else if (isLiveFinancialCacheKey(key)) {
+    removeFromSessionStorage(key);
   }
 }
 
@@ -329,6 +354,7 @@ export interface FetchCachedOptions<T> {
   ttlMs: number;
   forceRefresh?: boolean;
   persist?: boolean;
+  allowStaleFallback?: boolean;
   fallbackValue?: T;
   nowMs?: number;
 }
@@ -354,14 +380,16 @@ export async function getOrFetchCached<T>(
       return fresh;
     }
 
-    // If quota cooldown is active, do NOT issue another Firestore read — return stale cache or throw cleanly
+    // If quota cooldown is active, do NOT issue another Firestore read — return stale cache (when allowed) or throw cleanly
     if (isQuotaCooldownActive(nowMs)) {
-      const stale = getCachedValue<T>(key, { allowStale: true, nowMs });
-      if (stale !== undefined) {
-        return stale;
-      }
-      if (options.fallbackValue !== undefined) {
-        return options.fallbackValue;
+      if (options.allowStaleFallback !== false) {
+        const stale = getCachedValue<T>(key, { allowStale: true, nowMs });
+        if (stale !== undefined) {
+          return stale;
+        }
+        if (options.fallbackValue !== undefined) {
+          return options.fallbackValue;
+        }
       }
       const err: any = new Error(
         'Database daily read quota is temporarily reached. Please wait a moment and tap Refresh.'
@@ -390,8 +418,12 @@ export async function getOrFetchCached<T>(
       if (classified.isQuota) {
         recordQuotaExceeded();
       }
-      // Graceful degradation: preserve stale cached data when a temporary quota/network error occurs
-      if (!forceRefresh && (classified.kind === 'quota' || classified.kind === 'network')) {
+      // Graceful degradation: preserve stale cached data ONLY when allowed (never for live wallet balances)
+      if (
+        !forceRefresh &&
+        options.allowStaleFallback !== false &&
+        (classified.kind === 'quota' || classified.kind === 'network')
+      ) {
         const stale = getCachedValue<T>(key, { allowStale: true });
         if (stale !== undefined) {
           return stale;

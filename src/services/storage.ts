@@ -1,10 +1,19 @@
 /**
  * Pak Hen Farm - Client Session & Preference State
- * All application business data (orders, users, withdrawals, stats) is 100% managed
- * by Firebase Cloud Database (Firestore).
+ * All application business and financial data (wallet balances, active hens, orders,
+ * withdrawals, distributions, stats) is 100% managed live by Firebase Cloud Database (Firestore).
+ *
+ * CRITICAL: NEVER store live wallet balances, active hens, or packages in localStorage.
+ * Only non-financial session identity metadata is persisted locally so users stay signed in
+ * while their authoritative wallet balance always loads fresh from Firestore.
  */
 
 import { UserAccount } from '../types/farm';
+import {
+  sanitizeUserForLocalSession,
+  hydrateSessionUserFromStorage,
+  hasLegacyFinancialFieldsInSession,
+} from '../utils/liveBalance';
 
 const SESSION_KEY = 'pakhenfarm_active_session_user';
 const LANG_KEY = 'pakhenfarm_app_language';
@@ -13,7 +22,17 @@ export function getCurrentUser(): UserAccount | null {
   try {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as UserAccount;
+    const parsed = JSON.parse(raw);
+    const hydrated = hydrateSessionUserFromStorage(parsed);
+    if (!hydrated) {
+      localStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    // Proactively scrub any legacy cached walletBalance/packages from existing users' browsers
+    if (hasLegacyFinancialFieldsInSession(parsed)) {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(sanitizeUserForLocalSession(hydrated)));
+    }
+    return hydrated;
   } catch {
     return null;
   }
@@ -22,7 +41,8 @@ export function getCurrentUser(): UserAccount | null {
 export function setCurrentUser(user: UserAccount | null): void {
   try {
     if (user) {
-      localStorage.setItem(SESSION_KEY, JSON.stringify(user));
+      const sanitized = sanitizeUserForLocalSession(user);
+      localStorage.setItem(SESSION_KEY, JSON.stringify(sanitized));
     } else {
       localStorage.removeItem(SESSION_KEY);
     }

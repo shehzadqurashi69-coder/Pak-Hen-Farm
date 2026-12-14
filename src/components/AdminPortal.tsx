@@ -67,7 +67,6 @@ import {
   getFriendlyErrorMessage,
 } from '../services/api';
 import { AppConfigVersionDoc } from '../utils/smartConfigCache';
-import { AdminMudarabahPanel } from './AdminMudarabahPanel';
 import { AdminDailyFarmRecordPanel } from './AdminDailyFarmRecordPanel';
 import { AdminTransparencyLedger } from './AdminTransparencyLedger';
 import { AdminCapitalExitNoticesPanel } from './AdminCapitalExitNoticesPanel';
@@ -168,7 +167,7 @@ type AdminTabId =
   | 'medical'
   | 'sheds'
   | 'daily_farm_entry'
-  | 'mudarabah'
+  | 'transparency_ledger'
   | 'users'
   | 'stats';
 
@@ -324,10 +323,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const [capitalExits, setCapitalExits] = useState<CapitalExitRequest[]>([]);
   // Part 2: Admin Daily Farm Record (Actual Revenue, Mortality & Expenses)
   const [dailyFarmRecords, setDailyFarmRecords] = useState<DailyFarmRecord[]>([]);
-  // Part 3: Admin Mudarabah Sub-View ('settlement' | 'transparency_ledger')
-  const [mudarabahSubTab, setMudarabahSubTab] = useState<'settlement' | 'transparency_ledger'>(
-    'settlement'
-  );
   // Real-Time Admin Notifications Queue (Capital Exit Notices + Withdrawal Requests)
   const [adminAlerts, setAdminAlerts] = useState<AdminNotification[]>([]);
   const [dismissedSyntheticAlertIds, setDismissedSyntheticAlertIds] = useState<string[]>([]);
@@ -444,7 +439,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             }
             break;
           }
-          case 'mudarabah': {
+          case 'transparency_ledger': {
             const [
               liveReserve,
               livePeriods,
@@ -2111,16 +2106,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('mudarabah')}
+          onClick={() => setActiveTab('transparency_ledger')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
-            activeTab === 'mudarabah'
+            activeTab === 'transparency_ledger'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
               : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
           }`}
         >
           <span className="flex items-center justify-center gap-1">
             <Scale className="h-3.5 w-3.5" />
-            <span>{isUr ? 'مضاربہ 50/50' : 'Mudarabah 50/50'}</span>
+            <span>{isUr ? 'شفافیت لیجر' : 'Transparency Ledger'}</span>
           </span>
         </button>
 
@@ -2197,90 +2192,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         />
       )}
 
-      {/* TAB: 50/50 MUDARABAH LEDGER, PROFIT RESERVE, 2-MONTH CAPITAL EXITS & ADMIN TRANSPARENCY LEDGER */}
-      {activeTab === 'mudarabah' && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-2">
-            <div className="grid grid-cols-2 gap-2 w-full sm:w-auto">
-              <button
-                type="button"
-                onClick={() => setMudarabahSubTab('settlement')}
-                className={`rounded-xl px-4 py-2 text-xs font-black transition-all cursor-pointer ${
-                  mudarabahSubTab === 'settlement'
-                    ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
-                    : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
-                }`}
-              >
-                {isUr ? '50/50 سیٹلمنٹ اور سرمایہ ایگزٹ' : '50/50 Settlement & Capital Exits'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setMudarabahSubTab('transparency_ledger')}
-                className={`rounded-xl px-4 py-2 text-xs font-black transition-all cursor-pointer ${
-                  mudarabahSubTab === 'transparency_ledger'
-                    ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
-                    : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
-                }`}
-              >
-                {isUr ? 'مکمل ایڈمن شفافیت لیجر' : 'Admin Transparency Ledger'}
-              </button>
-            </div>
-            <span className="hidden md:inline-block px-3 text-[11px] font-semibold text-[#f3df88]/75">
-              {isUr
-                ? 'کل انویسٹر پول • فی صارف ریکارڈ • فارم خلاصہ • پے آؤٹس'
-                : 'Total Pool • Per-Investor Ledger • Farm Summary • Payouts & Settlements'}
-            </span>
-          </div>
-
-          {mudarabahSubTab === 'settlement' ? (
-            <AdminMudarabahPanel
-              adminUser={adminUser}
-              lang={lang}
-              usersList={usersList}
-              reserve={mudarabahReserve}
-              periods={mudarabahPeriods}
-              capitalExits={capitalExits}
-              isRefreshing={isRefreshingTab}
-              onRefresh={() => loadTabData('mudarabah', true)}
-              onDataChanged={(updated) => {
-                if (updated?.reserve) setMudarabahReserve(updated.reserve);
-                if (updated?.newPeriod) {
-                  setMudarabahPeriods((prev) => [updated.newPeriod!, ...prev]);
-                  loadTabData('mudarabah', true);
-                }
-                if (updated?.updatedExit) {
-                  setCapitalExits((prev) =>
-                    prev.map((x) => (x.id === updated.updatedExit!.id ? updated.updatedExit! : x))
-                  );
-                }
-                if (updated?.cancelledExitId) {
-                  setCapitalExits((prev) =>
-                    prev.map((x) =>
-                      x.id === updated.cancelledExitId
-                        ? { ...x, status: 'cancelled', cancelledAt: new Date().toISOString() }
-                        : x
-                    )
-                  );
-                }
-              }}
-            />
-          ) : (
-            <AdminTransparencyLedger
-              lang={lang}
-              usersList={usersList}
-              dailyFarmRecords={dailyFarmRecords}
-              mudarabahPeriods={mudarabahPeriods}
-              withdrawals={withdrawals}
-              orders={orders}
-              capitalExits={capitalExits}
-              reserve={mudarabahReserve}
-              isRefreshing={isRefreshingTab}
-              onRefresh={() => loadTabData('mudarabah', true)}
-              onJumpToTab={(tab) => setActiveTab(tab)}
-              onOpenSettlementView={() => setMudarabahSubTab('settlement')}
-            />
-          )}
-        </div>
+      {/* TAB: ADMIN TRANSPARENCY LEDGER (READ-ONLY CONSOLIDATED RECORDS — 50/50 ACCOUNTING HANDLED VIA DAILY FARM ENTRY) */}
+      {activeTab === 'transparency_ledger' && (
+        <AdminTransparencyLedger
+          lang={lang}
+          usersList={usersList}
+          dailyFarmRecords={dailyFarmRecords}
+          mudarabahPeriods={mudarabahPeriods}
+          withdrawals={withdrawals}
+          orders={orders}
+          capitalExits={capitalExits}
+          reserve={mudarabahReserve}
+          isRefreshing={isRefreshingTab}
+          onRefresh={() => loadTabData('transparency_ledger', true)}
+          onJumpToTab={(tab) => setActiveTab(tab)}
+        />
       )}
 
       {/* TAB: USER MANAGEMENT (REQUIREMENT 3: Ban, Suspend, Search) */}

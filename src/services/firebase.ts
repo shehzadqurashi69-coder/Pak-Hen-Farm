@@ -472,6 +472,13 @@ export function subscribeToUserDoc(userId: string, callback: (user: UserAccount 
 export async function cloudGetUserById(userId: string): Promise<UserAccount | null> {
   const userRef = doc(db, 'users', userId);
   const snap = await getDoc(userRef);
+  if (snap.metadata?.fromCache) {
+    const err: any = new Error(
+      'Unable to reach the farm database for your live balance right now. Please check your internet connection and tap Refresh Balance.'
+    );
+    err.code = 'unavailable';
+    throw err;
+  }
   if (!snap.exists()) return null;
   return snap.data() as UserAccount;
 }

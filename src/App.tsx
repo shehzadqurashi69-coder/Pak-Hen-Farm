@@ -8,7 +8,7 @@
  * - Preserves auth session on temporary Firestore quota/network errors
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   UserAccount,
   EggCollectionRecord,
@@ -18,6 +18,10 @@ import {
   FarmProfileSettings,
 } from './types/farm';
 import { ensureStaticBundlesInLocalStorage } from './utils/smartConfigCache';
+import {
+  WalletSyncStatus,
+  resolveInitialWalletSyncStatus,
+} from './utils/liveBalance';
 import {
   getBrowserFarmSoundController,
   isSoundToggleEventTarget,
@@ -89,6 +93,12 @@ export default function App() {
   const [farmProfile, setFarmProfile] = useState<FarmProfileSettings>(initialSmartConfig.farmProfile);
   const [dbNotice, setDbNotice] = useState<string | null>(null);
   const [isRefreshingDashboard, setIsRefreshingDashboard] = useState(false);
+  const [walletSyncStatus, setWalletSyncStatus] = useState<WalletSyncStatus>(() =>
+    resolveInitialWalletSyncStatus(getCurrentUser())
+  );
+  const [isRefreshingBalance, setIsRefreshingBalance] = useState(false);
+  const [walletSyncError, setWalletSyncError] = useState<string | null>(null);
+  const freshLoginUserIdRef = useRef<string | null>(null);
   const [isSoundMuted, setIsSoundMuted] = useState<boolean>(() => readFarmSoundMuted());
 
   // Natural 5-second real hen farm clucking sound once per session on app open (or first user interaction if autoplay is blocked)
@@ -177,28 +187,57 @@ export default function App() {
 
     // Admin & Staff load their own data lazily per tab — skip all App-level investor reads!
     if (currentUser.role === 'admin' || currentUser.role === 'staff') {
+      setWalletSyncStatus('synced');
+      setWalletSyncError(null);
       return () => {
         cancelled = true;
       };
     }
 
-    // 2. Fresh one-time bounded getDoc/getDocs reads for LIVE investor financial data
-    //    (Zero continuous onSnapshot listener; live wallet balance & collections never served stale)
+    // 2. Live authoritative user balance fetch (runs independently — never waits for collections/stats,
+    //    never displays stale localStorage balance on slow or unstable networks)
+    const isJustSignedIn = freshLoginUserIdRef.current === currentUser.id;
+    freshLoginUserIdRef.current = null;
+    if (!isJustSignedIn) {
+      setWalletSyncStatus('syncing');
+      setWalletSyncError(null);
+    }
+
+    apiGetUserById(currentUser.id, true)
+      .then((freshUser) => {
+        if (cancelled) return;
+        if (freshUser) {
+          setCurrentUserState(freshUser);
+          setCurrentUser(freshUser);
+          setWalletSyncStatus('synced');
+          setWalletSyncError(null);
+        } else if (!isJustSignedIn) {
+          setWalletSyncStatus('error');
+          setWalletSyncError(
+            lang === 'ur'
+              ? 'لائیو بیلنس نہیں مل سکا۔ براہ کرم ریفریش بیلنس دبائیں۔'
+              : 'Unable to load live balance. Please tap Refresh Balance.'
+          );
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const friendly = getFriendlyErrorMessage(err, lang);
+        setWalletSyncError(friendly);
+        if (!isJustSignedIn) {
+          setWalletSyncStatus('error');
+        }
+        reportDbError(err);
+      });
+
+    // 3. Secondary dashboard reads run in parallel without delaying live wallet balance display
     Promise.allSettled([
-      apiGetUserById(currentUser.id, true),
       apiGetStats(false),
       apiGetCollections(currentUser, true),
       apiGetUserAlerts(currentUser.id, false),
-    ]).then(([userRes, statsRes, colsRes, alertsRes]) => {
+    ]).then(([statsRes, colsRes, alertsRes]) => {
       if (cancelled) return;
       let firstErr: any = null;
-
-      if (userRes.status === 'fulfilled' && userRes.value) {
-        setCurrentUserState(userRes.value);
-        setCurrentUser(userRes.value);
-      } else if (userRes.status === 'rejected') {
-        firstErr = firstErr || userRes.reason;
-      }
 
       if (statsRes.status === 'fulfilled' && statsRes.value) {
         setGlobalStats(statsRes.value);
@@ -226,13 +265,56 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentUser?.id, currentUser?.role, reportDbError]);
+  }, [currentUser?.id, currentUser?.role, lang, reportDbError]);
+
+  // Dedicated 1-read Refresh Balance action so users on slow connections can re-sync anytime
+  const handleRefreshBalance = useCallback(async () => {
+    if (!currentUser?.id || isRefreshingBalance) return;
+    setIsRefreshingBalance(true);
+    setWalletSyncError(null);
+    if (walletSyncStatus !== 'synced') {
+      setWalletSyncStatus('syncing');
+    }
+    try {
+      const freshUser = await apiGetUserById(currentUser.id, true);
+      if (freshUser) {
+        setCurrentUserState(freshUser);
+        setCurrentUser(freshUser);
+        setWalletSyncStatus('synced');
+        setWalletSyncError(null);
+        setDbNotice(null);
+      } else {
+        const msg =
+          lang === 'ur'
+            ? 'لائیو بیلنس نہیں مل سکا۔ براہ کرم دوبارہ کوشش کریں۔'
+            : 'Unable to fetch live balance right now. Please try again.';
+        setWalletSyncError(msg);
+        if (walletSyncStatus !== 'synced') {
+          setWalletSyncStatus('error');
+        }
+      }
+    } catch (err: any) {
+      const friendly = getFriendlyErrorMessage(err, lang);
+      setWalletSyncError(friendly);
+      if (walletSyncStatus !== 'synced') {
+        setWalletSyncStatus('error');
+      }
+      reportDbError(err);
+    } finally {
+      setIsRefreshingBalance(false);
+    }
+  }, [currentUser?.id, isRefreshingBalance, walletSyncStatus, lang, reportDbError]);
 
   // Targeted manual Refresh for User Dashboard (reloads ONLY dashboard data, never full DB)
   const handleRefreshDashboard = useCallback(async () => {
     if (!currentUser?.id || isRefreshingDashboard) return;
     setIsRefreshingDashboard(true);
+    setIsRefreshingBalance(true);
     setDbNotice(null);
+    setWalletSyncError(null);
+    if (walletSyncStatus !== 'synced') {
+      setWalletSyncStatus('syncing');
+    }
     try {
       const [userRes, statsRes, colsRes, alertsRes] = await Promise.allSettled([
         apiGetUserById(currentUser.id, true),
@@ -245,8 +327,14 @@ export default function App() {
       if (userRes.status === 'fulfilled' && userRes.value) {
         setCurrentUserState(userRes.value);
         setCurrentUser(userRes.value);
+        setWalletSyncStatus('synced');
+        setWalletSyncError(null);
       } else if (userRes.status === 'rejected') {
         firstErr = firstErr || userRes.reason;
+        setWalletSyncError(getFriendlyErrorMessage(userRes.reason, lang));
+        if (walletSyncStatus !== 'synced') {
+          setWalletSyncStatus('error');
+        }
       }
 
       if (statsRes.status === 'fulfilled' && statsRes.value) {
@@ -272,8 +360,9 @@ export default function App() {
       }
     } finally {
       setIsRefreshingDashboard(false);
+      setIsRefreshingBalance(false);
     }
-  }, [currentUser, isRefreshingDashboard, reportDbError]);
+  }, [currentUser, isRefreshingDashboard, walletSyncStatus, lang, reportDbError]);
 
   const handleToggleLang = () => {
     const nextLang = lang === 'en' ? 'ur' : 'en';
@@ -312,7 +401,11 @@ export default function App() {
 
   const handleLoginSuccess = async (user: UserAccount) => {
     setDbNotice(null);
+    setWalletSyncError(null);
+    freshLoginUserIdRef.current = user.id;
+    setWalletSyncStatus('synced');
     setCurrentUserState(user);
+    setCurrentUser(user);
     try {
       const raw = localStorage.getItem(`pakhen_read_alerts_${user.id}`);
       if (raw) setReadAlertIds(new Set(JSON.parse(raw)));
@@ -330,7 +423,11 @@ export default function App() {
 
   const handleLogout = () => {
     clearAllAppCache();
+    freshLoginUserIdRef.current = null;
     setDbNotice(null);
+    setWalletSyncError(null);
+    setWalletSyncStatus('synced');
+    setIsRefreshingBalance(false);
     setCollections([]);
     setUserAlerts([]);
     setCurrentUser(null);
@@ -405,14 +502,20 @@ export default function App() {
                 banners={banners}
                 onRefreshDashboard={handleRefreshDashboard}
                 isRefreshingDashboard={isRefreshingDashboard}
+                walletSyncStatus={walletSyncStatus}
+                isRefreshingBalance={isRefreshingBalance}
+                walletSyncError={walletSyncError}
+                onRefreshBalance={handleRefreshBalance}
                 onCollectedEggs={(record, updatedUser) => {
                   setCurrentUserState(updatedUser);
                   setCurrentUser(updatedUser);
+                  setWalletSyncStatus('synced');
                   setCollections((prev) => [record, ...prev]);
                 }}
                 onUserUpdated={(updatedUser) => {
                   setCurrentUserState(updatedUser);
                   setCurrentUser(updatedUser);
+                  setWalletSyncStatus('synced');
                 }}
                 lang={lang}
               />
@@ -424,9 +527,14 @@ export default function App() {
                 collections={collections}
                 lang={lang}
                 onNavigate={handleNavigate}
+                walletSyncStatus={walletSyncStatus}
+                isRefreshingBalance={isRefreshingBalance}
+                walletSyncError={walletSyncError}
+                onRefreshBalance={handleRefreshBalance}
                 onUserUpdated={(updatedUser) => {
                   setCurrentUserState(updatedUser);
                   setCurrentUser(updatedUser);
+                  setWalletSyncStatus('synced');
                 }}
               />
             )}
@@ -437,9 +545,13 @@ export default function App() {
                 collections={collections}
                 lang={lang}
                 onNavigate={handleNavigate}
+                walletSyncStatus={walletSyncStatus}
+                isRefreshingBalance={isRefreshingBalance}
+                onRefreshBalance={handleRefreshBalance}
                 onUserUpdated={(updatedUser) => {
                   setCurrentUserState(updatedUser);
                   setCurrentUser(updatedUser);
+                  setWalletSyncStatus('synced');
                 }}
               />
             )}
@@ -457,15 +569,21 @@ export default function App() {
             {activeScreen === 'withdraw' && (
               <WithdrawView
                 user={currentUser}
+                walletSyncStatus={walletSyncStatus}
+                isRefreshingBalance={isRefreshingBalance}
+                walletSyncError={walletSyncError}
+                onRefreshBalance={handleRefreshBalance}
                 onWithdrawalRequested={(_req, updatedUser) => {
                   if (updatedUser) {
                     setCurrentUserState(updatedUser);
                     setCurrentUser(updatedUser);
+                    setWalletSyncStatus('synced');
                   }
                 }}
                 onUserUpdated={(updatedUser) => {
                   setCurrentUserState(updatedUser);
                   setCurrentUser(updatedUser);
+                  setWalletSyncStatus('synced');
                 }}
                 lang={lang}
               />
@@ -475,6 +593,9 @@ export default function App() {
               <ProfileView
                 user={currentUser}
                 lang={lang}
+                walletSyncStatus={walletSyncStatus}
+                isRefreshingBalance={isRefreshingBalance}
+                onRefreshBalance={handleRefreshBalance}
                 onNavigate={(tab) => setActiveScreen(tab as any)}
               />
             )}

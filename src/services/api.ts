@@ -167,9 +167,12 @@ export const CACHE_KEYS = {
 
 // ---------------- AUTH ----------------
 
+// In-flight deduplication ONLY for live user balance reads (zero TTL/sessionStorage caching)
+const liveUserInFlight = new Map<string, Promise<UserAccount | null>>();
+
 export async function apiLogin(email: string, password: string): Promise<UserAccount> {
   const user = await cloudSignIn(email, password);
-  setCachedValue(CACHE_KEYS.user(user.id), user, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   return user;
 }
 
@@ -183,7 +186,7 @@ export async function apiRegister(details: {
   referralCode?: string;
 }): Promise<UserAccount> {
   const user = await cloudRegister(details);
-  setCachedValue(CACHE_KEYS.user(user.id), user, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   if (details.referralCode) {
     invalidateCacheKey(CACHE_KEYS.referrals(details.referralCode.trim().toUpperCase()));
@@ -197,30 +200,33 @@ export async function apiResetPassword(details: {
   newPassword: string;
 }): Promise<UserAccount> {
   const user = await cloudResetPassword(details);
-  setCachedValue(CACHE_KEYS.user(user.id), user, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   return user;
 }
 
-export async function apiSyncUser(user: UserAccount, forceRefresh: boolean = false): Promise<UserAccount> {
-  try {
-    const fresh = await apiGetUserById(user.id, forceRefresh);
-    return fresh || user;
-  } catch (e) {
-    console.error('Error syncing user with Firestore:', e);
-    return user;
+export async function apiSyncUser(user: UserAccount, _forceRefresh: boolean = true): Promise<UserAccount> {
+  const fresh = await apiGetUserById(user.id, true);
+  if (!fresh) {
+    throw new Error('Unable to load live user account from the database.');
   }
+  return fresh;
 }
 
 export async function apiGetUserById(
   userId: string,
-  forceRefresh: boolean = false
+  _forceRefresh: boolean = true
 ): Promise<UserAccount | null> {
-  // Never persist live financial user profile (wallet balance / active hens) to stale storage
-  return await getOrFetchCached(
-    CACHE_KEYS.user(userId),
-    () => cloudGetUserById(userId),
-    { ttlMs: 15 * 1000, forceRefresh, persist: false }
-  );
+  // Always fetch live authoritative wallet balance & active hens directly from Firestore.
+  // Never serve stale localStorage, sessionStorage, or TTL-cached balances.
+  invalidateCacheKey(CACHE_KEYS.user(userId));
+  const existing = liveUserInFlight.get(userId);
+  if (existing) return existing;
+
+  const req = cloudGetUserById(userId).finally(() => {
+    liveUserInFlight.delete(userId);
+  });
+  liveUserInFlight.set(userId, req);
+  return await req;
 }
 
 export async function apiUpdateUserProfile(
@@ -228,7 +234,7 @@ export async function apiUpdateUserProfile(
   updates: Partial<UserAccount>
 ): Promise<UserAccount> {
   const updated = await cloudUpdateUserProfile(userId, updates);
-  setCachedValue(CACHE_KEYS.user(userId), updated, 15 * 1000, { persist: false });
+  invalidateCacheKey(CACHE_KEYS.user(userId));
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return updated;
 }
@@ -452,7 +458,7 @@ export async function apiApproveOrder(
   invalidateCacheKey(CACHE_KEYS.globalStats);
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   if (result?.updatedUser?.id) {
-    setCachedValue(CACHE_KEYS.user(result.updatedUser.id), result.updatedUser, CACHE_TTL_MS.userProfile);
+    invalidateCacheKey(CACHE_KEYS.user(result.updatedUser.id));
     invalidateCacheKey(CACHE_KEYS.userOrders(result.updatedUser.id));
     invalidateCacheKey(CACHE_KEYS.alerts(result.updatedUser.id));
   }
@@ -582,7 +588,7 @@ export async function apiCreateWithdrawal(
     details.easypaisaNumber,
     details.easypaisaTitle
   );
-  setCachedValue(CACHE_KEYS.user(user.id), result.updatedUser, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   invalidateCacheKey(CACHE_KEYS.userWithdrawals(user.id));
   invalidateCacheKey(CACHE_KEYS.adminWithdrawals);
   return result;
@@ -632,7 +638,7 @@ export async function apiCollectEggs(
   records?: EggCollectionRecord[];
 }> {
   const result = await cloudCollectEggs(user);
-  setCachedValue(CACHE_KEYS.user(user.id), result.updatedUser, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   invalidateCacheKey(CACHE_KEYS.collections(user.id));
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return result;
@@ -848,7 +854,7 @@ export async function apiGetAdminMedicalPayments(
 
 export async function apiPayMedicalFee(user: UserAccount, alertId: string): Promise<UserAccount> {
   const updated = await cloudPayMedicalFee(user, alertId);
-  setCachedValue(CACHE_KEYS.user(user.id), updated, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   invalidateCacheKey(CACHE_KEYS.alerts(user.id));
   return updated;
 }
@@ -1002,7 +1008,7 @@ export async function apiClaimReferralMilestone(
   targetId?: string
 ): Promise<{ updatedUser: UserAccount; creditedAmount: number; claimedIds: string[] }> {
   const result = await cloudClaimReferralMilestone(userId, targetId);
-  setCachedValue(CACHE_KEYS.user(userId), result.updatedUser, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(userId));
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return result;
 }
@@ -1098,7 +1104,7 @@ export async function apiRequestCapitalExit(
   }
 ): Promise<{ request: CapitalExitRequest; updatedUser: UserAccount }> {
   const result = await cloudRequestCapitalExit(user, details);
-  setCachedValue(CACHE_KEYS.user(user.id), result.updatedUser, 15 * 1000, { persist: false });
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   invalidateCacheKey(CACHE_KEYS.userCapitalExits(user.id));
   invalidateCacheKey(CACHE_KEYS.adminCapitalExits);
   invalidateCacheKey(CACHE_KEYS.adminUsers);
@@ -1159,7 +1165,7 @@ export async function apiSaveDailyFarmRecord(
   input: DailyFarmRecordInput
 ): Promise<DailyFarmRecord> {
   const saved = await cloudSaveDailyFarmRecord(adminUser, input);
-  setCachedValue(CACHE_KEYS.latestDailyFarmRecord, saved, CACHE_TTL_MS.dailyFarmRecords);
+  setCachedValue(CACHE_KEYS.latestDailyFarmRecord, saved, 20 * 1000, { persist: false });
   invalidateCacheKey(CACHE_KEYS.dailyFarmRecords);
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   invalidateCacheKey(CACHE_KEYS.sheds);
@@ -1183,7 +1189,7 @@ export async function apiAcceptMudarabahAgreement(
     mudarabahAgreementAcceptedAt: acceptedAt,
     mudarabahAgreementVersion: savedVersion,
   };
-  setCachedValue(CACHE_KEYS.user(user.id), updatedUser, CACHE_TTL_MS.userProfile);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return updatedUser;
 }

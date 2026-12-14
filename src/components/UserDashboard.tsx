@@ -24,6 +24,7 @@ import {
   resolveUserLatestFarmShare,
 } from '../utils/mudarabahRules';
 import { apiGetSheds, apiGetDailyFarmRecords, getFriendlyErrorMessage } from '../services/api';
+import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
 import { t } from '../utils/translations';
 import { TrustBadge } from './TrustBadge';
 import { BannerSlider } from './BannerSlider';
@@ -69,6 +70,10 @@ interface UserDashboardProps {
   onUserUpdated?: (updatedUser: UserAccount) => void;
   onRefreshDashboard?: () => Promise<void>;
   isRefreshingDashboard?: boolean;
+  walletSyncStatus?: WalletSyncStatus;
+  isRefreshingBalance?: boolean;
+  walletSyncError?: string | null;
+  onRefreshBalance?: () => Promise<void>;
   lang: 'en' | 'ur';
   unreadAlertsCount?: number;
   banners?: FarmBanner[];
@@ -84,12 +89,21 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   onUserUpdated,
   onRefreshDashboard,
   isRefreshingDashboard = false,
+  walletSyncStatus = 'synced',
+  isRefreshingBalance = false,
+  walletSyncError = null,
+  onRefreshBalance,
   lang,
   unreadAlertsCount = 0,
   banners = DEFAULT_BANNERS,
 }) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
+  const balanceDisplay = formatWalletBalanceDisplay({
+    balance: user.walletBalance,
+    syncStatus: walletSyncStatus,
+    lang,
+  });
 
   // Ongoing Mudarabah active packages (no 90-day expiry cap):
   const now = new Date();
@@ -448,36 +462,135 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           6. Est. Daily Income (Estimated earnings calculation)
          ========================================================================= */}
       <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
-        {/* 1. My Wallet (Showing current balance & integrated Invite & Earn action) */}
+        {/* 1. My Wallet (Live Firestore balance — never shows stale cached numbers) */}
         <div
           className="group relative overflow-hidden rounded-3xl p-3.5 sm:p-5 bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] text-[#051a10] border-2 border-[#fff2b2] shadow-xl shadow-[#d4af37]/35 hover:shadow-2xl hover:shadow-[#d4af37]/50 transition-all flex flex-col justify-between min-h-[135px] sm:min-h-[155px] text-left min-w-0"
         >
-          <button
-            type="button"
-            onClick={() => onNavigate('wallet')}
-            aria-label={isUr ? 'میرا والٹ کھولیں' : 'Open My Wallet'}
-            className="w-full text-left cursor-pointer focus:outline-none group/wallet"
-          >
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-[10px] sm:text-xs font-black uppercase text-[#143d24] tracking-wider truncate">
+          <div className="w-full">
+            <div className="flex items-center justify-between gap-1.5 mb-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('wallet')}
+                aria-label={isUr ? 'میرا والٹ کھولیں' : 'Open My Wallet'}
+                className="text-[10px] sm:text-xs font-black uppercase text-[#143d24] tracking-wider truncate cursor-pointer text-left focus:outline-none"
+              >
                 {strings.walletBalance}
-              </span>
-              <div className="flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-[#051a10] text-[#f3df88] shadow-md shadow-[#051a10]/40 group-hover/wallet:scale-110 transition-transform">
-                <Wallet className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
+              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onRefreshBalance && (
+                  <button
+                    type="button"
+                    onClick={() => onRefreshBalance()}
+                    disabled={isRefreshingBalance || balanceDisplay.isSyncing}
+                    title={isUr ? 'بیلنس ریفریش کریں' : 'Refresh Balance'}
+                    aria-label={isUr ? 'بیلنس ریفریش کریں' : 'Refresh Balance'}
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#051a10]/85 px-2 py-1 text-[10px] font-black text-[#f3df88] hover:bg-[#051a10] active:scale-95 transition-all cursor-pointer disabled:opacity-60 border border-[#f3df88]/30"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 text-[#d4af37] ${
+                        isRefreshingBalance || balanceDisplay.isSyncing ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span className="hidden sm:inline">
+                      {isRefreshingBalance || balanceDisplay.isSyncing
+                        ? isUr
+                          ? 'لوڈ...'
+                          : 'Syncing'
+                        : isUr
+                        ? 'ریفریش'
+                        : 'Refresh'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('wallet')}
+                  aria-label={isUr ? 'میرا والٹ کھولیں' : 'Open My Wallet'}
+                  className="flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-[#051a10] text-[#f3df88] shadow-md shadow-[#051a10]/40 hover:scale-105 transition-transform cursor-pointer"
+                >
+                  <Wallet className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
+                </button>
               </div>
             </div>
-            <div className={`text-lg sm:text-2xl lg:text-3xl font-black font-mono tracking-tight break-words ${user.walletBalance < 0 ? 'text-rose-900' : 'text-[#051a10]'}`}>
-              {user.walletBalance < 0 ? `-Rs. ${Math.abs(user.walletBalance).toLocaleString()}` : `Rs. ${user.walletBalance.toLocaleString()}`}
-            </div>
-          </button>
+
+            {balanceDisplay.isSyncing ? (
+              <div className="space-y-1.5 py-0.5" aria-live="polite" aria-busy="true">
+                <div className="h-7 sm:h-8 w-32 sm:w-40 rounded-xl bg-[#051a10]/20 animate-pulse" />
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-black text-[#143d24]">
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                  <span>{balanceDisplay.text}</span>
+                </div>
+              </div>
+            ) : balanceDisplay.isError ? (
+              <div className="space-y-1.5 py-0.5" aria-live="polite">
+                <div className="text-sm sm:text-base font-black text-rose-950">
+                  {balanceDisplay.text}
+                </div>
+                {walletSyncError && (
+                  <p className="text-[10px] font-bold text-rose-900/90 line-clamp-1">
+                    {walletSyncError}
+                  </p>
+                )}
+                {onRefreshBalance && (
+                  <button
+                    type="button"
+                    onClick={() => onRefreshBalance()}
+                    disabled={isRefreshingBalance}
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#051a10] px-2.5 py-1 text-[10px] sm:text-xs font-black text-[#f3df88] hover:bg-[#0d3420] cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isRefreshingBalance ? 'animate-spin' : ''}`} />
+                    <span>{isUr ? 'بیلنس ریفریش کریں' : 'Refresh Balance'}</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onNavigate('wallet')}
+                className="w-full text-left cursor-pointer focus:outline-none"
+              >
+                <div
+                  className={`text-lg sm:text-2xl lg:text-3xl font-black font-mono tracking-tight break-words ${
+                    balanceDisplay.isNegative ? 'text-rose-900' : 'text-[#051a10]'
+                  }`}
+                >
+                  {balanceDisplay.text}
+                </div>
+              </button>
+            )}
+          </div>
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px] w-full font-bold text-[#143d24]">
             <button
               type="button"
               onClick={() => onNavigate('wallet')}
               className="inline-flex items-center gap-1 truncate cursor-pointer hover:text-[#051a10] transition-colors min-w-0"
             >
-              <span className={`h-2 w-2 shrink-0 rounded-full ${user.walletBalance < 0 ? 'bg-rose-700 animate-pulse' : 'bg-emerald-800'}`} />
-              <span className="truncate">{user.walletBalance < 0 ? (isUr ? 'منفی بیلنس' : 'Due Balance') : (isUr ? 'والٹ دیکھیں' : 'Wallet')}</span>
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  balanceDisplay.isSyncing
+                    ? 'bg-amber-900 animate-pulse'
+                    : balanceDisplay.isError || balanceDisplay.isNegative
+                    ? 'bg-rose-700 animate-pulse'
+                    : 'bg-emerald-800'
+                }`}
+              />
+              <span className="truncate">
+                {balanceDisplay.isSyncing
+                  ? isUr
+                    ? 'لائیو سنک جاری...'
+                    : 'Syncing Live...'
+                  : balanceDisplay.isError
+                  ? isUr
+                    ? 'دوبارہ چیک کریں'
+                    : 'Retry Sync'
+                  : balanceDisplay.isNegative
+                  ? isUr
+                    ? 'منفی بیلنس'
+                    : 'Due Balance'
+                  : isUr
+                  ? 'والٹ دیکھیں'
+                  : 'Wallet'}
+              </span>
               <span className="text-[#051a10] font-black text-xs shrink-0">→</span>
             </button>
             <button

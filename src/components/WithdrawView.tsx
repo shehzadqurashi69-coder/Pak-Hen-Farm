@@ -28,6 +28,7 @@ import {
   getFriendlyErrorMessage,
 } from '../services/api';
 import { setCurrentUser } from '../services/storage';
+import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
 import { PaymentLogo } from './PaymentLogos';
 import { useActionLock } from '../utils/actionLock';
 import { t } from '../utils/translations';
@@ -51,6 +52,10 @@ interface WithdrawViewProps {
   onWithdrawalRequested: (req: WithdrawalRequest, updatedUser: UserAccount) => void;
   lang: 'en' | 'ur';
   onUserUpdated?: (updatedUser: UserAccount) => void;
+  walletSyncStatus?: WalletSyncStatus;
+  isRefreshingBalance?: boolean;
+  walletSyncError?: string | null;
+  onRefreshBalance?: () => Promise<void>;
 }
 
 export const WithdrawView: React.FC<WithdrawViewProps> = ({
@@ -58,6 +63,10 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
   onWithdrawalRequested,
   lang,
   onUserUpdated,
+  walletSyncStatus = 'synced',
+  isRefreshingBalance = false,
+  walletSyncError = null,
+  onRefreshBalance,
 }) => {
   const strings = t[lang];
   const isUr = lang === 'ur';
@@ -194,7 +203,7 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
       const [wRes, eRes, uRes] = await Promise.allSettled([
         apiGetUserWithdrawals(user.id, forceRefresh),
         apiGetUserCapitalExits(user.id, forceRefresh),
-        forceRefresh ? apiGetUserById(user.id, true) : Promise.resolve(null),
+        apiGetUserById(user.id, true),
       ]);
       if (wRes.status === 'fulfilled') {
         setUserWithdrawals(wRes.value);
@@ -206,6 +215,10 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
       }
       if (uRes.status === 'fulfilled' && uRes.value) {
         setLiveBalance(Number(uRes.value.walletBalance) || 0);
+        setCurrentUser(uRes.value);
+        if (onUserUpdated) {
+          onUserUpdated(uRes.value);
+        }
       }
     } finally {
       if (forceRefresh) setIsRefreshing(false);
@@ -301,6 +314,15 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
       setErrorMsg('');
       setSuccessMsg('');
 
+      if (walletSyncStatus !== 'synced') {
+        setErrorMsg(
+          isUr
+            ? 'آپ کا لائیو والٹ بیلنس ابھی لوڈ ہو رہا ہے۔ براہ کرم چند سیکنڈ انتظار کریں یا بیلنس ریفریش کریں۔'
+            : 'Your live wallet balance is still syncing. Please wait a moment or tap Refresh Balance before submitting.'
+        );
+        return;
+      }
+
       if (isUserLocked(user)) {
         setErrorMsg(
           `Your account is ${user.status || 'suspended'}. Withdrawals are strictly locked. Please contact Admin.`
@@ -368,47 +390,111 @@ export const WithdrawView: React.FC<WithdrawViewProps> = ({
       {/* Balance & Rules Card */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         {/* Current Available Balance - Dynamic Real-Time */}
-        <div className="rounded-3xl border-2 border-[#d4af37]/50 bg-gradient-to-br from-[#0a2618] via-[#0d3420] to-[#051a10] p-5 sm:p-6 shadow-xl">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#d4af37]/20 border border-[#d4af37]/40 text-[#f3df88]">
-              <Wallet className="h-6 w-6" />
+        {(() => {
+          const display = formatWalletBalanceDisplay({
+            balance: liveBalance < 0 ? liveBalance : verifiedAvailableBalance,
+            syncStatus: walletSyncStatus,
+            lang,
+          });
+          const refreshingNow = isRefreshing || isRefreshingBalance || display.isSyncing;
+          const handleSyncTap = async () => {
+            if (onRefreshBalance) {
+              await Promise.allSettled([onRefreshBalance(), loadWithdrawals(true)]);
+            } else {
+              await loadWithdrawals(true);
+            }
+          };
+
+          return (
+            <div className="rounded-3xl border-2 border-[#d4af37]/50 bg-gradient-to-br from-[#0a2618] via-[#0d3420] to-[#051a10] p-5 sm:p-6 shadow-xl">
+              <div className="flex items-start justify-between gap-2 mb-2">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#d4af37]/20 border border-[#d4af37]/40 text-[#f3df88]">
+                    <Wallet className="h-6 w-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#f3df88]/80 block">
+                      {strings.walletBalance} ({isUr ? 'لائیو تصدیق شدہ' : 'Live Synced'})
+                    </span>
+                    {display.isSyncing ? (
+                      <div className="space-y-1 pt-1" aria-live="polite" aria-busy="true">
+                        <div className="h-7 w-32 rounded-xl bg-[#d4af37]/20 animate-pulse" />
+                        <span className="text-xs font-bold text-[#f3df88] inline-flex items-center gap-1">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <span>{display.text}</span>
+                        </span>
+                      </div>
+                    ) : display.isError ? (
+                      <span className="text-lg font-black text-rose-300 block pt-0.5">
+                        {display.text}
+                      </span>
+                    ) : (
+                      <span
+                        className={`text-2xl sm:text-3xl font-black font-mono ${
+                          display.isNegative ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {display.text}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleSyncTap}
+                  disabled={refreshingNow}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#d4af37]/40 bg-[#051a10] px-2.5 py-1.5 text-[11px] font-bold text-[#f3df88] hover:border-[#d4af37] active:scale-95 transition-all cursor-pointer disabled:opacity-60 shrink-0"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 text-[#d4af37] ${refreshingNow ? 'animate-spin' : ''}`} />
+                  <span>
+                    {refreshingNow
+                      ? isUr
+                        ? 'لوڈ...'
+                        : 'Syncing...'
+                      : isUr
+                      ? 'بیلنس ریفریش'
+                      : 'Refresh Balance'}
+                  </span>
+                </button>
+              </div>
+
+              {display.isError ? (
+                <p className="text-[11px] text-rose-300 font-semibold">
+                  {walletSyncError ||
+                    (isUr
+                      ? 'سست انٹرنیٹ کے باعث بیلنس لوڈ نہیں ہو سکا۔ براہ کرم بیلنس ریفریش دبائیں۔'
+                      : 'Could not sync balance on slow network. Tap Refresh Balance to retry.')}
+                </p>
+              ) : display.isSyncing ? (
+                <p className="text-[11px] text-[#f4efe6]/65">
+                  {isUr
+                    ? 'سرور سے آپ کا حقیقی والٹ بیلنس تصدیق ہو رہا ہے...'
+                    : 'Verifying your exact live wallet balance with the farm server...'}
+                </p>
+              ) : display.isNegative ? (
+                <p className="text-[11px] text-rose-300 font-semibold">
+                  {isUr
+                    ? `مضاربہ نقصان کٹوتی کے باعث منفی والٹ بیلنس • قابلِ نکلوائی رقم: Rs. 0 (آئندہ فارم منافع پہلے اس کی تلافی کرے گا)`
+                    : `Negative balance from Mudarabah loss deduction • Withdrawable: Rs. 0 (future farm profits offset this first)`}
+                </p>
+              ) : (
+                <p className="text-[11px] text-[#f4efe6]/60">
+                  {isUr
+                    ? 'حقیقی فارم کارکردگی پر مبنی تصدیق شدہ 50/50 مضاربہ بیلنس (کوئی مقررہ ریٹ گارنٹی نہیں)'
+                    : 'Verified Mudarabah balance based on actual farm performance (no fixed return guarantee)'}
+                </p>
+              )}
+              {!display.isSyncing && !display.isError && pendingWithdrawalsTotal > 0 && (
+                <p className="text-[11px] text-amber-300/90 mt-1 font-mono">
+                  {isUr
+                    ? `زیرِ التواء درخواستیں: Rs. ${pendingWithdrawalsTotal.toLocaleString()}`
+                    : `Pending Requests: Rs. ${pendingWithdrawalsTotal.toLocaleString()}`}
+                </p>
+              )}
             </div>
-            <div>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[#f3df88]/80 block">
-                {strings.walletBalance} ({isUr ? 'لائیو تصدیق شدہ' : 'Live Synced'})
-              </span>
-              <span
-                className={`text-2xl sm:text-3xl font-black font-mono ${
-                  liveBalance < 0 ? 'text-rose-400' : 'text-emerald-400'
-                }`}
-              >
-                {liveBalance < 0
-                  ? `-Rs. ${Math.abs(liveBalance).toLocaleString()}`
-                  : `Rs. ${verifiedAvailableBalance.toLocaleString()}`}
-              </span>
-            </div>
-          </div>
-          {liveBalance < 0 ? (
-            <p className="text-[11px] text-rose-300 font-semibold">
-              {isUr
-                ? `مضاربہ نقصان کٹوتی کے باعث منفی والٹ بیلنس • قابلِ نکلوائی رقم: Rs. 0 (آئندہ فارم منافع پہلے اس کی تلافی کرے گا)`
-                : `Negative balance from Mudarabah loss deduction • Withdrawable: Rs. 0 (future farm profits offset this first)`}
-            </p>
-          ) : (
-            <p className="text-[11px] text-[#f4efe6]/60">
-              {isUr
-                ? 'حقیقی فارم کارکردگی پر مبنی تصدیق شدہ 50/50 مضاربہ بیلنس (کوئی مقررہ ریٹ گارنٹی نہیں)'
-                : 'Verified Mudarabah balance based on actual farm performance (no fixed return guarantee)'}
-            </p>
-          )}
-          {pendingWithdrawalsTotal > 0 && (
-            <p className="text-[11px] text-amber-300/90 mt-1 font-mono">
-              {isUr
-                ? `زیرِ التواء درخواستیں: Rs. ${pendingWithdrawalsTotal.toLocaleString()}`
-                : `Pending Requests: Rs. ${pendingWithdrawalsTotal.toLocaleString()}`}
-            </p>
-          )}
-        </div>
+          );
+        })()}
 
         {/* Strict Limits Rules Box */}
         <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/70 p-5 shadow-xl flex items-center gap-3.5">

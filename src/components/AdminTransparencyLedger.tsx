@@ -37,8 +37,7 @@ interface AdminTransparencyLedgerProps {
   reserve: MudarabahReserveState;
   isRefreshing: boolean;
   onRefresh: () => void;
-  onJumpToTab?: (tab: 'orders' | 'withdrawals' | 'daily_farm_entry' | 'users') => void;
-  onOpenSettlementView?: () => void;
+  onJumpToTab?: (tab: 'orders' | 'withdrawals' | 'capital_exits' | 'daily_farm_entry' | 'users') => void;
 }
 
 export const AdminTransparencyLedger: React.FC<AdminTransparencyLedgerProps> = ({
@@ -53,7 +52,6 @@ export const AdminTransparencyLedger: React.FC<AdminTransparencyLedgerProps> = (
   isRefreshing,
   onRefresh,
   onJumpToTab,
-  onOpenSettlementView,
 }) => {
   const isUr = lang === 'ur';
   const [searchQuery, setSearchQuery] = useState('');
@@ -350,13 +348,13 @@ export const AdminTransparencyLedger: React.FC<AdminTransparencyLedgerProps> = (
                   <ArrowUpRight className="h-3 w-3" />
                 </button>
               )}
-              {onOpenSettlementView && (
+              {onJumpToTab && (
                 <button
                   type="button"
-                  onClick={onOpenSettlementView}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:border-emerald-400 cursor-pointer"
+                  onClick={() => onJumpToTab('capital_exits')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-950/60 px-2.5 py-1 text-[11px] font-bold text-sky-300 hover:border-sky-400 cursor-pointer"
                 >
-                  <span>{isUr ? 'سیٹلمنٹ' : 'Settle'}</span>
+                  <span>{isUr ? 'کیپٹل ایگزٹ' : 'Capital Exits'}</span>
                   <ArrowUpRight className="h-3 w-3" />
                 </button>
               )}
