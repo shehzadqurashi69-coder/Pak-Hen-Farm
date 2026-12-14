@@ -481,16 +481,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-[#f3df88] mb-1">
-                  {strings.emailLabel} *
+                  {mode === 'signin'
+                    ? isUr
+                      ? 'ای میل یا اسٹاف جی میل / فون نمبر *'
+                      : 'Email or Staff Gmail / Phone *'
+                    : `${strings.emailLabel} *`}
                 </label>
                 <div className="relative">
                   <Mail className="absolute left-3 top-3 h-4 w-4 text-[#d4af37]/60" />
                   <input
-                    type="email"
+                    type={mode === 'signin' ? 'text' : 'email'}
+                    inputMode={mode === 'signin' ? 'email' : 'email'}
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@example.com"
+                    placeholder={
+                      mode === 'signin'
+                        ? isUr
+                          ? 'name@gmail.com یا 03001234567'
+                          : 'name@gmail.com or 03001234567'
+                        : 'name@example.com'
+                    }
                     className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10]/80 py-2.5 pl-9 pr-3 text-sm text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37]"
                   />
                 </div>

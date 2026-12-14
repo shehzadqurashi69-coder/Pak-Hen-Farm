@@ -123,6 +123,26 @@ export interface UserAccount {
   // Part 3 Mudarabah Agreement Acceptance Audit Fields (strictly additive)
   mudarabahAgreementAcceptedAt?: string; // ISO timestamp when user accepted the Mudarabah Agreement
   mudarabahAgreementVersion?: string; // e.g. 'v1.0-shariah-50-50'
+  // Staff System Additive Fields (never alters existing investor balances or packages)
+  staffActive?: boolean; // true = active staff can log in; false = deactivated by Admin
+  staffInviteWalletBalance?: number; // Separate Wallet 1: 30% Invite Commission Wallet (PKR)
+  staffSosWalletBalance?: number; // Separate Wallet 2: Rs. 25 per Solved SOS Bonus Wallet (PKR)
+  staffCommissionRatePct?: number; // Default 30% of qualifying invited purchases
+  staffSolvedTicketsCount?: number; // Total SOS tickets marked Solved by this staff member
+  staffRegisteredBy?: string;
+  staffRegisteredAt?: string;
+  staffNormalizedPhone?: string; // Canonical digits-only phone key for Gmail/Phone Staff login
+  // Agency System Additive Fields (never alters existing investor walletBalance/activeHens/packages)
+  agencyStatus?: 'none' | 'pending' | 'active' | 'expired';
+  agencyWalletBalance?: number; // Separate 30% Agency Commission Wallet (PKR) — NEVER mixed with Main Wallet
+  agencyCommissionRatePct?: number; // Default 30% on qualifying invited purchases
+  agencyActivatedAt?: string; // ISO timestamp when Admin approved Agency
+  agencyCycleStartedAt?: string; // Current 7-day weekly requirement window start (ISO)
+  agencyCycleEndsAt?: string; // Current 7-day weekly requirement deadline (ISO)
+  agencyCycleQualifyingPurchasesCount?: number; // Qualifying Rs. 1,000+ invited purchases in current 7-day window
+  agencyLastQualifyingPurchaseAt?: string;
+  agencyExpiredAt?: string;
+  agencyPendingRequestId?: string;
 }
 
 export interface FarmBanner {
@@ -239,6 +259,17 @@ export interface WithdrawalRequest {
   deductedFromWallet?: boolean;
 }
 
+export interface SupportTicketMessage {
+  id: string;
+  senderRole: 'user' | 'staff' | 'admin';
+  senderId: string;
+  senderName: string;
+  text: string;
+  createdAt: string;
+  seenByStaffAt?: string;
+  seenByUserAt?: string;
+}
+
 export interface SupportTicket {
   id: string;
   userId: string;
@@ -247,11 +278,29 @@ export interface SupportTicket {
   userPhone: string;
   subject: string;
   message: string;
-  status: 'open' | 'resolved';
+  status: 'open' | 'in_progress' | 'resolved';
   read?: boolean;
   createdAt: string;
   staffReply?: string;
   repliedAt?: string;
+  // Messenger SOS Chat, Seen Status, First-Reply Lock & Rs. 25 Solved Bonus Fields (strictly additive)
+  messages?: SupportTicketMessage[];
+  seenByStaff?: boolean;
+  seenByStaffAt?: string;
+  seenByStaffId?: string;
+  seenByStaffName?: string;
+  assignedStaffId?: string;
+  assignedStaffName?: string;
+  assignedStaffEmail?: string;
+  assignedAt?: string;
+  solvedAt?: string;
+  solvedByStaffId?: string;
+  solvedByStaffName?: string;
+  sosBonusPaid?: boolean;
+  sosBonusAmountPkr?: number;
+  sosBonusCreditedAt?: string;
+  sosBonusCreditedToStaffId?: string;
+  lastActivityAt?: string;
 }
 
 export interface GlobalFarmStats {
@@ -552,5 +601,56 @@ export interface DailyFarmRecord extends DailyFarmRecordInput {
   recordedAt: string; // ISO string
   recordedBy: string; // Admin email/name
 }
+
+export type AgencyStatus = 'none' | 'pending' | 'active' | 'expired';
+
+export type AgencyPaymentMethod = 'main_wallet' | 'jazzcash_merchant';
+
+export type AgencyRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface AgencyRequest {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  userPhone: string;
+  feeAmountPkr: number;
+  paymentMethod: AgencyPaymentMethod;
+  walletDeducted: boolean;
+  walletRefunded?: boolean;
+  paymentAccountId?: string;
+  paymentAccountTitle?: string;
+  paymentAccountNumber?: string;
+  senderName?: string;
+  senderNumber?: string;
+  tid?: string;
+  tidNormalized?: string;
+  proofSlipUrl?: string;
+  proofSlipSizeBytes?: number;
+  status: AgencyRequestStatus;
+  submittedAt: string;
+  processedAt?: string;
+  processedBy?: string;
+  adminNote?: string;
+}
+
+export interface AgencyCommissionRecord {
+  id: string;
+  agencyOwnerId: string;
+  agencyOwnerName: string;
+  agencyOwnerEmail: string;
+  buyerUserId: string;
+  buyerName: string;
+  buyerEmail: string;
+  orderId: string;
+  packageId: string;
+  packageAmountPkr: number;
+  hensCount: number;
+  commissionRatePct: number;
+  commissionAmountPkr: number;
+  qualifiesForWeeklyMaintenance: boolean;
+  createdAt: string;
+}
+
 
 

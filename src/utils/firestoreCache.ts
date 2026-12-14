@@ -75,6 +75,8 @@ const LIVE_FINANCIAL_CACHE_PREFIXES = [
   'capitalExits:',
   'withdrawals:',
   'mudarabah:',
+  'agencyRequests:',
+  'agencyCommissions:',
 ];
 
 export function isLiveFinancialCacheKey(key: string): boolean {

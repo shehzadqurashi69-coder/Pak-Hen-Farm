@@ -1,11 +1,20 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { UserAccount, SupportTicket } from '../types/farm';
 import {
   ensureStaticBundlesInLocalStorage,
   readCachedHelpTickets,
   writeCachedHelpTickets,
 } from '../utils/smartConfigCache';
-import { apiCreateTicket, apiGetUserTickets, getFriendlyErrorMessage } from '../services/api';
+import {
+  apiCreateTicket,
+  apiGetUserTickets,
+  apiSendUserTicketMessage,
+  getFriendlyErrorMessage,
+} from '../services/api';
+import {
+  normalizeTicketMessages,
+  getUserMessageDeliveryStatus,
+} from '../utils/staffRules';
 import { t } from '../utils/translations';
 import {
   MessageSquare,
@@ -14,8 +23,12 @@ import {
   AlertCircle,
   Headphones,
   Check,
+  CheckCheck,
   ExternalLink,
   RefreshCw,
+  Plus,
+  Loader2,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface HelpViewProps {
@@ -51,29 +64,61 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [tickets, setTickets] = useState<SupportTicket[]>(() => readCachedHelpTickets(user.id));
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(
+    () => readCachedHelpTickets(user.id)[0]?.id || null
+  );
+  const [showNewComposer, setShowNewComposer] = useState(false);
+  const [followUpText, setFollowUpText] = useState('');
+  const [isCreating, setIsCreating] = useState(false);
+  const [isSendingFollowUp, setIsSendingFollowUp] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Sync local cached tickets when switching accounts (0 Firestore reads on open/refresh)
-  useEffect(() => {
-    setTickets(readCachedHelpTickets(user.id));
-  }, [user.id]);
+  const loadTickets = useCallback(
+    async (forceRefresh: boolean = false) => {
+      setIsRefreshing(true);
+      try {
+        const list = await apiGetUserTickets(user.id, forceRefresh);
+        const sorted = [...list].sort(
+          (a, b) =>
+            new Date(b.lastActivityAt || b.createdAt || 0).getTime() -
+            new Date(a.lastActivityAt || a.createdAt || 0).getTime()
+        );
+        setTickets(sorted);
+        writeCachedHelpTickets(user.id, sorted);
+        setSelectedTicketId((prev) => {
+          if (prev && sorted.some((item) => item.id === prev)) return prev;
+          return sorted[0]?.id || null;
+        });
+      } catch (err: any) {
+        if (forceRefresh) setErrorMsg(getFriendlyErrorMessage(err, lang));
+      } finally {
+        setIsRefreshing(false);
+      }
+    },
+    [user.id, lang]
+  );
 
-  const loadTickets = async (forceRefresh: boolean = false) => {
-    if (isRefreshing) return;
-    setIsRefreshing(true);
-    try {
-      const list = await apiGetUserTickets(user.id, forceRefresh);
-      setTickets(list);
-      writeCachedHelpTickets(user.id, list);
-    } catch (err: any) {
-      if (forceRefresh) setErrorMsg(getFriendlyErrorMessage(err, lang));
-    } finally {
-      setIsRefreshing(false);
-    }
-  };
+  // Fetch live SOS threads on mount so user immediately sees "Seen" status & live staff replies
+  useEffect(() => {
+    const cached = readCachedHelpTickets(user.id);
+    setTickets(cached);
+    setSelectedTicketId(cached[0]?.id || null);
+    loadTickets(true);
+  }, [user.id, loadTickets]);
+
+  const selectedTicket = useMemo(
+    () => tickets.find((item) => item.id === selectedTicketId) || null,
+    [tickets, selectedTicketId]
+  );
+
+  const selectedMessages = useMemo(
+    () => (selectedTicket ? normalizeTicketMessages(selectedTicket) : []),
+    [selectedTicket]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreating) return;
     setErrorMsg('');
     setSuccessMsg('');
 
@@ -86,12 +131,15 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
     }
 
     try {
+      setIsCreating(true);
       const created = await apiCreateTicket(user, cleanSubject, cleanMsg);
       setTickets((prev) => {
         const next = [created, ...prev.filter((item) => item.id !== created.id)];
         writeCachedHelpTickets(user.id, next);
         return next;
       });
+      setSelectedTicketId(created.id);
+      setShowNewComposer(false);
       setSuccessMsg(strings.ticketSubmittedSuccess);
       setSubject('');
       setMessage('');
@@ -101,6 +149,29 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
       }, 4000);
     } catch (err: any) {
       setErrorMsg(getFriendlyErrorMessage(err, lang));
+    } finally {
+      setIsCreating(false);
+    }
+  };
+
+  const handleSendFollowUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTicket || !followUpText.trim() || isSendingFollowUp) return;
+    setErrorMsg('');
+
+    try {
+      setIsSendingFollowUp(true);
+      const updated = await apiSendUserTicketMessage(user, selectedTicket.id, followUpText.trim());
+      setTickets((prev) => {
+        const next = prev.map((item) => (item.id === updated.id ? updated : item));
+        writeCachedHelpTickets(user.id, next);
+        return next;
+      });
+      setFollowUpText('');
+    } catch (err: any) {
+      setErrorMsg(getFriendlyErrorMessage(err, lang));
+    } finally {
+      setIsSendingFollowUp(false);
     }
   };
 
@@ -139,13 +210,14 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
             <button
               type="button"
               onClick={() => {
-                const el = document.getElementById('sos-form');
+                setShowNewComposer(true);
+                const el = document.getElementById('sos-messenger');
                 if (el) el.scrollIntoView({ behavior: 'smooth' });
               }}
               className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#b38f20] px-5 py-3 text-xs font-bold text-[#051a10] hover:brightness-105 active:scale-95 transition-all shadow-md cursor-pointer"
             >
               <MessageSquare className="h-4 w-4" />
-              <span>{isUr ? 'پیغام ارسال کریں' : 'Send SOS Inquiry'}</span>
+              <span>{isUr ? 'نئی SOS چیٹ شروع کریں' : 'Start SOS Chat'}</span>
             </button>
           </div>
         </div>
@@ -253,130 +325,360 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
         </div>
       </div>
 
-      {/* Ticket Submission Form */}
-      <div id="sos-form" className="rounded-3xl border border-[#d4af37]/40 bg-[#0a2618]/95 p-6 sm:p-7 shadow-xl backdrop-blur-md">
-        <h3 className="text-base font-bold text-[#f4efe6] mb-4">
-          {isUr ? 'فارم عملے کو پیغام / مسئلہ ارسال کریں' : 'Send an Inquiry to Farm Staff'}
-        </h3>
+      {/* Messenger-Style Help / SOS Support Chat */}
+      <div
+        id="sos-messenger"
+        className="rounded-3xl border border-[#d4af37]/40 bg-[#0a2618]/90 p-5 sm:p-6 shadow-xl backdrop-blur-md space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#d4af37]/20 pb-3">
+          <div>
+            <h3 className="text-base sm:text-lg font-black text-[#f3df88] flex items-center gap-2">
+              <MessageSquare className="h-5 w-5 text-[#d4af37]" />
+              <span>{isUr ? 'SOS میسنجر سپورٹ چیٹ' : 'SOS Messenger Support Chat'}</span>
+            </h3>
+            <p className="text-[11px] text-[#f4efe6]/65 mt-0.5">
+              {isUr
+                ? 'فارم اسٹاف سے براہِ راست چیٹ کریں — اسٹاف کے پیغام دیکھتے ہی "Seen" نشان ظاہر ہو گا۔'
+                : 'Chat directly with Farm Staff — messages display live Sent / Seen status as soon as staff opens them.'}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowNewComposer((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#f3df88] px-3.5 py-2 text-xs font-black text-[#051a10] hover:brightness-110 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{isUr ? 'نئی SOS چیٹ' : 'New SOS Chat'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => loadTickets(true)}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#051a10] px-3 py-2 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 text-[#d4af37] ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isUr ? 'ریفریش' : 'Refresh'}</span>
+            </button>
+          </div>
+        </div>
 
         {errorMsg && (
-          <div className="mb-4 flex items-start gap-2 rounded-xl border border-rose-500/50 bg-rose-950/70 p-3 text-xs text-rose-200">
+          <div className="flex items-start gap-2 rounded-xl border border-rose-500/50 bg-rose-950/70 p-3 text-xs text-rose-200">
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
             <span>{errorMsg}</span>
           </div>
         )}
 
         {successMsg && (
-          <div className="mb-4 flex items-start gap-2 rounded-xl border border-emerald-500/50 bg-emerald-950/70 p-3 text-xs text-emerald-200">
+          <div className="flex items-start gap-2 rounded-xl border border-emerald-500/50 bg-emerald-950/70 p-3 text-xs text-emerald-200">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
             <span>{successMsg}</span>
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-xs font-semibold text-[#f3df88] mb-1">
-              {strings.ticketSubjectLabel} *
-            </label>
-            <input
-              type="text"
-              required
-              value={subject}
-              onChange={(e) => setSubject(e.target.value)}
-              placeholder={isUr ? 'مثال: آرڈر تصدیق، نکلوائی، یا انڈے جمع کرنے میں رہنمائی' : 'e.g. Order verification, withdrawal inquiry, or egg collection'}
-              className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] py-2.5 px-3.5 text-sm text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37]"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-[#f3df88] mb-1">
-              {strings.ticketMessageLabel} *
-            </label>
-            <textarea
-              rows={4}
-              required
-              value={message}
-              onChange={(e) => setMessage(e.target.value)}
-              placeholder={isUr ? 'اپنا پیغام یا مسئلہ تفصیل کے ساتھ بیان کریں...' : 'Provide details regarding your question or flock inquiries...'}
-              className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] py-2.5 px-3.5 text-sm text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none focus:ring-1 focus:ring-[#d4af37] resize-none"
-            />
-          </div>
-
-          <button
-            type="submit"
-            className="flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-6 py-3 text-xs sm:text-sm font-extrabold text-[#051a10] hover:brightness-105 active:scale-98 transition-all cursor-pointer shadow-lg shadow-[#d4af37]/20"
+        {/* New SOS Thread Composer (always shown if user has no chats yet or clicked New SOS Chat) */}
+        {(showNewComposer || tickets.length === 0) && (
+          <form
+            id="sos-form"
+            onSubmit={handleSubmit}
+            className="rounded-2xl border border-[#d4af37]/35 bg-[#051a10]/85 p-4 sm:p-5 space-y-3.5"
           >
-            <Send className="h-4 w-4" />
-            <span>{strings.ticketSubmitBtn}</span>
-          </button>
-        </form>
-      </div>
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-sm font-bold text-[#f4efe6]">
+                {isUr ? 'فارم اسٹاف کو نیا SOS پیغام بھیجیں' : 'Start a New SOS Conversation'}
+              </h4>
+              {tickets.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowNewComposer(false)}
+                  className="text-xs font-bold text-[#f3df88]/75 hover:text-[#f3df88] cursor-pointer"
+                >
+                  {isUr ? 'بند کریں' : 'Close'}
+                </button>
+              )}
+            </div>
 
-      {/* User's Ticket Inquiries & Staff Replies */}
-      <div className="rounded-3xl border border-[#d4af37]/25 bg-[#0a2618]/80 p-5 sm:p-6 shadow-xl">
-        <div className="flex items-center justify-between gap-2 mb-4">
-          <h3 className="text-base font-bold text-[#f4efe6]">
-            {strings.yourTicketsTitle}
-          </h3>
-          <button
-            type="button"
-            onClick={() => loadTickets(true)}
-            disabled={isRefreshing}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#051a10] px-3 py-1.5 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 text-[#d4af37] ${isRefreshing ? 'animate-spin' : ''}`} />
-            <span>{isUr ? 'ریفریش' : 'Refresh'}</span>
-          </button>
-        </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#f3df88] mb-1">
+                {strings.ticketSubjectLabel} *
+              </label>
+              <input
+                type="text"
+                required
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                placeholder={
+                  isUr
+                    ? 'مثال: آرڈر تصدیق، نکلوائی، یا انڈے جمع کرنے میں رہنمائی'
+                    : 'e.g. Order verification, withdrawal inquiry, or egg collection'
+                }
+                className="w-full rounded-xl border border-[#d4af37]/30 bg-[#0a2618] py-2.5 px-3.5 text-sm text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none"
+              />
+            </div>
 
-        {tickets.length === 0 ? (
-          <p className="text-xs text-[#f4efe6]/50 text-center py-4">
-            {isUr ? 'ابھی تک آپ کا کوئی پیغام یا ٹکٹ جمع نہیں ہوا۔' : 'No inquiry tickets submitted yet.'}
-          </p>
-        ) : (
-          <div className="space-y-3">
-            {tickets.map((t) => (
-              <div
-                key={t.id}
-                className="rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/70 p-4 space-y-2 text-xs"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-2">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-[#f3df88] text-sm">{t.subject}</span>
-                    <span className="font-mono text-[11px] text-[#f4efe6]/40">#{t.id}</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-[#f4efe6]/50">
-                      {new Date(t.createdAt).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
-                    </span>
+            <div>
+              <label className="block text-xs font-semibold text-[#f3df88] mb-1">
+                {strings.ticketMessageLabel} *
+              </label>
+              <textarea
+                rows={3}
+                required
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder={
+                  isUr
+                    ? 'اپنا پیغام یا مسئلہ تفصیل کے ساتھ بیان کریں...'
+                    : 'Describe your question or issue clearly...'
+                }
+                className="w-full rounded-xl border border-[#d4af37]/30 bg-[#0a2618] py-2.5 px-3.5 text-sm text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none resize-none"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={isCreating}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-5 py-2.5 text-xs sm:text-sm font-extrabold text-[#051a10] hover:brightness-105 active:scale-98 transition-all cursor-pointer shadow-lg shadow-[#d4af37]/20 disabled:opacity-55"
+            >
+              {isCreating ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Send className="h-4 w-4" />
+              )}
+              <span>{strings.ticketSubmitBtn}</span>
+            </button>
+          </form>
+        )}
+
+        {/* Messenger Threads Grid */}
+        {tickets.length > 0 && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Left Sidebar: User's SOS Conversations */}
+            <div className="lg:col-span-4 space-y-2 max-h-[460px] overflow-y-auto pr-0.5">
+              {tickets.map((ticket) => {
+                const isSelected = ticket.id === selectedTicketId;
+                const isSolved = ticket.status === 'resolved';
+                const msgs = normalizeTicketMessages(ticket);
+                const lastMsg = msgs[msgs.length - 1];
+                const lastUserMsg = [...msgs].reverse().find((m) => m.senderRole === 'user');
+                const delivery = lastUserMsg
+                  ? getUserMessageDeliveryStatus(ticket, lastUserMsg)
+                  : 'sent';
+
+                return (
+                  <button
+                    key={ticket.id}
+                    type="button"
+                    onClick={() => setSelectedTicketId(ticket.id)}
+                    className={`w-full text-left rounded-2xl border p-3.5 transition-all cursor-pointer space-y-1.5 ${
+                      isSelected
+                        ? 'border-[#d4af37] bg-[#051a10] shadow-md shadow-[#d4af37]/15'
+                        : 'border-[#d4af37]/20 bg-[#051a10]/60 hover:border-[#d4af37]/45'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-xs text-[#f3df88] truncate">
+                        {ticket.subject}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                          isSolved
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                            : ticket.assignedStaffId
+                            ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                            : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                        }`}
+                      >
+                        {isSolved
+                          ? isUr
+                            ? 'حل شدہ'
+                            : 'Solved'
+                          : ticket.assignedStaffId
+                          ? isUr
+                            ? 'جاری چیٹ'
+                            : 'In Chat'
+                          : isUr
+                          ? 'کھلا'
+                          : 'Open'}
+                      </span>
+                    </div>
+
+                    {lastMsg && (
+                      <p className="text-[11px] text-[#f4efe6]/65 line-clamp-1">{lastMsg.text}</p>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-[#f4efe6]/45 font-mono">
+                      <span>#{ticket.id}</span>
+                      <span
+                        className={`inline-flex items-center gap-1 font-sans font-semibold ${
+                          delivery === 'seen' ? 'text-sky-300' : 'text-[#f4efe6]/50'
+                        }`}
+                      >
+                        {delivery === 'seen' ? (
+                          <>
+                            <CheckCheck className="h-3 w-3" />
+                            <span>{isUr ? 'دیکھ لیا گیا (Seen)' : 'Seen'}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Check className="h-3 w-3" />
+                            <span>{isUr ? 'بھیجا گیا (Sent)' : 'Sent'}</span>
+                          </>
+                        )}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Right Pane: Active Messenger Chat Thread */}
+            <div className="lg:col-span-8 rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/85 flex flex-col min-h-[400px] max-h-[480px] overflow-hidden">
+              {selectedTicket ? (
+                <>
+                  {/* Chat Header */}
+                  <div className="border-b border-[#d4af37]/20 bg-[#0a2618]/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-black text-[#f3df88]">
+                        {selectedTicket.subject}
+                      </h4>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#f4efe6]/65 mt-0.5">
+                        <span className="font-mono">#{selectedTicket.id}</span>
+                        {selectedTicket.assignedStaffName && (
+                          <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
+                            <ShieldCheck className="h-3 w-3" />
+                            <span>
+                              {isUr
+                                ? `اسٹاف: ${selectedTicket.assignedStaffName}`
+                                : `Staff: ${selectedTicket.assignedStaffName}`}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
                     <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        t.status === 'resolved'
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                          : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                      className={`rounded-full border px-2.5 py-1 text-[10px] font-black ${
+                        selectedTicket.status === 'resolved'
+                          ? 'border-emerald-500/45 bg-emerald-950/60 text-emerald-300'
+                          : 'border-amber-500/45 bg-amber-950/50 text-amber-300'
                       }`}
                     >
-                      {t.status === 'resolved' ? (isUr ? 'حل شدہ' : 'Resolved') : (isUr ? 'زیرِ جائزہ' : 'Open')}
+                      {selectedTicket.status === 'resolved'
+                        ? isUr
+                          ? 'حل شدہ (Solved)'
+                          : 'Solved'
+                        : isUr
+                        ? 'اسٹاف سپورٹ فعال'
+                        : 'Active Support Chat'}
                     </span>
                   </div>
-                </div>
 
-                <p className="text-[#f4efe6]/80 leading-relaxed">{t.message}</p>
+                  {/* Chat Bubbles */}
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                    {selectedMessages.map((msg) => {
+                      const isMine = msg.senderRole === 'user';
+                      const delivery = isMine
+                        ? getUserMessageDeliveryStatus(selectedTicket, msg)
+                        : null;
 
-                {t.staffReply && (
-                  <div className="mt-2 rounded-xl border border-emerald-500/30 bg-emerald-950/40 p-3 space-y-1">
-                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-300">
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      <span>{strings.staffReplyHeader}</span>
+                      return (
+                        <div
+                          key={msg.id}
+                          className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                        >
+                          <div
+                            className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs space-y-1 shadow-md ${
+                              isMine
+                                ? 'rounded-tr-sm border border-[#d4af37]/50 bg-gradient-to-br from-[#d4af37]/25 to-[#0d3420] text-[#f4efe6]'
+                                : 'rounded-tl-sm border border-emerald-500/35 bg-emerald-950/55 text-emerald-50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-3 text-[10px] font-bold">
+                              <span className={isMine ? 'text-[#f3df88]' : 'text-emerald-300'}>
+                                {isMine
+                                  ? isUr
+                                    ? 'آپ'
+                                    : 'You'
+                                  : msg.senderName || strings.staffReplyHeader}
+                              </span>
+                              <span className="font-mono text-[#f4efe6]/45">
+                                {new Date(msg.createdAt).toLocaleTimeString(
+                                  isUr ? 'ur-PK' : 'en-US',
+                                  { hour: '2-digit', minute: '2-digit' }
+                                )}
+                              </span>
+                            </div>
+
+                            <p className="leading-relaxed whitespace-pre-wrap">{msg.text}</p>
+
+                            {isMine && delivery && (
+                              <div
+                                className={`flex items-center justify-end gap-1 text-[10px] font-semibold pt-0.5 ${
+                                  delivery === 'seen' ? 'text-sky-300' : 'text-[#f4efe6]/55'
+                                }`}
+                              >
+                                {delivery === 'seen' ? (
+                                  <>
+                                    <CheckCheck className="h-3 w-3" />
+                                    <span>{isUr ? 'دیکھ لیا گیا • Seen' : 'Seen'}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Check className="h-3 w-3" />
+                                    <span>{isUr ? 'بھیجا گیا • Sent' : 'Sent'}</span>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Follow-Up Composer */}
+                  {selectedTicket.status === 'resolved' ? (
+                    <div className="border-t border-emerald-500/25 bg-emerald-950/35 px-4 py-3 text-center text-xs font-semibold text-emerald-300">
+                      {isUr
+                        ? 'یہ SOS چیٹ حل (Solved) کر دی گئی ہے۔ نئے مسئلے کے لیے "نئی SOS چیٹ" شروع کریں۔'
+                        : 'This SOS inquiry has been marked Solved. Tap "New SOS Chat" if you need more help.'}
                     </div>
-                    <p className="text-xs text-emerald-100/90">{t.staffReply}</p>
-                    <span className="text-[10px] text-emerald-300/50 block">
-                      {new Date(t.repliedAt || '').toLocaleString(isUr ? 'ur-PK' : 'en-US')}
-                    </span>
-                  </div>
-                )}
-              </div>
-            ))}
+                  ) : (
+                    <form
+                      onSubmit={handleSendFollowUp}
+                      className="border-t border-[#d4af37]/20 bg-[#0a2618]/80 p-3 flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={followUpText}
+                        onChange={(e) => setFollowUpText(e.target.value)}
+                        disabled={isSendingFollowUp}
+                        placeholder={
+                          isUr
+                            ? 'اسٹاف کو مزید پیغام لکھیں...'
+                            : 'Type a follow-up message to Farm Staff...'
+                        }
+                        className="flex-1 rounded-xl border border-[#d4af37]/30 bg-[#051a10] py-2.5 px-3.5 text-xs sm:text-sm text-[#f4efe6] placeholder-[#f4efe6]/35 focus:border-[#d4af37] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!followUpText.trim() || isSendingFollowUp}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#f3df88] px-4 py-2.5 text-xs font-black text-[#051a10] hover:brightness-110 active:scale-95 transition-all cursor-pointer disabled:opacity-45"
+                      >
+                        {isSendingFollowUp ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Send className="h-4 w-4" />
+                        )}
+                        <span>{isUr ? 'بھیجیں' : 'Send'}</span>
+                      </button>
+                    </form>
+                  )}
+                </>
+              ) : null}
+            </div>
           </div>
         )}
       </div>

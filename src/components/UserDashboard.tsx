@@ -25,6 +25,10 @@ import {
 } from '../utils/mudarabahRules';
 import { apiGetSheds, apiGetDailyFarmRecords, getFriendlyErrorMessage } from '../services/api';
 import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
+import {
+  evaluateAgencyStatus,
+  formatRemainingCycleDuration,
+} from '../utils/agencyRules';
 import { t } from '../utils/translations';
 import { TrustBadge } from './TrustBadge';
 import { BannerSlider } from './BannerSlider';
@@ -35,7 +39,7 @@ import { MudarabahAgreementModal } from './MudarabahAgreementModal';
 import {
   Wallet,
   Feather,
-  Egg,
+  Crown,
   TrendingUp,
   ArrowDownRight,
   PlusCircle,
@@ -188,7 +192,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     dailyFarmRecords,
     now
   );
-  const dailyEggs = latestShare.hasEntry ? latestShare.eggsShare : 0;
+  const agencyEval = evaluateAgencyStatus(user, now.getTime());
 
   const userYieldPreview = calculateMultiShedCollectionYield(
     { activeHens: liveActiveHens, packages: allUserPackages },
@@ -737,42 +741,76 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           </button>
         )}
 
-        {/* 5. Daily Egg Yield (Actual Recorded Farm Performance Share) */}
+        {/* 5. Join Agency / My Agency (Replaces Daily Egg Yield in exact slot) */}
         <button
-          onClick={() => onNavigate('profit')}
+          type="button"
+          data-testid="dashboard-agency-card"
+          onClick={() => onNavigate('agency')}
           className="group relative overflow-hidden rounded-3xl p-3.5 sm:p-5 bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#b38f20] text-[#051a10] border-2 border-[#fff2b2] shadow-xl shadow-[#d4af37]/35 hover:shadow-2xl hover:shadow-[#d4af37]/50 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer flex flex-col justify-between min-h-[135px] sm:min-h-[155px] text-left min-w-0"
         >
           <div className="w-full">
-            <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center justify-between mb-2 gap-1.5">
               <span className="text-[10px] sm:text-xs font-black uppercase text-[#143d24] tracking-wider truncate">
-                {strings.dailyEggsYield}
+                {agencyEval.isActive
+                  ? isUr
+                    ? 'فعال ایجنسی • 30% کمیشن'
+                    : 'Active Agency • 30% Rate'
+                  : agencyEval.isPending
+                  ? isUr
+                    ? 'منظوری زیرِ انتظار'
+                    : 'Pending Approval'
+                  : agencyEval.isExpired
+                  ? isUr
+                    ? 'ایجنسی ختم ہو گئی'
+                    : 'Agency Expired'
+                  : isUr
+                  ? '30% ایجنسی پروگرام'
+                  : '30% Agency Program'}
               </span>
               <div className="flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-[#051a10] text-[#f3df88] shadow-md shadow-[#051a10]/40 group-hover:scale-110 transition-transform">
-                <Egg className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
+                <Crown className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
               </div>
             </div>
-            <div className="text-lg sm:text-2xl lg:text-3xl font-black text-[#051a10] font-mono tracking-tight">
-              {latestShare.hasEntry ? (
-                <>
-                  {dailyEggs.toLocaleString()}{' '}
-                  <span className="text-xs sm:text-sm font-bold text-[#143d24]">{strings.eggsPerDay}</span>
-                </>
-              ) : (
-                <span className="text-sm sm:text-lg font-black text-[#051a10]">
-                  {isUr ? 'رپورٹ زیرِ انتظار' : 'Pending Entry'}
-                </span>
-              )}
+            <div className="text-base sm:text-xl lg:text-2xl font-black text-[#051a10] font-serif tracking-tight truncate">
+              {agencyEval.isActive
+                ? isUr
+                  ? 'میری ایجنسی'
+                  : 'My Agency'
+                : isUr
+                ? 'ایجنسی جوائن کریں'
+                : 'Join Agency'}
             </div>
+            {agencyEval.isActive && (
+              <div className="mt-0.5 text-xs sm:text-sm font-black font-mono text-[#143d24] truncate">
+                {walletSyncStatus === 'synced'
+                  ? `Rs. ${agencyEval.agencyWalletBalance.toLocaleString()}`
+                  : isUr
+                  ? 'والٹ سنک ہو رہا ہے...'
+                  : 'Syncing Agency Wallet...'}
+              </div>
+            )}
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-1 text-[11px] font-bold text-[#143d24] w-full">
             <span className="truncate">
-              {latestShare.hasEntry && latestShare.date
+              {agencyEval.isActive
+                ? agencyEval.weeklyTargetMet
+                  ? isUr
+                    ? 'ہفتہ وار ہدف مکمل ✓ • علیحدہ والٹ'
+                    : 'Weekly Target Met ✓ • Separate Wallet'
+                  : isUr
+                  ? `${formatRemainingCycleDuration(agencyEval.remainingMs, 'ur')} باقی • 1 خریداری درکار`
+                  : `${formatRemainingCycleDuration(agencyEval.remainingMs, 'en')} left • 1 purchase needed`
+                : agencyEval.isPending
                 ? isUr
-                  ? `${liveActiveHens} مرغیاں • ${latestShare.shedIds.join(', ')} (${latestShare.date})`
-                  : `${liveActiveHens} Active Hens • ${latestShare.shedIds.join(', ')} (${latestShare.date})`
+                  ? '5,000 روپے درخواست زیرِ جائزہ'
+                  : 'Rs. 5,000 Request Under Review'
+                : agencyEval.isExpired
+                ? isUr
+                  ? 'دوبارہ جوائن کریں • فیس 5,000 روپے'
+                  : 'Re-Join Agency • Rs. 5,000 Fee'
                 : isUr
-                ? `${liveActiveHens} مرغیاں • حقیقی شیڈ پیداوار`
-                : `${liveActiveHens} Active Hens • Actual Shed Output`}
+                ? 'فیس 5,000 روپے • 30% علیحدہ والٹ'
+                : 'Rs. 5,000 Fee • 30% Separate Wallet'}
             </span>
             <span className="text-[#051a10] font-black text-xs shrink-0 group-hover:translate-x-1 transition-transform">→</span>
           </div>

@@ -5,6 +5,7 @@ import {
   evaluateReferralMilestones,
   MilestoneProgressItem,
 } from '../utils/farmRules';
+import { resolveEffectiveInviteCommissionPlan } from '../utils/agencyRules';
 import {
   apiClaimReferralMilestone,
   apiGetMyReferrals,
@@ -76,6 +77,7 @@ export const ReferralMilestoneBoard: React.FC<ReferralMilestoneBoardProps> = ({
   const referralUrl = `${window.location.origin}/?ref=${user.referralCode}`;
   const claimedTargets = user.claimedMilestoneTargets || [];
   const evaluation = evaluateReferralMilestones(referrals, claimedTargets);
+  const invitePlan = resolveEffectiveInviteCommissionPlan(user);
 
   // Total 10%/15% direct commissions earned from approved referrals
   const directCommissionTotal = referrals.reduce((acc, refUser) => {
@@ -280,8 +282,18 @@ export const ReferralMilestoneBoard: React.FC<ReferralMilestoneBoardProps> = ({
               <h3 className="text-base sm:text-lg font-black text-[#f3df88]">
                 {isUr ? 'انوائٹ اینڈ ارن — مائل اسٹون ٹارگٹ بونس سسٹم' : 'Invite & Earn — Milestone Target Bonuses'}
               </h3>
-              <span className="rounded-full bg-[#051a10] border border-[#d4af37]/40 px-2.5 py-0.5 text-[10px] font-black text-emerald-300">
-                {evaluation.unlockedCommissionRateC === 15 || evaluation.unlockedCommissionRateD === 15
+              <span
+                className={`rounded-full bg-[#051a10] border px-2.5 py-0.5 text-[10px] font-black ${
+                  invitePlan.isAgencyActive
+                    ? 'border-[#d4af37]/60 text-[#f3df88]'
+                    : 'border-[#d4af37]/40 text-emerald-300'
+                }`}
+              >
+                {invitePlan.isAgencyActive
+                  ? isUr
+                    ? `${invitePlan.activeRatePct}% ایجنسی ریٹ فعال • ایجنسی والٹ`
+                    : `${invitePlan.activeRatePct}% Agency Rate Active • Agency Wallet`
+                  : evaluation.unlockedCommissionRateC === 15 || evaluation.unlockedCommissionRateD === 15
                   ? isUr
                     ? '10% بیس + 15% VIP فعال'
                     : '10% Base + 15% Tier Active'
@@ -291,7 +303,11 @@ export const ReferralMilestoneBoard: React.FC<ReferralMilestoneBoardProps> = ({
               </span>
             </div>
             <p className="text-xs text-[#f4efe6]/70 mt-0.5">
-              {isUr
+              {invitePlan.isAgencyActive
+                ? isUr
+                  ? `آپ کی ایجنسی فعال ہے — اہل خریداریوں پر ${invitePlan.activeRatePct}% کمیشن علیحدہ ایجنسی والٹ میں جمع ہوتا ہے (ایکسپائر ہونے پر 10% مین والٹ پر بحال)۔`
+                  : `Your Agency is active — qualifying invited purchases earn ${invitePlan.activeRatePct}% into your separate Agency Commission Wallet (auto-reverts to 10% Main Wallet if expired).`
+                : isUr
                 ? 'ہر منظور شدہ پیکج پر 10٪ کمیشن کے علاوہ ہدف A، B، C اور D مکمل کر کے اضافی نقد بونس اور 15٪ کمیشن انلاک کریں۔'
                 : 'Earn standard 10% direct commission on every approved referral deposit, plus unlock extra wallet bonuses & 15% tier commissions via Targets A–D.'}
             </p>

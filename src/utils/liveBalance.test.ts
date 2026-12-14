@@ -140,12 +140,12 @@ test('3. Restored investor session starts in syncing state; never displays Rs. 0
   assert.equal(syncedNeg.text, '-Rs. 420');
 });
 
-test('4. Admin & Staff sessions do not get stuck in investor wallet syncing state', () => {
+test('4. Admin starts synced; Staff starts syncing so both live Staff wallets load fresh from Firestore', () => {
   const adminUser: UserAccount = { ...SAMPLE_USER, id: 'ADMIN-MASTER', role: 'admin' };
   const staffUser: UserAccount = { ...SAMPLE_USER, id: 'STAFF-PORTAL', role: 'staff' };
 
   assert.equal(resolveInitialWalletSyncStatus(adminUser), 'synced');
-  assert.equal(resolveInitialWalletSyncStatus(staffUser), 'synced');
+  assert.equal(resolveInitialWalletSyncStatus(staffUser), 'syncing');
   assert.equal(resolveInitialWalletSyncStatus(null), 'synced');
 });
 

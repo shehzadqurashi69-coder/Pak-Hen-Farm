@@ -34,6 +34,7 @@ import {
   WithdrawalRequest,
   EggCollectionRecord,
   SupportTicket,
+  SupportTicketMessage,
   GlobalFarmStats,
   PurchasedPackage,
   FarmShed,
@@ -52,6 +53,9 @@ import {
   DailyFarmRecordInput,
   DailyFarmRecord,
   AdminNotification,
+  AgencyRequest,
+  AgencyCommissionRecord,
+  AgencyPaymentMethod,
 } from '../types/farm';
 import {
   AppConfigVersionDoc,
@@ -136,6 +140,28 @@ import {
   buildAdminAlertFromCapitalExitCancellation,
   buildAdminAlertFromWithdrawalSubmission,
 } from '../utils/adminAlertRules';
+import {
+  AGENCY_ACTIVATION_FEE_PKR,
+  AGENCY_COMMISSION_RATE_PCT,
+  AGENCY_WEEKLY_CYCLE_MS,
+  evaluateAgencyStatus,
+  applyInvitedPurchaseToAgencyCycle,
+  validateAgencyRequestSubmission,
+} from '../utils/agencyRules';
+import {
+  STAFF_INVITE_COMMISSION_RATE_PCT,
+  STAFF_SOS_SOLVED_BONUS_PKR,
+  normalizeStaffPhone,
+  looksLikePhoneIdentifier,
+  validateStaffRegistrationInput,
+  generateStaffReferralCode,
+  isStaffAccountActive,
+  calculateStaffInviteCommission,
+  normalizeTicketMessages,
+  evaluateStaffTicketAccess,
+  evaluateSosSolvedBonusEligibility,
+  evaluateAdminTicketUnlockOrReassign,
+} from '../utils/staffRules';
 
 // --------------------------------------------------------------------------------------
 // FIREBASE CONFIG PLACEHOLDER (PASTE YOUR KEYS HERE IF USING YOUR OWN PROJECT)
@@ -160,9 +186,14 @@ export const db = firebaseConfig.firestoreDatabaseId
 
 // ---------------- AUTHENTICATION & USERS ----------------
 
-export async function cloudSignIn(email: string, pass: string): Promise<UserAccount> {
-  const cleanEmail = email.trim().toLowerCase();
-  const cleanPass = pass.trim();
+export async function cloudSignIn(emailOrPhone: string, pass: string): Promise<UserAccount> {
+  const rawIdentifier = (emailOrPhone || '').trim();
+  const cleanEmail = rawIdentifier.toLowerCase();
+  const cleanPass = (pass || '').trim();
+
+  if (!rawIdentifier || !cleanPass) {
+    throw new Error('Please enter your email or phone number and password.');
+  }
 
   // 1. Admin login check
   if (isAdminEmail(cleanEmail) && cleanPass === 'admin123') {
@@ -190,7 +221,7 @@ export async function cloudSignIn(email: string, pass: string): Promise<UserAcco
     return snap.data() as UserAccount;
   }
 
-  // 2. Staff login check
+  // 2. Built-in default Staff portal login check
   if (cleanEmail === OFFICIAL_INFO.staffEmail && cleanPass === 'staff123') {
     const staffRef = doc(db, 'users', 'STAFF-PORTAL');
     const snap = await getDoc(staffRef);
@@ -200,39 +231,100 @@ export async function cloudSignIn(email: string, pass: string): Promise<UserAcco
         email: cleanEmail,
         password: 'staff123',
         fullName: 'Farm Helpdesk Staff',
-        phone: 'Farm Helpdesk',
+        phone: '03105625924',
+        staffNormalizedPhone: '03105625924',
         easypaisaTitle: 'Farm Staff',
-        easypaisaNumber: '03000000000',
+        easypaisaNumber: '03105625924',
         role: 'staff',
+        status: 'active',
+        staffActive: true,
         walletBalance: 0,
+        staffInviteWalletBalance: 0,
+        staffSosWalletBalance: 0,
+        staffCommissionRatePct: STAFF_INVITE_COMMISSION_RATE_PCT,
+        staffSolvedTicketsCount: 0,
         activeHens: 0,
-        referralCode: 'PHF-STAFF',
+        referralCode: 'STF-PORTAL',
         createdAt: new Date().toISOString(),
         packages: [],
       };
       await setDoc(staffRef, staffData);
       return staffData;
     }
-    return snap.data() as UserAccount;
+    const existingStaff = snap.data() as UserAccount;
+    if (!isStaffAccountActive(existingStaff)) {
+      throw new Error('Your staff account is currently inactive. Please contact the Farm Admin.');
+    }
+    return {
+      ...existingStaff,
+      staffActive: existingStaff.staffActive !== false,
+      staffInviteWalletBalance: Number(existingStaff.staffInviteWalletBalance ?? 0),
+      staffSosWalletBalance: Number(existingStaff.staffSosWalletBalance ?? 0),
+      staffCommissionRatePct: Number(existingStaff.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
+      staffSolvedTicketsCount: Number(existingStaff.staffSolvedTicketsCount ?? 0),
+    };
   }
 
-  // 3. Regular Member login (bounded to 1 document)
+  // 3. Registered Staff (Gmail OR Phone) or Regular Investor Member login (bounded limit(1) queries)
   const usersRef = collection(db, 'users');
-  const q = query(usersRef, where('email', '==', cleanEmail), limit(1));
-  const querySnap = await getDocs(q);
+  let userDoc = null;
 
-  if (querySnap.empty) {
-    throw new Error('No account found with this email. Please register.');
+  if (looksLikePhoneIdentifier(rawIdentifier)) {
+    const normalizedPhone = normalizeStaffPhone(rawIdentifier);
+    const last10 = normalizedPhone.length >= 10 ? normalizedPhone.slice(-10) : normalizedPhone;
+
+    const byStaffPhone = await getDocs(
+      query(usersRef, where('staffNormalizedPhone', '==', normalizedPhone), limit(1))
+    );
+    if (!byStaffPhone.empty) {
+      userDoc = byStaffPhone.docs[0];
+    } else {
+      const byExactPhone = await getDocs(
+        query(usersRef, where('phone', '==', rawIdentifier), limit(1))
+      );
+      if (!byExactPhone.empty) {
+        userDoc = byExactPhone.docs[0];
+      } else if (last10.length >= 10) {
+        const byNorm10 = await getDocs(
+          query(usersRef, where('phoneNormalized', '==', last10), limit(1))
+        );
+        if (!byNorm10.empty) {
+          userDoc = byNorm10.docs[0];
+        }
+      }
+    }
+  } else {
+    const byEmail = await getDocs(query(usersRef, where('email', '==', cleanEmail), limit(1)));
+    if (!byEmail.empty) {
+      userDoc = byEmail.docs[0];
+    }
   }
 
-  const userDoc = querySnap.docs[0];
+  if (!userDoc) {
+    throw new Error('No account found with this email or phone number. Please check and try again.');
+  }
+
   const userData = userDoc.data() as UserAccount;
 
   if (userData.password && userData.password !== cleanPass) {
     throw new Error('Incorrect password. Please try again.');
   }
 
-  return userData;
+  if (userData.role === 'staff') {
+    if (!isStaffAccountActive(userData)) {
+      throw new Error('Your staff account is currently inactive. Please contact the Farm Admin.');
+    }
+    return {
+      ...userData,
+      staffActive: userData.staffActive !== false,
+      staffInviteWalletBalance: Number(userData.staffInviteWalletBalance ?? 0),
+      staffSosWalletBalance: Number(userData.staffSosWalletBalance ?? 0),
+      staffCommissionRatePct: Number(userData.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
+      staffSolvedTicketsCount: Number(userData.staffSolvedTicketsCount ?? 0),
+    };
+  }
+
+  return await syncUserAgencyStatusIfNeeded(userData);
 }
 
 export async function cloudRegister(details: {
@@ -480,7 +572,8 @@ export async function cloudGetUserById(userId: string): Promise<UserAccount | nu
     throw err;
   }
   if (!snap.exists()) return null;
-  return snap.data() as UserAccount;
+  const userData = snap.data() as UserAccount;
+  return await syncUserAgencyStatusIfNeeded(userData);
 }
 
 export async function cloudUpdateUserProfile(
@@ -1195,56 +1288,168 @@ export async function cloudApproveOrder(
         const inviterDoc = inviterSnap.docs[0];
         const inviterRef = doc(db, 'users', inviterDoc.id);
         const inviterData = inviterDoc.data() as UserAccount;
-        const prevClaimed = Array.isArray(inviterData.claimedMilestoneTargets)
-          ? inviterData.claimedMilestoneTargets
-          : [];
 
-        const commissionRate = getReferralCommissionRateForPackage(
-          currentOrder.amount,
-          currentOrder.hensCount,
-          prevClaimed
-        );
-        const commissionAmount = calculateReferralCommission(currentOrder.amount, commissionRate);
+        // 4A. Staff Invite Commission Wallet (30% of qualifying invited purchase, strictly separated from investor wallets & SOS Bonus Wallet)
+        if (inviterData.role === 'staff') {
+          if (isStaffAccountActive(inviterData)) {
+            const staffRatePct = Number(
+              inviterData.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT
+            );
+            const staffCommission = calculateStaffInviteCommission(
+              currentOrder.amount,
+              staffRatePct
+            );
+            if (staffCommission > 0) {
+              await updateDoc(inviterRef, {
+                staffInviteWalletBalance: increment(staffCommission),
+              });
+              const staffAlertId = `ALT-STF-INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+              await setDoc(doc(db, 'alerts', staffAlertId), {
+                id: staffAlertId,
+                userId: inviterDoc.id,
+                shedId: 'Staff Invite Program',
+                type: 'admin_message',
+                titleEn: `Staff Invite Commission (+Rs. ${staffCommission.toLocaleString()})`,
+                titleUr: `اسٹاف انوائٹ کمیشن (+${staffCommission.toLocaleString()} روپے)`,
+                messageEn: `You earned ${staffRatePct}% invite commission (Rs. ${staffCommission.toLocaleString()}) in your Invite Commission Wallet from ${currentOrder.userName}'s approved Rs. ${currentOrder.amount.toLocaleString()} purchase.`,
+                messageUr: `آپ کے مدعو کردہ صارف ${currentOrder.userName} کے ${currentOrder.amount.toLocaleString()} روپے کے منظور شدہ آرڈر پر ${staffRatePct}% کمیشن (${staffCommission.toLocaleString()} روپے) آپ کے انوائٹ کمیشن والٹ میں جمع کر دیا گیا ہے۔`,
+                senderHeader: 'From: Pak Hen Farm',
+                createdAt: new Date().toISOString(),
+                read: false,
+              });
+            }
+          }
+        } else {
+          // 4B. Active Agency Member (30% Invite Commission -> separate Agency Commission Wallet + 7-day weekly maintenance tracking)
+          const agencyNowMs = Date.now();
+          const agencyNowIso = new Date(agencyNowMs).toISOString();
+          const agencyPurchase = applyInvitedPurchaseToAgencyCycle(
+            inviterData,
+            currentOrder.amount,
+            agencyNowMs
+          );
 
-        const refsSnap = await getDocs(query(usersRef, where('referredBy', '==', cleanRefCode), limit(150)));
-        const allReferrals: UserAccount[] = [];
-        refsSnap.forEach((d) => {
-          allReferrals.push(d.data() as UserAccount);
-        });
+          if (agencyPurchase.isActiveAgency) {
+            const agencyCommission = agencyPurchase.commissionPkr;
+            const agencyUpdatePayload: Record<string, unknown> = {
+              agencyCycleStartedAt: agencyPurchase.nextCycleStartedAt,
+              agencyCycleEndsAt: agencyPurchase.nextCycleEndsAt,
+              agencyCycleQualifyingPurchasesCount: agencyPurchase.nextQualifyingCount ?? 0,
+            };
+            if (agencyCommission > 0) {
+              agencyUpdatePayload.agencyWalletBalance = increment(agencyCommission);
+            }
+            if (agencyPurchase.qualifiesForWeeklyRule) {
+              agencyUpdatePayload.agencyLastQualifyingPurchaseAt = agencyNowIso;
+            }
+            await updateDoc(inviterRef, sanitizeFirestorePayload(agencyUpdatePayload));
 
-        const milestoneEval = evaluateReferralMilestones(allReferrals, prevClaimed);
-        const newTargetIds = milestoneEval.newlyUnlockedTargets.map((t) => t.id);
-        const milestoneBonus = milestoneEval.pendingBonusTotal;
-        const totalCredit = commissionAmount + milestoneBonus;
+            if (agencyCommission > 0) {
+              const commRecordId = `AGC-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+              const commissionRecord: AgencyCommissionRecord = {
+                id: commRecordId,
+                agencyOwnerId: inviterDoc.id,
+                agencyOwnerName: inviterData.fullName || inviterData.email,
+                agencyOwnerEmail: inviterData.email || '',
+                buyerUserId: currentOrder.userId,
+                buyerName: currentOrder.userName || currentOrder.userEmail,
+                buyerEmail: currentOrder.userEmail || '',
+                orderId: currentOrder.id,
+                packageId: currentOrder.packageId,
+                packageAmountPkr: currentOrder.amount,
+                hensCount: currentOrder.hensCount,
+                commissionRatePct: agencyPurchase.commissionRatePct,
+                commissionAmountPkr: agencyCommission,
+                qualifiesForWeeklyMaintenance: agencyPurchase.qualifiesForWeeklyRule,
+                createdAt: agencyNowIso,
+              };
+              await setDoc(
+                doc(db, 'agencyCommissions', commRecordId),
+                sanitizeFirestorePayload(commissionRecord)
+              );
 
-        if (totalCredit > 0 || newTargetIds.length > 0) {
-          const currentWallet = Number(inviterData.walletBalance) || 0;
-          const prevBonusEarned = Number(inviterData.milestoneBonusesEarned) || 0;
-          await updateDoc(inviterRef, {
-            walletBalance: currentWallet + totalCredit,
-            claimedMilestoneTargets: Array.from(new Set([...prevClaimed, ...newTargetIds])),
-            milestoneBonusesEarned: prevBonusEarned + milestoneBonus,
-          });
-        }
+              const agencyAlertId = `ALT-AGC-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+              await setDoc(doc(db, 'alerts', agencyAlertId), {
+                id: agencyAlertId,
+                userId: inviterDoc.id,
+                shedId: 'My Agency Program',
+                type: 'admin_message',
+                titleEn: `Agency Commission (+Rs. ${agencyCommission.toLocaleString()})`,
+                titleUr: `ایجنسی کمیشن (+${agencyCommission.toLocaleString()} روپے)`,
+                messageEn: `You earned ${commissionRecord.commissionRatePct}% Agency commission (Rs. ${agencyCommission.toLocaleString()}) in your separate Agency Commission Wallet from ${currentOrder.userName}'s approved Rs. ${currentOrder.amount.toLocaleString()} package.${agencyPurchase.qualifiesForWeeklyRule ? ' Your 7-day weekly target (1+ purchase of Rs. 1,000+) is fulfilled for this week!' : ''}`,
+                messageUr: `آپ کے مدعو کردہ صارف ${currentOrder.userName} کے ${currentOrder.amount.toLocaleString()} روپے کے منظور شدہ پیکج پر ${commissionRecord.commissionRatePct}% ایجنسی کمیشن (${agencyCommission.toLocaleString()} روپے) آپ کے علیحدہ ایجنسی کمیشن والٹ میں جمع کر دیا گیا ہے۔${agencyPurchase.qualifiesForWeeklyRule ? ' اس ہفتے کا لازمی 1 خریداری (1,000+ روپے) ہدف مکمل ہو گیا!' : ''}`,
+                senderHeader: 'From: Pak Hen Farm',
+                createdAt: agencyNowIso,
+                read: false,
+              });
+            }
+          } else {
+            // If the agency's 7-day cycle lapsed with 0 qualifying purchases, persist expired status while strictly preserving earned Agency Wallet balance.
+            if (agencyPurchase.didAutoExpire) {
+              await updateDoc(inviterRef, {
+                agencyStatus: 'expired',
+                agencyExpiredAt: agencyNowIso,
+              });
+            }
 
-        if (milestoneEval.newlyUnlockedTargets.length > 0) {
-          const unlockedNames = milestoneEval.newlyUnlockedTargets
-            .map((t) => t.titleEn)
-            .join(', ');
-          const alertId = `ALT-MS-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
-          await setDoc(doc(db, 'alerts', alertId), {
-            id: alertId,
-            userId: inviterDoc.id,
-            shedId: 'Referral Program',
-            type: 'admin_message',
-            titleEn: `Milestone Target Unlocked (+Rs. ${milestoneBonus.toLocaleString()})`,
-            titleUr: `ریفرل ہدف مکمل (+${milestoneBonus.toLocaleString()} روپے بونس)`,
-            messageEn: `Congratulations! You achieved ${unlockedNames}. An extra Rs. ${milestoneBonus.toLocaleString()} milestone reward has been credited directly to your wallet.`,
-            messageUr: `مبارک ہو! آپ نے ریفرل ہدف مکمل کر لیا ہے اور ${milestoneBonus.toLocaleString()} روپے اضافی بونس آپ کے والٹ میں شامل کر دیا گیا ہے۔`,
-            senderHeader: 'From: Pak Hen Farm',
-            createdAt: new Date().toISOString(),
-            read: false,
-          });
+            // 4C. Standard Investor Referral Commission (10% / 15%) & Milestone Bonus — preserved 100% untouched
+            const prevClaimed = Array.isArray(inviterData.claimedMilestoneTargets)
+              ? inviterData.claimedMilestoneTargets
+              : [];
+
+            const commissionRate = getReferralCommissionRateForPackage(
+              currentOrder.amount,
+              currentOrder.hensCount,
+              prevClaimed
+            );
+            const commissionAmount = calculateReferralCommission(currentOrder.amount, commissionRate);
+
+            const refsSnap = await getDocs(
+              query(usersRef, where('referredBy', '==', cleanRefCode), limit(150))
+            );
+            const allReferrals: UserAccount[] = [];
+            refsSnap.forEach((d) => {
+              allReferrals.push(d.data() as UserAccount);
+            });
+
+            const milestoneEval = evaluateReferralMilestones(allReferrals, prevClaimed);
+            const newTargetIds = milestoneEval.newlyUnlockedTargets.map((t) => t.id);
+            const milestoneBonus = milestoneEval.pendingBonusTotal;
+            const totalCredit = commissionAmount + milestoneBonus;
+
+            if (totalCredit > 0 || newTargetIds.length > 0) {
+              const stdUpdatePayload: Record<string, unknown> = {
+                claimedMilestoneTargets: Array.from(new Set([...prevClaimed, ...newTargetIds])),
+              };
+              if (totalCredit > 0) {
+                stdUpdatePayload.walletBalance = increment(totalCredit);
+              }
+              if (milestoneBonus > 0) {
+                stdUpdatePayload.milestoneBonusesEarned = increment(milestoneBonus);
+              }
+              await updateDoc(inviterRef, stdUpdatePayload);
+            }
+
+            if (milestoneEval.newlyUnlockedTargets.length > 0) {
+              const unlockedNames = milestoneEval.newlyUnlockedTargets
+                .map((t) => t.titleEn)
+                .join(', ');
+              const alertId = `ALT-MS-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+              await setDoc(doc(db, 'alerts', alertId), {
+                id: alertId,
+                userId: inviterDoc.id,
+                shedId: 'Referral Program',
+                type: 'admin_message',
+                titleEn: `Milestone Target Unlocked (+Rs. ${milestoneBonus.toLocaleString()})`,
+                titleUr: `ریفرل ہدف مکمل (+${milestoneBonus.toLocaleString()} روپے بونس)`,
+                messageEn: `Congratulations! You achieved ${unlockedNames}. An extra Rs. ${milestoneBonus.toLocaleString()} milestone reward has been credited directly to your wallet.`,
+                messageUr: `مبارک ہو! آپ نے ریفرل ہدف مکمل کر لیا ہے اور ${milestoneBonus.toLocaleString()} روپے اضافی بونس آپ کے والٹ میں شامل کر دیا گیا ہے۔`,
+                senderHeader: 'From: Pak Hen Farm',
+                createdAt: new Date().toISOString(),
+                read: false,
+              });
+            }
+          }
         }
       }
     } catch (commErr) {
@@ -1801,29 +2006,73 @@ export async function cloudCreateTicket(
   message: string
 ): Promise<SupportTicket> {
   const ticketId = 'SOS-' + Date.now().toString(36).toUpperCase();
+  const nowIso = new Date().toISOString();
+  const cleanSubject = subject.trim();
+  const cleanMessage = message.trim();
+
+  const initialMsg: SupportTicketMessage = {
+    id: `MSG-${Date.now().toString(36).toUpperCase()}`,
+    senderRole: 'user',
+    senderId: user.id,
+    senderName: user.fullName || user.email,
+    text: cleanMessage,
+    createdAt: nowIso,
+  };
+
   const ticket: SupportTicket = {
     id: ticketId,
     userId: user.id,
     userEmail: user.email,
     userName: user.fullName,
     userPhone: user.phone,
-    subject: subject.trim(),
-    message: message.trim(),
+    subject: cleanSubject,
+    message: cleanMessage,
     status: 'open',
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
+    read: false,
+    messages: [initialMsg],
+    seenByStaff: false,
+    lastActivityAt: nowIso,
   };
 
-  await setDoc(doc(db, 'tickets', ticketId), ticket);
+  await setDoc(doc(db, 'tickets', ticketId), sanitizeFirestorePayload(ticket));
   return ticket;
 }
 
 export async function cloudReplyTicket(ticketId: string, reply: string): Promise<void> {
   const tRef = doc(db, 'tickets', ticketId);
-  await updateDoc(tRef, {
-    staffReply: reply.trim(),
-    repliedAt: new Date().toISOString(),
-    status: 'resolved',
-    read: true,
+  const nowIso = new Date().toISOString();
+  const cleanReply = reply.trim();
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(tRef);
+    if (!snap.exists()) {
+      throw new Error('Support ticket not found.');
+    }
+    const existing = snap.data() as SupportTicket;
+    const prevMessages = normalizeTicketMessages(existing).map((m) =>
+      m.senderRole === 'user' && !m.seenByStaffAt ? { ...m, seenByStaffAt: nowIso } : m
+    );
+    const adminMsg: SupportTicketMessage = {
+      id: `MSG-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`,
+      senderRole: 'admin',
+      senderId: 'ADMIN-MASTER',
+      senderName: 'Farm Admin',
+      text: cleanReply,
+      createdAt: nowIso,
+    };
+
+    tx.update(tRef, sanitizeFirestorePayload({
+      staffReply: cleanReply,
+      repliedAt: nowIso,
+      status: 'resolved',
+      read: true,
+      seenByStaff: true,
+      seenByStaffAt: existing.seenByStaffAt || nowIso,
+      seenByStaffName: existing.seenByStaffName || 'Farm Admin',
+      lastActivityAt: nowIso,
+      messages: [...prevMessages, adminMsg],
+    }));
   });
 
   try {
@@ -3929,3 +4178,981 @@ export async function cloudBumpAppConfigVersion(options?: {
     return next;
   });
 }
+
+// ======================================================================================
+// STAFF MANAGEMENT (ADMIN REGISTRATION, STATUS TOGGLE) & MESSENGER SOS (SEEN + LOCK + RS. 25 BONUS)
+// ======================================================================================
+
+export async function cloudRegisterStaffMember(
+  adminUser: UserAccount,
+  input: {
+    fullName?: string;
+    email: string;
+    phone: string;
+    password: string;
+    active: boolean;
+  }
+): Promise<UserAccount> {
+  if (!adminUser || adminUser.role !== 'admin') {
+    throw new Error('Only the Farm Admin can register staff accounts.');
+  }
+
+  const validation = validateStaffRegistrationInput(input);
+  if (!validation.valid) {
+    throw new Error(validation.errorEn || 'Invalid staff details.');
+  }
+
+  const usersRef = collection(db, 'users');
+  const cleanEmail = validation.cleanEmail;
+  const normalizedPhone = validation.normalizedPhone;
+  const cleanPhone = input.phone.trim();
+  const last10 = normalizedPhone.length >= 10 ? normalizedPhone.slice(-10) : normalizedPhone;
+
+  // Bounded uniqueness checks (no full collection scans)
+  const [emailSnap, staffPhoneSnap, exactPhoneSnap] = await Promise.all([
+    getDocs(query(usersRef, where('email', '==', cleanEmail), limit(1))),
+    getDocs(query(usersRef, where('staffNormalizedPhone', '==', normalizedPhone), limit(1))),
+    getDocs(query(usersRef, where('phone', '==', cleanPhone), limit(1))),
+  ]);
+
+  if (!emailSnap.empty) {
+    throw new Error('An account with this Gmail address already exists.');
+  }
+  if (!staffPhoneSnap.empty || !exactPhoneSnap.empty) {
+    throw new Error('An account with this phone number already exists.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const staffId =
+    'STF-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
+  const referralCode = generateStaffReferralCode(validation.cleanName);
+
+  const staffDoc: UserAccount & { phoneNormalized: string } = {
+    id: staffId,
+    email: cleanEmail,
+    password: input.password.trim(),
+    fullName: validation.cleanName,
+    phone: cleanPhone,
+    phoneNormalized: last10,
+    staffNormalizedPhone: normalizedPhone,
+    easypaisaTitle: validation.cleanName,
+    easypaisaNumber: cleanPhone,
+    role: 'staff',
+    status: input.active ? 'active' : 'suspended',
+    staffActive: input.active,
+    walletBalance: 0,
+    staffInviteWalletBalance: 0,
+    staffSosWalletBalance: 0,
+    staffCommissionRatePct: STAFF_INVITE_COMMISSION_RATE_PCT,
+    staffSolvedTicketsCount: 0,
+    staffRegisteredBy: adminUser.email || adminUser.id,
+    staffRegisteredAt: nowIso,
+    activeHens: 0,
+    referralCode,
+    createdAt: nowIso,
+    packages: [],
+  };
+
+  await setDoc(doc(db, 'users', staffId), sanitizeFirestorePayload(staffDoc));
+  return staffDoc;
+}
+
+export async function cloudGetStaffMembers(limitCount: number = 100): Promise<UserAccount[]> {
+  const q = query(collection(db, 'users'), where('role', '==', 'staff'), limit(limitCount));
+  const snap = await getDocs(q);
+  const list: UserAccount[] = [];
+  snap.forEach((d) => {
+    const data = d.data() as UserAccount;
+    list.push({
+      ...data,
+      id: data.id || d.id,
+      staffActive: data.staffActive !== false && data.status !== 'suspended' && data.status !== 'banned',
+      staffInviteWalletBalance: Number(data.staffInviteWalletBalance ?? 0),
+      staffSosWalletBalance: Number(data.staffSosWalletBalance ?? 0),
+      staffCommissionRatePct: Number(data.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
+      staffSolvedTicketsCount: Number(data.staffSolvedTicketsCount ?? 0),
+    });
+  });
+  list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  return list;
+}
+
+export async function cloudUpdateStaffStatus(
+  adminUser: UserAccount,
+  staffId: string,
+  active: boolean
+): Promise<UserAccount> {
+  if (!adminUser || adminUser.role !== 'admin') {
+    throw new Error('Only the Farm Admin can update staff status.');
+  }
+  const ref = doc(db, 'users', staffId);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) {
+    throw new Error('Staff account not found.');
+  }
+  const existing = snap.data() as UserAccount;
+  if (existing.role !== 'staff') {
+    throw new Error('Target account is not a staff member.');
+  }
+  const patch = {
+    staffActive: active,
+    status: active ? ('active' as const) : ('suspended' as const),
+  };
+  await updateDoc(ref, patch);
+  return {
+    ...existing,
+    ...patch,
+    staffInviteWalletBalance: Number(existing.staffInviteWalletBalance ?? 0),
+    staffSosWalletBalance: Number(existing.staffSosWalletBalance ?? 0),
+    staffCommissionRatePct: Number(existing.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
+    staffSolvedTicketsCount: Number(existing.staffSolvedTicketsCount ?? 0),
+  };
+}
+
+/**
+ * User sends a follow-up message in an existing Messenger-style Help/SOS thread.
+ */
+export async function cloudSendUserTicketMessage(
+  user: UserAccount,
+  ticketId: string,
+  text: string
+): Promise<SupportTicket> {
+  const cleanText = (text || '').trim();
+  if (!cleanText) {
+    throw new Error('Please write a message before sending.');
+  }
+  const tRef = doc(db, 'tickets', ticketId);
+  const nowIso = new Date().toISOString();
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(tRef);
+    if (!snap.exists()) {
+      throw new Error('Support conversation not found.');
+    }
+    const existing = snap.data() as SupportTicket;
+    if (existing.userId !== user.id) {
+      throw new Error('You can only message your own support conversations.');
+    }
+    if (existing.status === 'resolved') {
+      throw new Error('This conversation is already marked Solved. Please open a new SOS inquiry.');
+    }
+
+    const prevMessages = normalizeTicketMessages(existing);
+    const nextMsg: SupportTicketMessage = {
+      id: `MSG-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`,
+      senderRole: 'user',
+      senderId: user.id,
+      senderName: user.fullName || user.email,
+      text: cleanText,
+      createdAt: nowIso,
+    };
+
+    const updatedMessages = [...prevMessages, nextMsg];
+    const patch = {
+      messages: updatedMessages,
+      seenByStaff: false,
+      read: false,
+      lastActivityAt: nowIso,
+    };
+
+    tx.update(tRef, sanitizeFirestorePayload(patch));
+    return {
+      ...existing,
+      ...patch,
+    };
+  });
+}
+
+/**
+ * Staff opens an SOS conversation -> marks unseen user messages as "Seen" so the user
+ * immediately sees the Seen delivery status in Messenger-style Help / SOS.
+ */
+export async function cloudMarkTicketSeenByStaff(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<SupportTicket | null> {
+  if (!staffUser || (staffUser.role !== 'staff' && staffUser.role !== 'admin')) {
+    return null;
+  }
+  const tRef = doc(db, 'tickets', ticketId);
+  const nowIso = new Date().toISOString();
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(tRef);
+    if (!snap.exists()) return null;
+    const existing = snap.data() as SupportTicket;
+
+    // Never allow another staff member to mark/touch a ticket locked to someone else
+    if (
+      staffUser.role === 'staff' &&
+      existing.assignedStaffId &&
+      existing.assignedStaffId !== staffUser.id
+    ) {
+      return null;
+    }
+
+    const prevMessages = normalizeTicketMessages(existing);
+    const hasUnseenUserMsg = prevMessages.some(
+      (m) => m.senderRole === 'user' && !m.seenByStaffAt
+    );
+
+    if (!hasUnseenUserMsg && existing.seenByStaff && existing.read) {
+      return { ...existing, messages: prevMessages };
+    }
+
+    const updatedMessages = prevMessages.map((m) =>
+      m.senderRole === 'user' && !m.seenByStaffAt ? { ...m, seenByStaffAt: nowIso } : m
+    );
+
+    const patch = {
+      messages: updatedMessages,
+      seenByStaff: true,
+      seenByStaffAt: nowIso,
+      seenByStaffName: staffUser.fullName || staffUser.email,
+      read: true,
+    };
+
+    tx.update(tRef, sanitizeFirestorePayload(patch));
+    return {
+      ...existing,
+      ...patch,
+    };
+  });
+}
+
+/**
+ * Atomic Lock-on-Open Transaction for Staff SOS Messenger Queue:
+ * - As soon as a staff member clicks "Open" on an unassigned SOS ticket, this atomically locks
+ *   `assignedStaffId` / `assignedStaffName` / `assignedAt` to that staff member, moves status to
+ *   `in_progress`, and marks user messages as Seen.
+ * - If another staff member already locked it first (even milliseconds earlier), throws immediately
+ *   with "Locked by [Staff Name]" so other staff can NEVER open or reply to it.
+ */
+export async function cloudStaffOpenAndLockTicket(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<SupportTicket> {
+  if (!staffUser || staffUser.role !== 'staff') {
+    throw new Error('Only active staff accounts can open and lock SOS tickets.');
+  }
+  if (!isStaffAccountActive(staffUser)) {
+    throw new Error('Your staff account is inactive. Please contact Admin.');
+  }
+
+  const tRef = doc(db, 'tickets', ticketId);
+  const nowIso = new Date().toISOString();
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(tRef);
+    if (!snap.exists()) {
+      throw new Error('Support inquiry not found.');
+    }
+    const existing = snap.data() as SupportTicket;
+    const access = evaluateStaffTicketAccess(existing, staffUser);
+
+    if (!access.canOpen || access.isLockedToOther) {
+      throw new Error(
+        access.lockReasonEn ||
+          `Locked by ${existing.assignedStaffName || 'another staff member'}. You cannot open or reply to this ticket.`
+      );
+    }
+
+    const prevMessages = normalizeTicketMessages(existing);
+    const updatedMessages = prevMessages.map((m) =>
+      m.senderRole === 'user' && !m.seenByStaffAt ? { ...m, seenByStaffAt: nowIso } : m
+    );
+
+    // Solved ticket owned by this staff (or legacy solved): allow read-only open without mutating assignment
+    if (existing.status === 'resolved') {
+      return {
+        ...existing,
+        messages: prevMessages,
+      };
+    }
+
+    const staffDisplayName = staffUser.fullName || staffUser.email;
+    const assignedStaffId = existing.assignedStaffId || staffUser.id;
+    const assignedStaffName = existing.assignedStaffName || staffDisplayName;
+    const assignedStaffEmail = existing.assignedStaffEmail || staffUser.email;
+    const assignedAt = existing.assignedAt || nowIso;
+
+    const patch: Partial<SupportTicket> = {
+      messages: updatedMessages,
+      assignedStaffId,
+      assignedStaffName,
+      assignedStaffEmail,
+      assignedAt,
+      status: 'in_progress',
+      seenByStaff: true,
+      seenByStaffAt: existing.seenByStaffAt || nowIso,
+      seenByStaffName: existing.seenByStaffName || staffDisplayName,
+      read: true,
+    };
+
+    tx.update(tRef, sanitizeFirestorePayload(patch));
+    return {
+      ...existing,
+      ...patch,
+    };
+  });
+}
+
+/**
+ * Admin-only Unlock / Reassign SOS Ticket so no locked ticket ever gets stuck permanently.
+ * - Unlock (targetStaff omitted): clears assignedStaffId/Name/Email/At and returns ticket to `open`.
+ * - Reassign (targetStaff provided): transfers lock cleanly to the chosen active staff member.
+ */
+export async function cloudAdminUnlockOrReassignTicket(
+  adminUser: UserAccount,
+  ticketId: string,
+  targetStaff?: UserAccount | null
+): Promise<SupportTicket> {
+  if (!adminUser || adminUser.role !== 'admin') {
+    throw new Error('Only the Farm Admin can unlock or reassign an SOS ticket.');
+  }
+
+  const tRef = doc(db, 'tickets', ticketId);
+  const nowIso = new Date().toISOString();
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(tRef);
+    if (!snap.exists()) {
+      throw new Error('Support inquiry not found.');
+    }
+    const existing = snap.data() as SupportTicket;
+
+    const check = evaluateAdminTicketUnlockOrReassign(existing, adminUser, targetStaff);
+    if (!check.allowed) {
+      throw new Error(check.errorEn || 'Cannot unlock or reassign this ticket.');
+    }
+
+    if (check.mode === 'unlock') {
+      tx.update(tRef, {
+        assignedStaffId: null,
+        assignedStaffName: null,
+        assignedStaffEmail: null,
+        assignedAt: null,
+        status: 'open',
+      });
+      return {
+        ...existing,
+        assignedStaffId: undefined,
+        assignedStaffName: undefined,
+        assignedStaffEmail: undefined,
+        assignedAt: undefined,
+        status: 'open',
+      };
+    }
+
+    const nextStaff = targetStaff!;
+    const nextStaffName = nextStaff.fullName || nextStaff.email;
+    const patch = {
+      assignedStaffId: nextStaff.id,
+      assignedStaffName: nextStaffName,
+      assignedStaffEmail: nextStaff.email,
+      assignedAt: nowIso,
+      status: 'in_progress' as const,
+    };
+    tx.update(tRef, sanitizeFirestorePayload(patch));
+    return {
+      ...existing,
+      ...patch,
+    };
+  });
+}
+
+/**
+ * Staff replies to an SOS inquiry inside an atomic Firestore transaction:
+ * - First staff member to reply atomically locks/assigns `assignedStaffId` to themselves.
+ * - Any other staff member attempting to reply or take over is rejected immediately.
+ * - Marks all unseen user messages as Seen and keeps status as `in_progress` until Solved.
+ */
+export async function cloudStaffReplyTicket(
+  staffUser: UserAccount,
+  ticketId: string,
+  replyText: string
+): Promise<SupportTicket> {
+  if (!staffUser || staffUser.role !== 'staff') {
+    throw new Error('Only active staff accounts can reply from the Staff SOS queue.');
+  }
+  if (!isStaffAccountActive(staffUser)) {
+    throw new Error('Your staff account is inactive. Please contact Admin.');
+  }
+  const cleanReply = (replyText || '').trim();
+  if (!cleanReply) {
+    throw new Error('Please write a reply before sending.');
+  }
+
+  const tRef = doc(db, 'tickets', ticketId);
+  const nowIso = new Date().toISOString();
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(tRef);
+    if (!snap.exists()) {
+      throw new Error('Support inquiry not found.');
+    }
+    const existing = snap.data() as SupportTicket;
+    const access = evaluateStaffTicketAccess(existing, staffUser);
+    if (!access.canReply) {
+      throw new Error(access.lockReasonEn || 'This inquiry is locked to another staff member.');
+    }
+
+    const prevMessages = normalizeTicketMessages(existing).map((m) =>
+      m.senderRole === 'user' && !m.seenByStaffAt ? { ...m, seenByStaffAt: nowIso } : m
+    );
+
+    const staffMsg: SupportTicketMessage = {
+      id: `MSG-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`,
+      senderRole: 'staff',
+      senderId: staffUser.id,
+      senderName: staffUser.fullName || staffUser.email,
+      text: cleanReply,
+      createdAt: nowIso,
+    };
+
+    const updatedMessages = [...prevMessages, staffMsg];
+    const assignedStaffId = existing.assignedStaffId || staffUser.id;
+    const assignedStaffName = existing.assignedStaffName || staffUser.fullName || staffUser.email;
+    const assignedStaffEmail = existing.assignedStaffEmail || staffUser.email;
+    const assignedAt = existing.assignedAt || nowIso;
+
+    const patch: Partial<SupportTicket> = {
+      messages: updatedMessages,
+      assignedStaffId,
+      assignedStaffName,
+      assignedStaffEmail,
+      assignedAt,
+      staffReply: cleanReply,
+      repliedAt: nowIso,
+      status: 'in_progress',
+      seenByStaff: true,
+      seenByStaffAt: nowIso,
+      seenByStaffName: staffUser.fullName || staffUser.email,
+      read: true,
+      lastActivityAt: nowIso,
+    };
+
+    tx.update(tRef, sanitizeFirestorePayload(patch));
+    return {
+      ...existing,
+      ...patch,
+    };
+  });
+}
+
+/**
+ * Assigned staff marks their locked SOS inquiry as "Solved" inside a single atomic Firestore
+ * transaction, crediting Rs. 25 to their separate SOS Bonus Wallet STRICTLY ONCE.
+ */
+export async function cloudStaffMarkTicketSolved(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<{
+  ticket: SupportTicket;
+  updatedStaffUser: UserAccount;
+  bonusCreditedPkr: number;
+}> {
+  if (!staffUser || staffUser.role !== 'staff') {
+    throw new Error('Only the assigned staff member can mark an SOS inquiry as Solved.');
+  }
+
+  const tRef = doc(db, 'tickets', ticketId);
+  const staffRef = doc(db, 'users', staffUser.id);
+  const nowIso = new Date().toISOString();
+
+  return await runTransaction(db, async (tx) => {
+    const [ticketSnap, staffSnap] = await Promise.all([tx.get(tRef), tx.get(staffRef)]);
+
+    if (!ticketSnap.exists()) {
+      throw new Error('Support inquiry not found.');
+    }
+    if (!staffSnap.exists()) {
+      throw new Error('Staff account record not found.');
+    }
+
+    const existingTicket = ticketSnap.data() as SupportTicket;
+    const freshStaff = staffSnap.data() as UserAccount;
+
+    if (!isStaffAccountActive(freshStaff)) {
+      throw new Error('Your staff account is inactive. Please contact Admin.');
+    }
+
+    const eligibility = evaluateSosSolvedBonusEligibility(existingTicket, staffUser.id);
+    if (!eligibility.eligible) {
+      throw new Error(eligibility.errorEn || 'You cannot mark this ticket as Solved.');
+    }
+
+    const prevMessages = normalizeTicketMessages(existingTicket).map((m) =>
+      m.senderRole === 'user' && !m.seenByStaffAt ? { ...m, seenByStaffAt: nowIso } : m
+    );
+
+    const bonusToCredit = eligibility.bonusPkr;
+
+    const ticketPatch: Partial<SupportTicket> = {
+      messages: prevMessages,
+      status: 'resolved',
+      solvedAt: nowIso,
+      solvedByStaffId: staffUser.id,
+      solvedByStaffName: freshStaff.fullName || freshStaff.email,
+      sosBonusPaid: true,
+      sosBonusAmountPkr: existingTicket.sosBonusAmountPkr || STAFF_SOS_SOLVED_BONUS_PKR,
+      seenByStaff: true,
+      seenByStaffAt: existingTicket.seenByStaffAt || nowIso,
+      read: true,
+      lastActivityAt: nowIso,
+    };
+
+    tx.update(tRef, sanitizeFirestorePayload(ticketPatch));
+
+    let updatedStaffUser: UserAccount = {
+      ...freshStaff,
+      staffInviteWalletBalance: Number(freshStaff.staffInviteWalletBalance ?? 0),
+      staffSosWalletBalance: Number(freshStaff.staffSosWalletBalance ?? 0),
+      staffCommissionRatePct: Number(freshStaff.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
+      staffSolvedTicketsCount: Number(freshStaff.staffSolvedTicketsCount ?? 0),
+    };
+
+    if (bonusToCredit > 0) {
+      const nextSosWallet = updatedStaffUser.staffSosWalletBalance! + bonusToCredit;
+      const nextSolvedCount = updatedStaffUser.staffSolvedTicketsCount! + 1;
+      tx.update(staffRef, {
+        staffSosWalletBalance: nextSosWallet,
+        staffSolvedTicketsCount: nextSolvedCount,
+      });
+      updatedStaffUser = {
+        ...updatedStaffUser,
+        staffSosWalletBalance: nextSosWallet,
+        staffSolvedTicketsCount: nextSolvedCount,
+      };
+    }
+
+    return {
+      ticket: {
+        ...existingTicket,
+        ...ticketPatch,
+      },
+      updatedStaffUser,
+      bonusCreditedPkr: bonusToCredit,
+    };
+  });
+}
+
+// ---------------- AGENCY SYSTEM (RS. 5,000 FEE + 30% SEPARATE WALLET + WEEKLY 1-PURCHASE RULE) ----------------
+
+/**
+ * Evaluates a user's 7-day rolling Agency cycle on live fetch/login.
+ * - If 7 days elapsed with 0 qualifying Rs. 1,000+ invited purchases: persists `agencyStatus: 'expired'`
+ *   while strictly preserving `agencyWalletBalance` and all investor balances/assets untouched.
+ * - If 7 days elapsed WITH >= 1 qualifying purchase: cleanly rolls over into the next 7-day window.
+ */
+async function syncUserAgencyStatusIfNeeded(userData: UserAccount): Promise<UserAccount> {
+  if (!userData?.id || userData.role === 'admin' || userData.role === 'staff') {
+    return userData;
+  }
+  if (userData.agencyStatus !== 'active') {
+    return userData;
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const evalRes = evaluateAgencyStatus(userData, nowMs);
+
+  if (evalRes.didAutoExpire) {
+    try {
+      await updateDoc(doc(db, 'users', userData.id), {
+        agencyStatus: 'expired',
+        agencyExpiredAt: nowIso,
+      });
+    } catch (err) {
+      console.warn('Could not persist auto-expired agency status:', err);
+    }
+    return {
+      ...userData,
+      agencyStatus: 'expired',
+      agencyExpiredAt: nowIso,
+      agencyWalletBalance: evalRes.agencyWalletBalance,
+    };
+  }
+
+  if (evalRes.didRollOverWeek && evalRes.cycleStartedAt && evalRes.cycleEndsAt) {
+    try {
+      await updateDoc(doc(db, 'users', userData.id), {
+        agencyCycleStartedAt: evalRes.cycleStartedAt,
+        agencyCycleEndsAt: evalRes.cycleEndsAt,
+        agencyCycleQualifyingPurchasesCount: 0,
+      });
+    } catch (err) {
+      console.warn('Could not persist rolled-over agency week:', err);
+    }
+    return {
+      ...userData,
+      agencyCycleStartedAt: evalRes.cycleStartedAt,
+      agencyCycleEndsAt: evalRes.cycleEndsAt,
+      agencyCycleQualifyingPurchasesCount: 0,
+      agencyWalletBalance: evalRes.agencyWalletBalance,
+    };
+  }
+
+  return userData;
+}
+
+export async function cloudSubmitAgencyRequest(
+  user: UserAccount,
+  details: {
+    paymentMethod: AgencyPaymentMethod;
+    paymentAccountId?: string;
+    paymentAccountTitle?: string;
+    paymentAccountNumber?: string;
+    senderName?: string;
+    senderNumber?: string;
+    tid?: string;
+    proofSlipUrl?: string;
+    proofSlipSizeBytes?: number;
+  }
+): Promise<{ request: AgencyRequest; updatedUser: UserAccount }> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const cleanTid = String(details.tid || '').trim();
+  const normalizedTid = cleanTid ? normalizeTrxId(cleanTid) : '';
+
+  if (details.paymentMethod === 'jazzcash_merchant' && normalizedTid) {
+    const dupSnap = await getDocs(
+      query(
+        collection(db, 'agencyRequests'),
+        where('tidNormalized', '==', normalizedTid),
+        limit(5)
+      )
+    );
+    const hasActiveOrApprovedDup = dupSnap.docs.some((d) => {
+      const st = (d.data() as AgencyRequest).status;
+      return st === 'pending' || st === 'approved';
+    });
+    if (hasActiveOrApprovedDup) {
+      throw new Error(
+        `Transaction ID "${cleanTid}" has already been submitted for an Agency Request.`
+      );
+    }
+  }
+
+  const requestId = `AGREQ-${nowMs}-${Math.floor(100 + Math.random() * 900)}`;
+  const userRef = doc(db, 'users', user.id);
+  const reqRef = doc(db, 'agencyRequests', requestId);
+
+  return await runTransaction(db, async (tx) => {
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists()) {
+      throw new Error('User account not found.');
+    }
+    const freshUser = userSnap.data() as UserAccount;
+
+    const validation = validateAgencyRequestSubmission({
+      user: freshUser,
+      paymentMethod: details.paymentMethod,
+      tid: cleanTid,
+      proofSlipUrl: details.proofSlipUrl,
+      paymentAccountId: details.paymentAccountId,
+      nowMs,
+    });
+    if (!validation.valid) {
+      throw new Error(validation.errorEn || 'Invalid Agency Request submission.');
+    }
+
+    let nextWalletBalance = Number(freshUser.walletBalance ?? 0);
+    let walletDeducted = false;
+
+    if (details.paymentMethod === 'main_wallet') {
+      if (nextWalletBalance < AGENCY_ACTIVATION_FEE_PKR) {
+        throw new Error(
+          `Insufficient Main Wallet balance. You need at least Rs. ${AGENCY_ACTIVATION_FEE_PKR.toLocaleString()} (available: Rs. ${Math.max(0, nextWalletBalance).toLocaleString()}).`
+        );
+      }
+      nextWalletBalance = Number((nextWalletBalance - AGENCY_ACTIVATION_FEE_PKR).toFixed(2));
+      walletDeducted = true;
+    }
+
+    const newRequest: AgencyRequest = {
+      id: requestId,
+      userId: freshUser.id,
+      userName: freshUser.fullName || freshUser.email,
+      userEmail: freshUser.email || '',
+      userPhone: freshUser.phone || '',
+      feeAmountPkr: AGENCY_ACTIVATION_FEE_PKR,
+      paymentMethod: details.paymentMethod,
+      walletDeducted,
+      walletRefunded: false,
+      paymentAccountId: details.paymentAccountId,
+      paymentAccountTitle: details.paymentAccountTitle,
+      paymentAccountNumber: details.paymentAccountNumber,
+      senderName: details.senderName?.trim() || undefined,
+      senderNumber: details.senderNumber?.trim() || undefined,
+      tid: cleanTid || undefined,
+      tidNormalized: normalizedTid || undefined,
+      proofSlipUrl: details.proofSlipUrl || undefined,
+      proofSlipSizeBytes: details.proofSlipSizeBytes,
+      status: 'pending',
+      submittedAt: nowIso,
+    };
+
+    const payloadBytes = estimateUtf8ByteLength(JSON.stringify(newRequest));
+    if (payloadBytes > MAX_ORDER_DOC_BYTES) {
+      throw new Error(
+        'Payment proof image is too large to save. Please select a clearer or smaller screenshot.'
+      );
+    }
+
+    tx.set(reqRef, sanitizeFirestorePayload(newRequest));
+
+    const userPatch: Record<string, unknown> = {
+      agencyStatus: 'pending',
+      agencyPendingRequestId: requestId,
+    };
+    if (walletDeducted) {
+      userPatch.walletBalance = nextWalletBalance;
+    }
+    tx.update(userRef, sanitizeFirestorePayload(userPatch));
+
+    const updatedUser: UserAccount = {
+      ...freshUser,
+      walletBalance: walletDeducted ? nextWalletBalance : freshUser.walletBalance,
+      agencyStatus: 'pending',
+      agencyPendingRequestId: requestId,
+    };
+
+    return { request: newRequest, updatedUser };
+  });
+}
+
+export async function cloudGetUserAgencyRequests(
+  userId: string,
+  limitCount: number = 20
+): Promise<AgencyRequest[]> {
+  if (!userId) return [];
+  const snap = await getDocs(
+    query(collection(db, 'agencyRequests'), where('userId', '==', userId), limit(limitCount))
+  );
+  const items: AgencyRequest[] = [];
+  snap.forEach((d) => items.push(d.data() as AgencyRequest));
+  return items.sort(
+    (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+  );
+}
+
+export async function cloudGetAdminAgencyRequests(
+  limitCount: number = 120
+): Promise<AgencyRequest[]> {
+  const snap = await getDocs(query(collection(db, 'agencyRequests'), limit(limitCount)));
+  const items: AgencyRequest[] = [];
+  snap.forEach((d) => items.push(d.data() as AgencyRequest));
+  return items.sort(
+    (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+  );
+}
+
+export async function cloudGetUserAgencyCommissions(
+  agencyOwnerId: string,
+  limitCount: number = 150
+): Promise<AgencyCommissionRecord[]> {
+  if (!agencyOwnerId) return [];
+  const snap = await getDocs(
+    query(
+      collection(db, 'agencyCommissions'),
+      where('agencyOwnerId', '==', agencyOwnerId),
+      limit(limitCount)
+    )
+  );
+  const items: AgencyCommissionRecord[] = [];
+  snap.forEach((d) => items.push(d.data() as AgencyCommissionRecord));
+  return items.sort(
+    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+  );
+}
+
+export async function cloudApproveAgencyRequest(
+  adminUser: UserAccount,
+  requestId: string,
+  adminNote?: string
+): Promise<{ request: AgencyRequest; updatedUser: UserAccount }> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const cycleEndsAt = new Date(nowMs + AGENCY_WEEKLY_CYCLE_MS).toISOString();
+  const reqRef = doc(db, 'agencyRequests', requestId);
+
+  const result = await runTransaction(db, async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists()) {
+      throw new Error('Agency request not found.');
+    }
+    const existingReq = reqSnap.data() as AgencyRequest;
+    if (existingReq.status !== 'pending') {
+      throw new Error(`This agency request is already ${existingReq.status}.`);
+    }
+
+    const userRef = doc(db, 'users', existingReq.userId);
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists()) {
+      throw new Error('Applicant user account not found.');
+    }
+    const freshUser = userSnap.data() as UserAccount;
+
+    const updatedReq: AgencyRequest = {
+      ...existingReq,
+      status: 'approved',
+      processedAt: nowIso,
+      processedBy: adminUser.email || adminUser.fullName || 'Admin',
+      adminNote: adminNote?.trim() || 'Agency approved and activated by Admin',
+    };
+
+    const preservedAgencyWallet = Math.max(0, Number(freshUser.agencyWalletBalance ?? 0) || 0);
+
+    const userPatch = {
+      agencyStatus: 'active' as const,
+      agencyWalletBalance: preservedAgencyWallet,
+      agencyCommissionRatePct: AGENCY_COMMISSION_RATE_PCT,
+      agencyActivatedAt: nowIso,
+      agencyCycleStartedAt: nowIso,
+      agencyCycleEndsAt: cycleEndsAt,
+      agencyCycleQualifyingPurchasesCount: 0,
+      agencyPendingRequestId: null,
+      agencyExpiredAt: null,
+    };
+
+    tx.update(reqRef, sanitizeFirestorePayload(updatedReq));
+    tx.update(userRef, sanitizeFirestorePayload(userPatch));
+
+    const updatedUser: UserAccount = {
+      ...freshUser,
+      agencyStatus: 'active',
+      agencyWalletBalance: preservedAgencyWallet,
+      agencyCommissionRatePct: AGENCY_COMMISSION_RATE_PCT,
+      agencyActivatedAt: nowIso,
+      agencyCycleStartedAt: nowIso,
+      agencyCycleEndsAt: cycleEndsAt,
+      agencyCycleQualifyingPurchasesCount: 0,
+      agencyPendingRequestId: undefined,
+      agencyExpiredAt: undefined,
+    };
+
+    return { request: updatedReq, updatedUser };
+  });
+
+  try {
+    const alertId = `ALT-AG-APR-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    await setDoc(doc(db, 'alerts', alertId), {
+      id: alertId,
+      userId: result.updatedUser.id,
+      shedId: 'My Agency Program',
+      type: 'admin_message',
+      titleEn: 'My Agency Activated! (30% Invite Commission)',
+      titleUr: 'میری ایجنسی فعال ہو گئی! (30% انوائٹ کمیشن)',
+      messageEn:
+        'Congratulations! Your Pak Hen Farm Agency has been approved by Admin. Your dashboard now shows "My Agency", you earn 30% invite commission in your separate Agency Commission Wallet, and your 7-day weekly target window (at least 1 invited Rs. 1,000+ package) has started.',
+      messageUr:
+        'مبارک ہو! ایڈمن نے آپ کی ایجنسی منظور کر کے فعال کر دی ہے۔ اب آپ کے ڈیش بورڈ پر "میری ایجنسی" ظاہر ہوگا، آپ کو اپنے علیحدہ ایجنسی کمیشن والٹ میں 30% کمیشن ملے گا، اور آپ کا 7 دن کا ہفتہ وار ہدف (کم از کم 1 مدعو رکن کا 1,000+ روپے کا پیکج) شروع ہو گیا ہے۔',
+      senderHeader: 'From: Pak Hen Farm',
+      createdAt: nowIso,
+      read: false,
+    });
+  } catch (alertErr) {
+    console.warn('Could not write agency activation alert:', alertErr);
+  }
+
+  return result;
+}
+
+export async function cloudRejectAgencyRequest(
+  adminUser: UserAccount,
+  requestId: string,
+  adminNote?: string
+): Promise<{ request: AgencyRequest; updatedUser: UserAccount }> {
+  const nowIso = new Date().toISOString();
+  const reqRef = doc(db, 'agencyRequests', requestId);
+
+  const result = await runTransaction(db, async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists()) {
+      throw new Error('Agency request not found.');
+    }
+    const existingReq = reqSnap.data() as AgencyRequest;
+    if (existingReq.status !== 'pending') {
+      throw new Error(`This agency request is already ${existingReq.status}.`);
+    }
+
+    const userRef = doc(db, 'users', existingReq.userId);
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists()) {
+      throw new Error('Applicant user account not found.');
+    }
+    const freshUser = userSnap.data() as UserAccount;
+
+    const shouldRefundWallet = Boolean(existingReq.walletDeducted && !existingReq.walletRefunded);
+    const refundAmount = shouldRefundWallet
+      ? Number(existingReq.feeAmountPkr || AGENCY_ACTIVATION_FEE_PKR)
+      : 0;
+    const nextWalletBalance = shouldRefundWallet
+      ? Number(((Number(freshUser.walletBalance ?? 0) || 0) + refundAmount).toFixed(2))
+      : Number(freshUser.walletBalance ?? 0);
+
+    const restoredStatus: 'none' | 'expired' = freshUser.agencyActivatedAt ? 'expired' : 'none';
+
+    const updatedReq: AgencyRequest = {
+      ...existingReq,
+      status: 'rejected',
+      walletRefunded: shouldRefundWallet ? true : Boolean(existingReq.walletRefunded),
+      processedAt: nowIso,
+      processedBy: adminUser.email || adminUser.fullName || 'Admin',
+      adminNote: adminNote?.trim() || 'Agency request rejected by Admin',
+    };
+
+    const userPatch: Record<string, unknown> = {
+      agencyStatus: restoredStatus,
+      agencyPendingRequestId: null,
+    };
+    if (shouldRefundWallet) {
+      userPatch.walletBalance = nextWalletBalance;
+    }
+
+    tx.update(reqRef, sanitizeFirestorePayload(updatedReq));
+    tx.update(userRef, sanitizeFirestorePayload(userPatch));
+
+    const updatedUser: UserAccount = {
+      ...freshUser,
+      walletBalance: nextWalletBalance,
+      agencyStatus: restoredStatus,
+      agencyPendingRequestId: undefined,
+    };
+
+    return { request: updatedReq, updatedUser, refundedAmount: refundAmount };
+  });
+
+  try {
+    const alertId = `ALT-AG-REJ-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    const reasonText = adminNote?.trim() ? ` Reason: ${adminNote.trim()}` : '';
+    const refundTextEn =
+      result.refundedAmount > 0
+        ? ` Your Rs. ${result.refundedAmount.toLocaleString()} activation fee has been safely refunded to your Main Wallet.`
+        : '';
+    const refundTextUr =
+      result.refundedAmount > 0
+        ? ` آپ کی ${result.refundedAmount.toLocaleString()} روپے فیس بحفاظت آپ کے مین والٹ میں واپس کر دی گئی ہے۔`
+        : '';
+    await setDoc(doc(db, 'alerts', alertId), {
+      id: alertId,
+      userId: result.updatedUser.id,
+      shedId: 'My Agency Program',
+      type: 'admin_message',
+      titleEn: 'Agency Request Rejected',
+      titleUr: 'ایجنسی درخواست مسترد کر دی گئی',
+      messageEn: `Your Rs. 5,000 Agency Request was not approved by Admin.${reasonText}${refundTextEn}`,
+      messageUr: `آپ کی 5,000 روپے کی ایجنسی درخواست ایڈمن کی جانب سے منظور نہیں کی گئی۔${reasonText}${refundTextUr}`,
+      senderHeader: 'From: Pak Hen Farm',
+      createdAt: nowIso,
+      read: false,
+    });
+  } catch (alertErr) {
+    console.warn('Could not write agency rejection alert:', alertErr);
+  }
+
+  return { request: result.request, updatedUser: result.updatedUser };
+}
+
+

@@ -1,0 +1,225 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  STAFF_INVITE_COMMISSION_RATE_PCT,
+  STAFF_SOS_SOLVED_BONUS_PKR,
+  normalizeStaffPhone,
+  looksLikePhoneIdentifier,
+  validateStaffRegistrationInput,
+  calculateStaffInviteCommission,
+  isStaffAccountActive,
+  normalizeTicketMessages,
+  getUserMessageDeliveryStatus,
+  evaluateStaffTicketAccess,
+  evaluateSosSolvedBonusEligibility,
+  evaluateAdminTicketUnlockOrReassign,
+} from './staffRules';
+import { SupportTicket } from '../types/farm';
+
+test('1. Staff phone normalization & registration validation (Gmail, Phone, Password, Active)', () => {
+  assert.equal(normalizeStaffPhone('+92 300-1234567'), '03001234567');
+  assert.equal(normalizeStaffPhone('00923001234567'), '03001234567');
+  assert.equal(normalizeStaffPhone('3001234567'), '03001234567');
+  assert.equal(normalizeStaffPhone('0300 123 4567'), '03001234567');
+
+  assert.equal(looksLikePhoneIdentifier('03001234567'), true);
+  assert.equal(looksLikePhoneIdentifier('+92 300 1234567'), true);
+  assert.equal(looksLikePhoneIdentifier('staff@gmail.com'), false);
+
+  const ok = validateStaffRegistrationInput({
+    fullName: 'Bilal Staff',
+    email: 'Bilal.Staff@Gmail.com',
+    phone: '+92 301-5556677',
+    password: 'password123',
+    active: true,
+  });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.cleanEmail, 'bilal.staff@gmail.com');
+  assert.equal(ok.normalizedPhone, '03015556677');
+
+  const badPass = validateStaffRegistrationInput({
+    email: 'staff@gmail.com',
+    phone: '03015556677',
+    password: '123',
+    active: true,
+  });
+  assert.equal(badPass.valid, false);
+
+  assert.equal(isStaffAccountActive({ role: 'staff', staffActive: true, status: 'active' }), true);
+  assert.equal(isStaffAccountActive({ role: 'staff', staffActive: false, status: 'active' }), false);
+  assert.equal(isStaffAccountActive({ role: 'staff', staffActive: true, status: 'suspended' }), false);
+});
+
+test('2. Staff Invite Commission Wallet calculates 30% of qualifying invited purchases', () => {
+  assert.equal(STAFF_INVITE_COMMISSION_RATE_PCT, 30);
+  assert.equal(calculateStaffInviteCommission(10000), 3000);
+  assert.equal(calculateStaffInviteCommission(3000), 900);
+  assert.equal(calculateStaffInviteCommission(45000), 13500);
+  assert.equal(calculateStaffInviteCommission(0), 0);
+});
+
+test('3. Messenger SOS chat thread synthesis & Sent vs Seen delivery status', () => {
+  const unseenTicket: SupportTicket = {
+    id: 'SOS-1',
+    userId: 'U-1',
+    userName: 'Ali',
+    userEmail: 'ali@example.com',
+    userPhone: '03001112222',
+    subject: 'Order help',
+    message: 'Please verify my TID',
+    status: 'open',
+    createdAt: '2026-12-14T08:00:00.000Z',
+    seenByStaff: false,
+  };
+
+  const msgs = normalizeTicketMessages(unseenTicket);
+  assert.equal(msgs.length, 1);
+  assert.equal(getUserMessageDeliveryStatus(unseenTicket, msgs[0]), 'sent');
+
+  const seenTicket: SupportTicket = {
+    ...unseenTicket,
+    seenByStaff: true,
+    seenByStaffAt: '2026-12-14T08:02:00.000Z',
+  };
+  assert.equal(getUserMessageDeliveryStatus(seenTicket, msgs[0]), 'seen');
+});
+
+test('4. Immediate Lock-on-Open blocks other staff from opening, replying, or taking over locked tickets', () => {
+  const openTicket: SupportTicket = {
+    id: 'SOS-LOCK-1',
+    userId: 'U-1',
+    userName: 'Ali',
+    userEmail: 'ali@example.com',
+    userPhone: '03001112222',
+    subject: 'Withdrawal question',
+    message: 'When will payout arrive?',
+    status: 'open',
+    createdAt: '2026-12-14T08:00:00.000Z',
+  };
+
+  // Before anyone clicks Open, Staff A can Open (locking it), but cannot mark Solved before locking
+  const accessABefore = evaluateStaffTicketAccess(openTicket, { id: 'STF-A', role: 'staff' });
+  assert.equal(accessABefore.canOpen, true);
+  assert.equal(accessABefore.canReply, true);
+  assert.equal(accessABefore.canMarkSolved, false);
+  assert.equal(accessABefore.isUnassigned, true);
+
+  // Staff A clicks "Open" -> ticket is IMMEDIATELY locked to STF-A ("Ayesha Staff")
+  const lockedTicket: SupportTicket = {
+    ...openTicket,
+    status: 'in_progress',
+    assignedStaffId: 'STF-A',
+    assignedStaffName: 'Ayesha Staff',
+    assignedAt: '2026-12-14T08:05:00.000Z',
+    seenByStaff: true,
+    seenByStaffAt: '2026-12-14T08:05:00.000Z',
+  };
+
+  const accessAAfter = evaluateStaffTicketAccess(lockedTicket, { id: 'STF-A', role: 'staff' });
+  assert.equal(accessAAfter.isOwnedByMe, true);
+  assert.equal(accessAAfter.canOpen, true);
+  assert.equal(accessAAfter.canReply, true);
+  assert.equal(accessAAfter.canMarkSolved, true);
+  assert.equal(accessAAfter.isLockedToOther, false);
+  assert.equal(accessAAfter.lockedByLabelEn, 'Locked to You');
+
+  // Staff B MUST see "Locked by Ayesha Staff" and is STRICTLY blocked from opening, replying, or solving!
+  const accessBAfter = evaluateStaffTicketAccess(lockedTicket, { id: 'STF-B', role: 'staff' });
+  assert.equal(accessBAfter.isOwnedByMe, false);
+  assert.equal(accessBAfter.isLockedToOther, true);
+  assert.equal(accessBAfter.canOpen, false);
+  assert.equal(accessBAfter.canReply, false);
+  assert.equal(accessBAfter.canMarkSolved, false);
+  assert.equal(accessBAfter.lockedByLabelEn, 'Locked by Ayesha Staff');
+});
+
+test('5. Rs. 25 SOS Bonus Wallet credit is strictly assigned-staff-only and strictly idempotent (never double-credited)', () => {
+  assert.equal(STAFF_SOS_SOLVED_BONUS_PKR, 25);
+
+  const lockedTicket: SupportTicket = {
+    id: 'SOS-BONUS-1',
+    userId: 'U-1',
+    userName: 'Ali',
+    userEmail: 'ali@example.com',
+    userPhone: '03001112222',
+    subject: 'App help',
+    message: 'Need help',
+    status: 'in_progress',
+    createdAt: '2026-12-14T08:00:00.000Z',
+    assignedStaffId: 'STF-A',
+    assignedStaffName: 'Ayesha Staff',
+    sosBonusPaid: false,
+  };
+
+  // Unassigned staff B cannot claim Rs. 25
+  const byOther = evaluateSosSolvedBonusEligibility(lockedTicket, 'STF-B');
+  assert.equal(byOther.eligible, false);
+  assert.equal(byOther.bonusPkr, 0);
+
+  // Assigned staff A IS eligible for exact Rs. 25 on first Solved action
+  const byOwner = evaluateSosSolvedBonusEligibility(lockedTicket, 'STF-A');
+  assert.equal(byOwner.eligible, true);
+  assert.equal(byOwner.bonusPkr, 25);
+
+  // Duplicate attempt after already Solved / sosBonusPaid=true MUST be blocked!
+  const alreadySolved: SupportTicket = {
+    ...lockedTicket,
+    status: 'resolved',
+    sosBonusPaid: true,
+    sosBonusAmountPkr: 25,
+    sosBonusCreditedToStaffId: 'STF-A',
+  };
+  const duplicateAttempt = evaluateSosSolvedBonusEligibility(alreadySolved, 'STF-A');
+  assert.equal(duplicateAttempt.eligible, false);
+  assert.equal(duplicateAttempt.bonusPkr, 0);
+});
+
+test('6. Admin can Unlock or Reassign a locked SOS ticket, while Staff cannot unlock or take over', () => {
+  const lockedTicket: SupportTicket = {
+    id: 'SOS-ADMIN-1',
+    userId: 'U-2',
+    userName: 'Bilal',
+    userEmail: 'bilal@example.com',
+    userPhone: '03005556666',
+    subject: 'Deposit check',
+    message: 'Please check my deposit',
+    status: 'in_progress',
+    createdAt: '2026-12-14T09:00:00.000Z',
+    assignedStaffId: 'STF-A',
+    assignedStaffName: 'Ayesha Staff',
+  };
+
+  // Staff cannot unlock
+  const staffUnlock = evaluateAdminTicketUnlockOrReassign(lockedTicket, { id: 'STF-B', role: 'staff' });
+  assert.equal(staffUnlock.allowed, false);
+
+  // Admin CAN unlock a locked ticket back to unassigned
+  const adminUnlock = evaluateAdminTicketUnlockOrReassign(lockedTicket, { id: 'ADMIN-MASTER', role: 'admin' });
+  assert.equal(adminUnlock.allowed, true);
+  assert.equal(adminUnlock.mode, 'unlock');
+
+  // Admin CAN reassign to another active staff member
+  const adminReassign = evaluateAdminTicketUnlockOrReassign(
+    lockedTicket,
+    { id: 'ADMIN-MASTER', role: 'admin' },
+    { id: 'STF-B', role: 'staff', staffActive: true, status: 'active', fullName: 'Usman Staff', email: 'usman@gmail.com' }
+  );
+  assert.equal(adminReassign.allowed, true);
+  assert.equal(adminReassign.mode, 'reassign');
+
+  // Admin CANNOT reassign to an inactive staff member
+  const badReassign = evaluateAdminTicketUnlockOrReassign(
+    lockedTicket,
+    { id: 'ADMIN-MASTER', role: 'admin' },
+    { id: 'STF-OFF', role: 'staff', staffActive: false, status: 'suspended', fullName: 'Off Staff', email: 'off@gmail.com' }
+  );
+  assert.equal(badReassign.allowed, false);
+
+  // Solved tickets cannot be unlocked
+  const solvedUnlock = evaluateAdminTicketUnlockOrReassign(
+    { ...lockedTicket, status: 'resolved' },
+    { id: 'ADMIN-MASTER', role: 'admin' }
+  );
+  assert.equal(solvedUnlock.allowed, false);
+});
+

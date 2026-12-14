@@ -27,6 +27,9 @@ import {
   DailyFarmRecordInput,
   DailyFarmRecord,
   AdminNotification,
+  AgencyRequest,
+  AgencyCommissionRecord,
+  AgencyPaymentMethod,
 } from '../types/farm';
 import {
   cloudSignIn,
@@ -105,6 +108,21 @@ import {
   cloudMarkAllAdminAlertsRead,
   cloudGetAppConfigVersion,
   cloudBumpAppConfigVersion,
+  cloudRegisterStaffMember,
+  cloudGetStaffMembers,
+  cloudUpdateStaffStatus,
+  cloudSendUserTicketMessage,
+  cloudMarkTicketSeenByStaff,
+  cloudStaffOpenAndLockTicket,
+  cloudAdminUnlockOrReassignTicket,
+  cloudStaffReplyTicket,
+  cloudStaffMarkTicketSolved,
+  cloudSubmitAgencyRequest,
+  cloudGetUserAgencyRequests,
+  cloudGetAdminAgencyRequests,
+  cloudGetUserAgencyCommissions,
+  cloudApproveAgencyRequest,
+  cloudRejectAgencyRequest,
 } from './firebase';
 import { validateMediaUploadFile } from '../utils/farmRules';
 import {
@@ -157,12 +175,16 @@ export const CACHE_KEYS = {
   adminTickets: 'tickets:admin',
   adminMedical: 'medical:admin',
   adminUsers: 'users:admin',
+  adminStaff: 'staff:admin',
   mudarabahReserve: 'mudarabah:reserve',
   mudarabahPeriods: 'mudarabah:periods',
   userCapitalExits: (userId: string) => `capitalExits:user:${userId}`,
   adminCapitalExits: 'capitalExits:admin',
   latestDailyFarmRecord: 'dailyFarmRecords:latest',
   dailyFarmRecords: 'dailyFarmRecords:list',
+  userAgencyRequests: (userId: string) => `agencyRequests:user:${userId}`,
+  adminAgencyRequests: 'agencyRequests:admin',
+  userAgencyCommissions: (userId: string) => `agencyCommissions:user:${userId}`,
 } as const;
 
 // ---------------- AUTH ----------------
@@ -462,6 +484,7 @@ export async function apiApproveOrder(
     invalidateCacheKey(CACHE_KEYS.userOrders(result.updatedUser.id));
     invalidateCacheKey(CACHE_KEYS.alerts(result.updatedUser.id));
   }
+  invalidateCachePrefix('agencyCommissions:user:');
   return result;
 }
 
@@ -774,7 +797,7 @@ export async function apiGetUserTickets(
   return await getOrFetchCached(
     CACHE_KEYS.userTickets(userId),
     () => cloudGetUserTickets(userId, 50),
-    { ttlMs: CACHE_TTL_MS.tickets, forceRefresh, persist: true }
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -785,7 +808,7 @@ export async function apiGetAdminTickets(
   return await getOrFetchCached(
     CACHE_KEYS.adminTickets,
     () => cloudGetAdminTickets(limitCount),
-    { ttlMs: CACHE_TTL_MS.tickets, forceRefresh, persist: true }
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
   );
 }
 
@@ -810,6 +833,78 @@ export async function apiCreateTicket(
   return created;
 }
 
+export async function apiSendUserTicketMessage(
+  user: UserAccount,
+  ticketId: string,
+  text: string
+): Promise<SupportTicket> {
+  const updated = await cloudSendUserTicketMessage(user, ticketId, text);
+  invalidateCacheKey(CACHE_KEYS.userTickets(user.id));
+  invalidateCacheKey(CACHE_KEYS.adminTickets);
+  return updated;
+}
+
+export async function apiMarkTicketSeenByStaff(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<SupportTicket | null> {
+  const updated = await cloudMarkTicketSeenByStaff(staffUser, ticketId);
+  if (updated) {
+    invalidateCacheKey(CACHE_KEYS.adminTickets);
+    invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
+  }
+  return updated;
+}
+
+export async function apiStaffOpenAndLockTicket(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<SupportTicket> {
+  const updated = await cloudStaffOpenAndLockTicket(staffUser, ticketId);
+  invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
+  return updated;
+}
+
+export async function apiAdminUnlockOrReassignTicket(
+  adminUser: UserAccount,
+  ticketId: string,
+  targetStaff?: UserAccount | null
+): Promise<SupportTicket> {
+  const updated = await cloudAdminUnlockOrReassignTicket(adminUser, ticketId, targetStaff);
+  invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
+  return updated;
+}
+
+export async function apiStaffReplyTicket(
+  staffUser: UserAccount,
+  ticketId: string,
+  replyText: string
+): Promise<SupportTicket> {
+  const updated = await cloudStaffReplyTicket(staffUser, ticketId, replyText);
+  invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
+  return updated;
+}
+
+export async function apiStaffMarkTicketSolved(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<{
+  ticket: SupportTicket;
+  updatedStaffUser: UserAccount;
+  bonusCreditedPkr: number;
+}> {
+  const res = await cloudStaffMarkTicketSolved(staffUser, ticketId);
+  invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCacheKey(CACHE_KEYS.userTickets(res.ticket.userId));
+  invalidateCacheKey(CACHE_KEYS.user(staffUser.id));
+  invalidateCacheKey(CACHE_KEYS.adminStaff);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  return res;
+}
+
 export async function apiReplyTicket(_staffUser: UserAccount, ticketId: string, reply: string): Promise<void> {
   await cloudReplyTicket(ticketId, reply);
   invalidateCacheKey(CACHE_KEYS.adminTickets);
@@ -819,6 +914,47 @@ export async function apiReplyTicket(_staffUser: UserAccount, ticketId: string, 
 export async function cloudToggleTicketRead(ticketId: string, read: boolean): Promise<void> {
   await _cloudToggleTicketRead(ticketId, read);
   invalidateCacheKey(CACHE_KEYS.adminTickets);
+}
+
+// ---------------- STAFF MANAGEMENT (ADMIN) ----------------
+
+export async function apiGetStaffMembers(
+  limitCount: number = 100,
+  forceRefresh: boolean = false
+): Promise<UserAccount[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.adminStaff,
+    () => cloudGetStaffMembers(limitCount),
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
+  );
+}
+
+export async function apiRegisterStaffMember(
+  adminUser: UserAccount,
+  input: {
+    fullName?: string;
+    email: string;
+    phone: string;
+    password: string;
+    active: boolean;
+  }
+): Promise<UserAccount> {
+  const created = await cloudRegisterStaffMember(adminUser, input);
+  invalidateCacheKey(CACHE_KEYS.adminStaff);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  return created;
+}
+
+export async function apiUpdateStaffStatus(
+  adminUser: UserAccount,
+  staffId: string,
+  active: boolean
+): Promise<UserAccount> {
+  const updated = await cloudUpdateStaffStatus(adminUser, staffId, active);
+  invalidateCacheKey(CACHE_KEYS.adminStaff);
+  invalidateCacheKey(CACHE_KEYS.user(staffId));
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  return updated;
 }
 
 // ---------------- USER ALERTS ----------------
@@ -1227,6 +1363,92 @@ export async function apiMarkAllAdminAlertsRead(
 ): Promise<void> {
   await cloudMarkAllAdminAlertsRead(alertIds, adminUser);
 }
+
+// ---------------- AGENCY SYSTEM (LIVE FINANCIAL — NEVER CACHED STALE) ----------------
+
+export async function apiSubmitAgencyRequest(
+  user: UserAccount,
+  details: {
+    paymentMethod: AgencyPaymentMethod;
+    paymentAccountId?: string;
+    paymentAccountTitle?: string;
+    paymentAccountNumber?: string;
+    senderName?: string;
+    senderNumber?: string;
+    tid?: string;
+    proofSlipUrl?: string;
+    proofSlipSizeBytes?: number;
+  }
+): Promise<{ request: AgencyRequest; updatedUser: UserAccount }> {
+  const result = await cloudSubmitAgencyRequest(user, details);
+  invalidateCacheKey(CACHE_KEYS.user(user.id));
+  invalidateCacheKey(CACHE_KEYS.userAgencyRequests(user.id));
+  invalidateCacheKey(CACHE_KEYS.adminAgencyRequests);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  return result;
+}
+
+export async function apiGetUserAgencyRequests(
+  userId: string,
+  forceRefresh: boolean = false
+): Promise<AgencyRequest[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.userAgencyRequests(userId),
+    () => cloudGetUserAgencyRequests(userId, 20),
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
+  );
+}
+
+export async function apiGetAdminAgencyRequests(
+  limitCount: number = 120,
+  forceRefresh: boolean = false
+): Promise<AgencyRequest[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.adminAgencyRequests,
+    () => cloudGetAdminAgencyRequests(limitCount),
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
+  );
+}
+
+export async function apiGetUserAgencyCommissions(
+  agencyOwnerId: string,
+  forceRefresh: boolean = false
+): Promise<AgencyCommissionRecord[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.userAgencyCommissions(agencyOwnerId),
+    () => cloudGetUserAgencyCommissions(agencyOwnerId, 150),
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
+  );
+}
+
+export async function apiApproveAgencyRequest(
+  adminUser: UserAccount,
+  requestId: string,
+  adminNote?: string
+): Promise<{ request: AgencyRequest; updatedUser: UserAccount }> {
+  const result = await cloudApproveAgencyRequest(adminUser, requestId, adminNote);
+  invalidateCacheKey(CACHE_KEYS.adminAgencyRequests);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  invalidateCacheKey(CACHE_KEYS.user(result.updatedUser.id));
+  invalidateCacheKey(CACHE_KEYS.userAgencyRequests(result.updatedUser.id));
+  invalidateCacheKey(CACHE_KEYS.alerts(result.updatedUser.id));
+  return result;
+}
+
+export async function apiRejectAgencyRequest(
+  adminUser: UserAccount,
+  requestId: string,
+  adminNote?: string
+): Promise<{ request: AgencyRequest; updatedUser: UserAccount }> {
+  const result = await cloudRejectAgencyRequest(adminUser, requestId, adminNote);
+  invalidateCacheKey(CACHE_KEYS.adminAgencyRequests);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  invalidateCacheKey(CACHE_KEYS.user(result.updatedUser.id));
+  invalidateCacheKey(CACHE_KEYS.userAgencyRequests(result.updatedUser.id));
+  invalidateCacheKey(CACHE_KEYS.alerts(result.updatedUser.id));
+  return result;
+}
+
 
 
 

@@ -59,5 +59,11 @@ service cloud.firestore {
     match /app_config/{docId} {
       allow read, write: if true;
     }
+    match /agencyRequests/{requestId} {
+      allow read, write: if true;
+    }
+    match /agencyCommissions/{recordId} {
+      allow read, write: if true;
+    }
   }
 }

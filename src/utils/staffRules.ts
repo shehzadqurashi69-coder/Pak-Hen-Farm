@@ -1,0 +1,405 @@
+/**
+ * Pak Hen Farm - Pure Staff System, 30% Invite Commission & Messenger SOS Rules
+ *
+ * Zero React/Firebase runtime dependencies — 100% deterministic & unit-tested via node:test:
+ * - Staff registration validation (Gmail, Phone, Password, Active Status) & phone normalization
+ * - 30% Staff Invite Commission calculation for the separate Invite Commission Wallet
+ * - Messenger SOS chat thread synthesis (backward-compatible with legacy tickets) & Sent/Seen status
+ * - First-reply Staff ticket lock (prevents other staff from replying/taking over)
+ * - Strict idempotent Rs. 25 SOS Solved Bonus eligibility (credited ONLY once to SOS Bonus Wallet)
+ */
+
+import { SupportTicket, SupportTicketMessage, UserAccount } from '../types/farm';
+
+export const STAFF_INVITE_COMMISSION_RATE_PCT = 30;
+export const STAFF_SOS_SOLVED_BONUS_PKR = 25;
+
+/**
+ * Normalizes Pakistani & international phone inputs (e.g. "+92 300-1234567", "0300 123 4567")
+ * to a canonical comparable form (e.g. "03001234567") so Staff can sign in reliably with phone.
+ */
+export function normalizeStaffPhone(rawPhone: string): string {
+  const digits = String(rawPhone || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0092') && digits.length >= 14) {
+    return '0' + digits.slice(4);
+  }
+  if (digits.startsWith('92') && digits.length === 12) {
+    return '0' + digits.slice(2);
+  }
+  if (digits.length === 10 && digits.startsWith('3')) {
+    return '0' + digits;
+  }
+  return digits;
+}
+
+export function looksLikePhoneIdentifier(identifier: string): boolean {
+  const trimmed = String(identifier || '').trim();
+  if (!trimmed || trimmed.includes('@')) return false;
+  const digits = trimmed.replace(/\D+/g, '');
+  return digits.length >= 10 && digits.length <= 15 && /^[\d+\-\s()]+$/.test(trimmed);
+}
+
+export interface StaffRegistrationInput {
+  fullName?: string;
+  email: string;
+  phone: string;
+  password: string;
+  active: boolean;
+}
+
+export function validateStaffRegistrationInput(input: StaffRegistrationInput): {
+  valid: boolean;
+  errorEn?: string;
+  errorUr?: string;
+  cleanEmail: string;
+  cleanPhone: string;
+  normalizedPhone: string;
+  cleanName: string;
+} {
+  const cleanEmail = String(input.email || '').trim().toLowerCase();
+  const cleanPhone = String(input.phone || '').trim();
+  const normalizedPhone = normalizeStaffPhone(cleanPhone);
+  const cleanPassword = String(input.password || '').trim();
+  const rawName = String(input.fullName || '').trim();
+  const derivedName = cleanEmail.includes('@')
+    ? cleanEmail
+        .split('@')[0]
+        .replace(/[._-]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+    : 'Farm Staff';
+  const cleanName = rawName || derivedName;
+
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return {
+      valid: false,
+      errorEn: 'Please enter a valid Gmail / email address for the staff member.',
+      errorUr: 'براہ کرم اسٹاف ممبر کا درست جی میل / ای میل ایڈریس درج کریں۔',
+      cleanEmail,
+      cleanPhone,
+      normalizedPhone,
+      cleanName,
+    };
+  }
+
+  if (!normalizedPhone || normalizedPhone.length < 10) {
+    return {
+      valid: false,
+      errorEn: 'Please enter a valid staff phone number (at least 10 digits).',
+      errorUr: 'براہ کرم اسٹاف ممبر کا درست موبائل نمبر درج کریں (کم از کم 10 ہندسے)۔',
+      cleanEmail,
+      cleanPhone,
+      normalizedPhone,
+      cleanName,
+    };
+  }
+
+  if (cleanPassword.length < 6) {
+    return {
+      valid: false,
+      errorEn: 'Staff password must be at least 6 characters long.',
+      errorUr: 'اسٹاف پاس ورڈ کم از کم 6 حروف کا ہونا چاہیے۔',
+      cleanEmail,
+      cleanPhone,
+      normalizedPhone,
+      cleanName,
+    };
+  }
+
+  return {
+    valid: true,
+    cleanEmail,
+    cleanPhone,
+    normalizedPhone,
+    cleanName,
+  };
+}
+
+export function generateStaffReferralCode(seed?: string): string {
+  const base = (seed || '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 3);
+  const rand = Math.floor(1000 + Math.random() * 9000).toString();
+  return `STF-${base || 'PHF'}${rand}`;
+}
+
+export function isStaffAccountActive(user: Pick<UserAccount, 'role' | 'staffActive' | 'status'>): boolean {
+  if (user.role !== 'staff') return true;
+  if (user.staffActive === false) return false;
+  if (user.status === 'suspended' || user.status === 'banned') return false;
+  return true;
+}
+
+/**
+ * Calculates Staff Invite Commission (default 30% of qualifying invited purchase amount)
+ * credited strictly to the Staff Invite Commission Wallet.
+ */
+export function calculateStaffInviteCommission(
+  purchaseAmountPkr: number,
+  commissionRatePct: number = STAFF_INVITE_COMMISSION_RATE_PCT
+): number {
+  const amt = Math.max(0, Number(purchaseAmountPkr) || 0);
+  const pct = Math.max(0, Math.min(100, Number(commissionRatePct) || STAFF_INVITE_COMMISSION_RATE_PCT));
+  if (amt <= 0 || pct <= 0) return 0;
+  return Math.round((amt * pct) / 100);
+}
+
+/**
+ * Normalizes any SupportTicket (new Messenger format or legacy single-message ticket)
+ * into an ordered Messenger chat thread of messages.
+ */
+export function normalizeTicketMessages(ticket: SupportTicket): SupportTicketMessage[] {
+  if (Array.isArray(ticket.messages) && ticket.messages.length > 0) {
+    return [...ticket.messages].sort(
+      (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+    );
+  }
+
+  const synthesized: SupportTicketMessage[] = [];
+  if (ticket.message) {
+    synthesized.push({
+      id: `${ticket.id}-msg-0`,
+      senderRole: 'user',
+      senderId: ticket.userId,
+      senderName: ticket.userName || 'Investor',
+      text: ticket.message,
+      createdAt: ticket.createdAt,
+      seenByStaffAt: ticket.seenByStaffAt || (ticket.read || ticket.staffReply ? ticket.repliedAt || ticket.createdAt : undefined),
+    });
+  }
+  if (ticket.staffReply) {
+    synthesized.push({
+      id: `${ticket.id}-reply-0`,
+      senderRole: 'staff',
+      senderId: ticket.assignedStaffId || 'STAFF-PORTAL',
+      senderName: ticket.assignedStaffName || 'Farm Staff',
+      text: ticket.staffReply,
+      createdAt: ticket.repliedAt || ticket.createdAt,
+    });
+  }
+  return synthesized;
+}
+
+/**
+ * Returns 'seen' when a user's SOS message has been opened/viewed by Staff/Admin,
+ * otherwise 'sent'.
+ */
+export function getUserMessageDeliveryStatus(
+  ticket: SupportTicket,
+  msg: SupportTicketMessage
+): 'sent' | 'seen' {
+  if (msg.senderRole !== 'user') return 'seen';
+  if (
+    msg.seenByStaffAt ||
+    ticket.seenByStaff === true ||
+    Boolean(ticket.seenByStaffAt) ||
+    ticket.read === true ||
+    Boolean(ticket.assignedStaffId) ||
+    ticket.status === 'resolved'
+  ) {
+    return 'seen';
+  }
+  return 'sent';
+}
+
+export interface StaffTicketAccessEvaluation {
+  canOpen: boolean;
+  canReply: boolean;
+  canMarkSolved: boolean;
+  isOwnedByMe: boolean;
+  isLockedToOther: boolean;
+  isUnassigned: boolean;
+  isSolved: boolean;
+  lockedByLabelEn?: string;
+  lockedByLabelUr?: string;
+  lockReasonEn?: string;
+  lockReasonUr?: string;
+}
+
+/**
+ * Enforces Immediate Lock-on-Open Staff Ownership:
+ * - Unassigned open ticket: any active staff member can click "Open", which IMMEDIATELY locks
+ *   the ticket to that staff member's ID/name and moves it under "My Locked".
+ * - Locked ticket: ONLY the locking staff member can open the isolated chat, mark seen,
+ *   send replies, and click "Mark as Solved" (+Rs. 25 once).
+ * - Other staff members see "Locked by [Staff Name]" and are STRICTLY blocked from opening,
+ *   replying to, or taking over the ticket.
+ * - Admin retains full oversight to unlock or reassign any non-resolved ticket if needed.
+ */
+export function evaluateStaffTicketAccess(
+  ticket: SupportTicket,
+  actor: Pick<UserAccount, 'id' | 'role'>
+): StaffTicketAccessEvaluation {
+  const isSolved = ticket.status === 'resolved';
+  const assignedId = (ticket.assignedStaffId || '').trim();
+  const ownerName = (ticket.assignedStaffName || ticket.assignedStaffEmail || 'another staff member').trim();
+  const isUnassigned = !assignedId;
+  const isOwnedByMe = Boolean(assignedId && assignedId === actor.id);
+  const isLockedToOther = Boolean(assignedId && assignedId !== actor.id && actor.role === 'staff');
+
+  if (isLockedToOther) {
+    return {
+      canOpen: false,
+      canReply: false,
+      canMarkSolved: false,
+      isOwnedByMe: false,
+      isLockedToOther: true,
+      isUnassigned: false,
+      isSolved,
+      lockedByLabelEn: `Locked by ${ownerName}`,
+      lockedByLabelUr: `${ownerName} کے پاس لاک ہے`,
+      lockReasonEn: `Locked by ${ownerName}. Other staff members cannot open or reply to this ticket.`,
+      lockReasonUr: `یہ ٹکٹ ${ownerName} کے پاس لاک ہے۔ دیگر اسٹاف اسے کھول یا جواب نہیں دے سکتے۔`,
+    };
+  }
+
+  if (isSolved) {
+    return {
+      canOpen: true,
+      canReply: false,
+      canMarkSolved: false,
+      isOwnedByMe,
+      isLockedToOther: false,
+      isUnassigned,
+      isSolved: true,
+      lockedByLabelEn: assignedId ? `Solved by ${ticket.solvedByStaffName || ownerName}` : undefined,
+      lockedByLabelUr: assignedId ? `${ticket.solvedByStaffName || ownerName} نے حل کیا` : undefined,
+      lockReasonEn: 'This SOS conversation has already been marked as Solved.',
+      lockReasonUr: 'یہ SOS مسئلہ پہلے ہی حل شدہ (Solved) قرار دیا جا چکا ہے۔',
+    };
+  }
+
+  // Unassigned ticket: active staff can click "Open" to claim & lock it immediately
+  if (isUnassigned) {
+    return {
+      canOpen: true,
+      canReply: true,
+      canMarkSolved: false,
+      isOwnedByMe: false,
+      isLockedToOther: false,
+      isUnassigned: true,
+      isSolved: false,
+    };
+  }
+
+  // Assigned/Locked to this staff member (or Admin supervising)
+  return {
+    canOpen: true,
+    canReply: true,
+    canMarkSolved: isOwnedByMe,
+    isOwnedByMe,
+    isLockedToOther: false,
+    isUnassigned: false,
+    isSolved: false,
+    lockedByLabelEn: isOwnedByMe ? 'Locked to You' : `Locked by ${ownerName}`,
+    lockedByLabelUr: isOwnedByMe ? 'آپ کے نام لاک' : `${ownerName} کے پاس لاک ہے`,
+  };
+}
+
+/**
+ * Evaluates Admin-only Unlock or Reassign action so no locked SOS ticket ever gets stuck permanently.
+ */
+export function evaluateAdminTicketUnlockOrReassign(
+  ticket: SupportTicket,
+  adminActor: Pick<UserAccount, 'id' | 'role'>,
+  targetStaff?: Pick<UserAccount, 'id' | 'role' | 'staffActive' | 'status' | 'fullName' | 'email'> | null
+): {
+  allowed: boolean;
+  mode: 'unlock' | 'reassign';
+  errorEn?: string;
+  errorUr?: string;
+} {
+  const mode: 'unlock' | 'reassign' = targetStaff ? 'reassign' : 'unlock';
+
+  if (!adminActor || adminActor.role !== 'admin') {
+    return {
+      allowed: false,
+      mode,
+      errorEn: 'Only the Farm Admin can unlock or reassign a locked SOS ticket.',
+      errorUr: 'صرف فارم ایڈمن ہی لاک شدہ SOS ٹکٹ کو ان لاک یا دوسرے اسٹاف کو منتقل کر سکتا ہے۔',
+    };
+  }
+
+  if (ticket.status === 'resolved') {
+    return {
+      allowed: false,
+      mode,
+      errorEn: 'Solved SOS tickets cannot be unlocked or reassigned.',
+      errorUr: 'حل شدہ (Solved) SOS ٹکٹ کو ان لاک یا منتقل نہیں کیا جا سکتا۔',
+    };
+  }
+
+  if (mode === 'unlock') {
+    if (!ticket.assignedStaffId) {
+      return {
+        allowed: false,
+        mode,
+        errorEn: 'This SOS ticket is already unassigned.',
+        errorUr: 'یہ SOS ٹکٹ پہلے ہی ان لاک (Unassigned) ہے۔',
+      };
+    }
+    return { allowed: true, mode };
+  }
+
+  if (!targetStaff || targetStaff.role !== 'staff' || !isStaffAccountActive(targetStaff)) {
+    return {
+      allowed: false,
+      mode,
+      errorEn: 'Please select an active staff member to reassign this ticket.',
+      errorUr: 'براہ کرم اس ٹکٹ کو منتقل کرنے کے لیے ایک فعال اسٹاف ممبر منتخب کریں۔',
+    };
+  }
+
+  return { allowed: true, mode };
+}
+
+/**
+ * Evaluates strict single-credit eligibility for the Rs. 25 SOS Solved Bonus:
+ * - Credited ONLY to the assigned locking staff member
+ * - Credited ONLY once (blocked forever once sosBonusPaid === true or status === 'resolved')
+ */
+export function evaluateSosSolvedBonusEligibility(
+  ticket: SupportTicket,
+  staffUserId: string
+): {
+  eligible: boolean;
+  bonusPkr: number;
+  errorEn?: string;
+  errorUr?: string;
+} {
+  const assignedId = (ticket.assignedStaffId || '').trim();
+
+  if (!assignedId) {
+    return {
+      eligible: false,
+      bonusPkr: 0,
+      errorEn: 'Open and lock this SOS ticket first before marking it as Solved.',
+      errorUr: 'مسئلہ حل شدہ قرار دینے سے پہلے اس ٹکٹ کو کھول کر اپنے نام لاک کریں۔',
+    };
+  }
+
+  if (assignedId !== staffUserId) {
+    return {
+      eligible: false,
+      bonusPkr: 0,
+      errorEn: `Only the assigned staff member (${ticket.assignedStaffName || assignedId}) can mark this ticket as Solved.`,
+      errorUr: `صرف متعلقہ اسٹاف ممبر (${ticket.assignedStaffName || assignedId}) ہی اس ٹکٹ کو حل شدہ قرار دے سکتا ہے۔`,
+    };
+  }
+
+  if (ticket.sosBonusPaid === true || ticket.status === 'resolved') {
+    return {
+      eligible: false,
+      bonusPkr: 0,
+      errorEn: 'This ticket is already Solved and the Rs. 25 SOS bonus has already been credited once.',
+      errorUr: 'یہ ٹکٹ پہلے ہی حل شدہ ہے اور 25 روپے SOS بونس ایک بار دیا جا چکا ہے۔',
+    };
+  }
+
+  return {
+    eligible: true,
+    bonusPkr: STAFF_SOS_SOLVED_BONUS_PKR,
+  };
+}
+

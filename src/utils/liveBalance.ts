@@ -54,6 +54,17 @@ export const FORBIDDEN_SESSION_FINANCIAL_FIELDS = [
   'capitalLossAdjustmentsPkr',
   'claimedMilestoneTargets',
   'milestoneBonusesEarned',
+  'staffInviteWalletBalance',
+  'staffSosWalletBalance',
+  'staffSolvedTicketsCount',
+  'agencyStatus',
+  'agencyWalletBalance',
+  'agencyActivatedAt',
+  'agencyCycleStartedAt',
+  'agencyCycleEndsAt',
+  'agencyCycleQualifyingPurchasesCount',
+  'agencyExpiredAt',
+  'agencyPendingRequestId',
   'password',
 ] as const;
 
@@ -177,14 +188,14 @@ export function hydrateSessionUserFromStorage(raw: unknown): UserAccount | null 
 
 /**
  * Determines the initial wallet sync status when the app boots.
- * - Restored investor sessions MUST start in `'syncing'` until live Firestore confirms balance.
- * - Admin/Staff portals or unauthenticated visitors do not need investor wallet sync.
+ * - Restored investor & staff sessions MUST start in `'syncing'` until live Firestore confirms balances.
+ * - Admin portal or unauthenticated visitors do not need personal wallet sync.
  */
 export function resolveInitialWalletSyncStatus(
   restoredUser: UserAccount | null
 ): WalletSyncStatus {
   if (!restoredUser) return 'synced';
-  if (restoredUser.role === 'admin' || restoredUser.role === 'staff') return 'synced';
+  if (restoredUser.role === 'admin') return 'synced';
   return 'syncing';
 }
 

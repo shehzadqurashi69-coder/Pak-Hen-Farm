@@ -16,6 +16,7 @@ import {
   CapitalExitRequest,
   DailyFarmRecord,
   AdminNotification,
+  AgencyRequest,
 } from '../types/farm';
 import {
   apiGetAdminOrders,
@@ -64,12 +65,17 @@ import {
   apiSubscribeAdminCapitalExits,
   apiMarkAdminAlertRead,
   apiMarkAllAdminAlertsRead,
+  apiGetStaffMembers,
+  apiGetAdminAgencyRequests,
+  apiAdminUnlockOrReassignTicket,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { AppConfigVersionDoc } from '../utils/smartConfigCache';
 import { AdminDailyFarmRecordPanel } from './AdminDailyFarmRecordPanel';
 import { AdminTransparencyLedger } from './AdminTransparencyLedger';
 import { AdminCapitalExitNoticesPanel } from './AdminCapitalExitNoticesPanel';
+import { AdminManageStaffPanel } from './AdminManageStaffPanel';
+import { AdminAgencyRequestsPanel } from './AdminAgencyRequestsPanel';
 import {
   mergeAndHydrateAdminNotifications,
   summarizeCapitalExitNotices,
@@ -144,10 +150,12 @@ import {
   RotateCcw,
   Loader2,
   Scale,
+  Lock,
   Unlock,
   ClipboardList,
   Bell,
   CalendarClock,
+  Crown,
 } from 'lucide-react';
 
 interface AdminPortalProps {
@@ -168,6 +176,8 @@ type AdminTabId =
   | 'sheds'
   | 'daily_farm_entry'
   | 'transparency_ledger'
+  | 'manage_staff'
+  | 'agency_requests'
   | 'users'
   | 'stats';
 
@@ -186,6 +196,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
     lastUpdated: new Date().toISOString(),
   });
   const [usersList, setUsersList] = useState<UserAccount[]>([]);
+  const [staffMembers, setStaffMembers] = useState<UserAccount[]>([]);
+  const [agencyRequests, setAgencyRequests] = useState<AgencyRequest[]>([]);
   const [loading, setLoading] = useState(false);
   const [isRefreshingTab, setIsRefreshingTab] = useState(false);
   const [tabError, setTabError] = useState<string | null>(null);
@@ -260,6 +272,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const [ticketReplyText, setTicketReplyText] = useState('');
   const [isReplyingTicket, setIsReplyingTicket] = useState(false);
   const [ticketSuccessMsg, setTicketSuccessMsg] = useState<string | null>(null);
+  const [ticketLockActionId, setTicketLockActionId] = useState<string | null>(null);
+  const [reassignStaffMap, setReassignStaffMap] = useState<Record<string, string>>({});
 
   // Search filter for Orders (Search by TxID / Name)
   const [orderTxidSearch, setOrderTxidSearch] = useState('');
@@ -408,8 +422,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             break;
           }
           case 'sos_inbox': {
-            const liveTickets = await apiGetAdminTickets(100, forceRefresh);
+            const [liveTickets, liveStaff] = await Promise.all([
+              apiGetAdminTickets(100, forceRefresh),
+              apiGetStaffMembers(100, forceRefresh),
+            ]);
             setTickets(liveTickets);
+            setStaffMembers(liveStaff);
             break;
           }
           case 'medical': {
@@ -464,6 +482,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             setDailyFarmRecords(liveDailyRecords);
             setWithdrawals(liveWithdrawals);
             setOrders(liveOrders);
+            break;
+          }
+          case 'manage_staff': {
+            const liveStaff = await apiGetStaffMembers(100, forceRefresh);
+            setStaffMembers(liveStaff);
+            break;
+          }
+          case 'agency_requests': {
+            const liveAgencyReqs = await apiGetAdminAgencyRequests(120, forceRefresh);
+            setAgencyRequests(liveAgencyReqs);
             break;
           }
           case 'users': {
@@ -1165,6 +1193,69 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       setTabError(getFriendlyErrorMessage(err, lang));
     } finally {
       setIsReplyingTicket(false);
+    }
+  };
+
+  // Admin SOS Lock Controls: Unlock back to unassigned or Reassign to another active staff
+  const handleAdminUnlockTicket = async (tkt: SupportTicket) => {
+    if (ticketLockActionId) return;
+    setTabError(null);
+    try {
+      setTicketLockActionId(tkt.id);
+      const updated = await apiAdminUnlockOrReassignTicket(adminUser, tkt.id);
+      setTickets((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setTicketSuccessMsg(
+        isUr
+          ? `ٹکٹ ${tkt.id} کا لاک کھول دیا گیا ہے — اب یہ دوبارہ تمام فعال اسٹاف کے لیے دستیاب ہے۔`
+          : `Ticket ${tkt.id} unlocked and returned to the unassigned SOS queue.`
+      );
+      setTimeout(() => setTicketSuccessMsg(null), 4500);
+    } catch (err: any) {
+      setTabError(getFriendlyErrorMessage(err, lang));
+    } finally {
+      setTicketLockActionId(null);
+    }
+  };
+
+  const handleAdminReassignTicket = async (tkt: SupportTicket) => {
+    if (ticketLockActionId) return;
+    const chosenStaffId = reassignStaffMap[tkt.id];
+    const targetStaff = staffMembers.find(
+      (s) =>
+        s.id === chosenStaffId &&
+        s.staffActive !== false &&
+        s.status !== 'banned' &&
+        s.status !== 'suspended'
+    );
+    if (!targetStaff) {
+      setTabError(
+        isUr
+          ? 'براہ کرم ری-اسائن کرنے کے لیے پہلے ایک فعال اسٹاف ممبر منتخب کریں۔'
+          : 'Please select an active staff member to reassign this ticket to.'
+      );
+      return;
+    }
+
+    setTabError(null);
+    try {
+      setTicketLockActionId(tkt.id);
+      const updated = await apiAdminUnlockOrReassignTicket(adminUser, tkt.id, targetStaff);
+      setTickets((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setReassignStaffMap((prev) => {
+        const next = { ...prev };
+        delete next[tkt.id];
+        return next;
+      });
+      setTicketSuccessMsg(
+        isUr
+          ? `ٹکٹ ${tkt.id} کامیابی سے ${targetStaff.fullName} کو ری-اسائن کر دیا گیا۔`
+          : `Ticket ${tkt.id} reassigned and locked to ${targetStaff.fullName}.`
+      );
+      setTimeout(() => setTicketSuccessMsg(null), 4500);
+    } catch (err: any) {
+      setTabError(getFriendlyErrorMessage(err, lang));
+    } finally {
+      setTicketLockActionId(null);
     }
   };
 
@@ -2120,6 +2211,45 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
+          onClick={() => setActiveTab('manage_staff')}
+          className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'manage_staff'
+              ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+              : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
+          }`}
+        >
+          <span className="flex items-center justify-center gap-1">
+            <UserCheck className="h-3.5 w-3.5" />
+            <span>{isUr ? 'اسٹاف مینجمنٹ' : 'Manage Staff'}</span>
+            {staffMembers.length > 0 && (
+              <span className="rounded-full bg-[#051a10]/60 px-1 text-[10px]">
+                {staffMembers.length}
+              </span>
+            )}
+          </span>
+        </button>
+
+        <button
+          data-testid="admin-tab-agency-requests"
+          onClick={() => setActiveTab('agency_requests')}
+          className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'agency_requests'
+              ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+              : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
+          }`}
+        >
+          <span className="flex items-center justify-center gap-1">
+            <Crown className="h-3.5 w-3.5" />
+            <span>{isUr ? 'ایجنسی درخواستیں' : 'Agency Requests'}</span>
+            {agencyRequests.filter((r) => r.status === 'pending').length > 0 && (
+              <span className="rounded-full bg-amber-400 px-1.5 text-[10px] font-black text-[#051a10]">
+                {agencyRequests.filter((r) => r.status === 'pending').length}
+              </span>
+            )}
+          </span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('users')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'users'
@@ -2144,6 +2274,37 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           <span>{strings.adminNavStats}</span>
         </button>
       </div>
+
+      {/* TAB: MANAGE STAFF (ADMIN REGISTRATION + TWO WALLETS OVERVIEW) */}
+      {activeTab === 'manage_staff' && (
+        <AdminManageStaffPanel
+          adminUser={adminUser}
+          staffMembers={staffMembers}
+          lang={lang}
+          isRefreshing={isRefreshingTab}
+          onRefresh={() => loadTabData('manage_staff', true)}
+          onStaffCreated={(created) => {
+            setStaffMembers((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+          }}
+          onStaffUpdated={(updated) => {
+            setStaffMembers((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+          }}
+        />
+      )}
+
+      {/* TAB: AGENCY REQUESTS (RS. 5,000 JOIN AGENCY APPROVALS) */}
+      {activeTab === 'agency_requests' && (
+        <AdminAgencyRequestsPanel
+          adminUser={adminUser}
+          requests={agencyRequests}
+          lang={lang}
+          isRefreshing={isRefreshingTab}
+          onRefresh={() => loadTabData('agency_requests', true)}
+          onRequestUpdated={(updated) => {
+            setAgencyRequests((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          }}
+        />
+      )}
 
       {/* TAB: DEDICATED CAPITAL EXIT NOTICES QUEUE */}
       {activeTab === 'capital_exits' && (
@@ -4000,7 +4161,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           ) : (
             <div className="space-y-3">
               {filteredTickets.map((tkt) => {
-                const isUnread = !tkt.read && tkt.status === 'open';
+                const isUnread = !tkt.read && tkt.status !== 'resolved';
 
                 return (
                   <div
@@ -4008,7 +4169,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                     className={`rounded-3xl border p-5 shadow-xl space-y-3 transition-all ${
                       isUnread
                         ? 'border-[#d4af37] bg-gradient-to-br from-[#0e3522] via-[#0a2618] to-[#051a10] shadow-[#d4af37]/15 ring-1 ring-[#d4af37]/40'
-                        : tkt.status === 'open'
+                        : tkt.status !== 'resolved'
                         ? 'border-[#d4af37]/40 bg-[#0a2618]/90'
                         : 'border-stone-800 bg-stone-900/40 opacity-75'
                     }`}
@@ -4036,11 +4197,38 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                             className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
                               tkt.status === 'open'
                                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                : tkt.status === 'in_progress'
+                                ? 'bg-sky-500/20 text-sky-200 border border-sky-400/45'
                                 : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                             }`}
                           >
-                            {tkt.status === 'open' ? (isUr ? 'کھلا ٹکٹ' : 'Open Ticket') : (isUr ? 'حل شدہ' : 'Resolved')}
+                            {tkt.status === 'open'
+                              ? isUr
+                                ? 'کھلا ٹکٹ'
+                                : 'Open Ticket'
+                              : tkt.status === 'in_progress'
+                              ? isUr
+                                ? 'زیر کارروائی'
+                                : 'In Progress'
+                              : isUr
+                              ? 'حل شدہ'
+                              : 'Resolved'}
                           </span>
+
+                          {/* Staff Lock Badge */}
+                          {tkt.assignedStaffId && tkt.status !== 'resolved' && (
+                            <span
+                              data-testid={`admin-sos-locked-badge-${tkt.id}`}
+                              className="inline-flex items-center gap-1 rounded-full border border-[#d4af37]/50 bg-[#d4af37]/15 px-2.5 py-0.5 text-[10px] font-black text-[#f3df88]"
+                            >
+                              <Lock className="h-3 w-3 text-[#d4af37]" />
+                              <span>
+                                {isUr
+                                  ? `${tkt.assignedStaffName || 'اسٹاف'} کے پاس لاک ہے`
+                                  : `Locked by ${tkt.assignedStaffName || 'Staff'}`}
+                              </span>
+                            </span>
+                          )}
                         </div>
 
                         <p className="text-xs text-[#f4efe6]/60">
@@ -4064,6 +4252,89 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                           Admin / Staff Resolution ({tkt.repliedAt ? new Date(tkt.repliedAt).toLocaleString() : ''}):
                         </span>
                         <p className="leading-relaxed">{tkt.staffReply}</p>
+                      </div>
+                    )}
+
+                    {/* Admin Lock Control Bar: Unlock or Reassign locked SOS tickets */}
+                    {tkt.status !== 'resolved' && tkt.assignedStaffId && (
+                      <div
+                        data-testid={`admin-sos-lock-controls-${tkt.id}`}
+                        className="rounded-2xl border border-[#d4af37]/30 bg-[#051a10]/80 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      >
+                        <div className="flex items-center gap-2 text-xs text-[#f3df88]">
+                          <Lock className="h-3.5 w-3.5 text-[#d4af37] shrink-0" />
+                          <span>
+                            {isUr
+                              ? `موجودہ اسٹاف لاک: ${tkt.assignedStaffName || 'اسٹاف'}`
+                              : `Staff Lock: ${tkt.assignedStaffName || 'Staff'}`}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid={`admin-sos-unlock-btn-${tkt.id}`}
+                            onClick={() => handleAdminUnlockTicket(tkt)}
+                            disabled={ticketLockActionId === tkt.id}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-950/55 px-3 py-1.5 text-[11px] font-black text-amber-200 hover:bg-amber-900/60 active:scale-95 transition-all cursor-pointer disabled:opacity-50"
+                          >
+                            {ticketLockActionId === tkt.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Unlock className="h-3.5 w-3.5" />
+                            )}
+                            <span>{isUr ? 'لاک کھولیں (Unlock)' : 'Unlock Ticket'}</span>
+                          </button>
+
+                          {staffMembers.filter(
+                            (s) =>
+                              s.staffActive !== false &&
+                              s.status !== 'banned' &&
+                              s.status !== 'suspended' &&
+                              s.id !== tkt.assignedStaffId
+                          ).length > 0 && (
+                            <div className="flex items-center gap-1.5">
+                              <select
+                                value={reassignStaffMap[tkt.id] || ''}
+                                onChange={(e) =>
+                                  setReassignStaffMap((prev) => ({
+                                    ...prev,
+                                    [tkt.id]: e.target.value,
+                                  }))
+                                }
+                                aria-label="Reassign to staff"
+                                className="rounded-xl border border-[#d4af37]/35 bg-[#0a2618] px-2.5 py-1.5 text-[11px] font-semibold text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
+                              >
+                                <option value="">
+                                  {isUr ? 'اسٹاف منتخب کریں...' : 'Select staff...'}
+                                </option>
+                                {staffMembers
+                                  .filter(
+                                    (s) =>
+                                      s.staffActive !== false &&
+                                      s.status !== 'banned' &&
+                                      s.status !== 'suspended' &&
+                                      s.id !== tkt.assignedStaffId
+                                  )
+                                  .map((st) => (
+                                    <option key={st.id} value={st.id}>
+                                      {st.fullName} ({st.email})
+                                    </option>
+                                  ))}
+                              </select>
+                              <button
+                                type="button"
+                                data-testid={`admin-sos-reassign-btn-${tkt.id}`}
+                                onClick={() => handleAdminReassignTicket(tkt)}
+                                disabled={!reassignStaffMap[tkt.id] || ticketLockActionId === tkt.id}
+                                className="inline-flex items-center gap-1 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#f3df88] px-3 py-1.5 text-[11px] font-black text-[#051a10] hover:brightness-110 active:scale-95 transition-all cursor-pointer disabled:opacity-45"
+                              >
+                                <UserCheck className="h-3.5 w-3.5" />
+                                <span>{isUr ? 'ری-اسائن' : 'Reassign'}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     )}
 
@@ -4093,7 +4364,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                         )}
                       </div>
 
-                      {tkt.status === 'open' && (
+                      {tkt.status !== 'resolved' && (
                         <button
                           type="button"
                           onClick={() => {

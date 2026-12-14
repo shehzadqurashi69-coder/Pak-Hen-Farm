@@ -58,6 +58,7 @@ import { WalletView } from './components/WalletView';
 import { ProfitView } from './components/ProfitView';
 import { AdminPortal } from './components/AdminPortal';
 import { StaffPortal } from './components/StaffPortal';
+import { AgencyView } from './components/AgencyView';
 import { AlertTriangle, X } from 'lucide-react';
 
 export default function App() {
@@ -185,8 +186,8 @@ export default function App() {
         // Non-fatal: localStorage/bundled defaults already loaded
       });
 
-    // Admin & Staff load their own data lazily per tab — skip all App-level investor reads!
-    if (currentUser.role === 'admin' || currentUser.role === 'staff') {
+    // Admin loads data lazily per tab — skip all App-level investor/staff wallet reads!
+    if (currentUser.role === 'admin') {
       setWalletSyncStatus('synced');
       setWalletSyncError(null);
       return () => {
@@ -194,8 +195,7 @@ export default function App() {
       };
     }
 
-    // 2. Live authoritative user balance fetch (runs independently — never waits for collections/stats,
-    //    never displays stale localStorage balance on slow or unstable networks)
+    // 2. Live authoritative user/staff balance fetch (runs independently — never displays stale localStorage balance)
     const isJustSignedIn = freshLoginUserIdRef.current === currentUser.id;
     freshLoginUserIdRef.current = null;
     if (!isJustSignedIn) {
@@ -229,6 +229,13 @@ export default function App() {
         }
         reportDbError(err);
       });
+
+    // Staff portal skips investor-only stats, collections, and user alerts reads
+    if (currentUser.role === 'staff') {
+      return () => {
+        cancelled = true;
+      };
+    }
 
     // 3. Secondary dashboard reads run in parallel without delaying live wallet balance display
     Promise.allSettled([
@@ -488,7 +495,19 @@ export default function App() {
         {currentUser.role === 'admin' ? (
           <AdminPortal adminUser={currentUser} farmProfile={farmProfile} lang={lang} />
         ) : currentUser.role === 'staff' ? (
-          <StaffPortal staffUser={currentUser} lang={lang} />
+          <StaffPortal
+            staffUser={currentUser}
+            lang={lang}
+            walletSyncStatus={walletSyncStatus}
+            isRefreshingBalance={isRefreshingBalance}
+            walletSyncError={walletSyncError}
+            onRefreshBalance={handleRefreshBalance}
+            onUserUpdated={(updatedUser) => {
+              setCurrentUserState(updatedUser);
+              setCurrentUser(updatedUser);
+              setWalletSyncStatus('synced');
+            }}
+          />
         ) : (
           <>
             {activeScreen === 'dashboard' && (
@@ -604,9 +623,30 @@ export default function App() {
               <InviteView
                 user={currentUser}
                 lang={lang}
+                walletSyncStatus={walletSyncStatus}
+                isRefreshingBalance={isRefreshingBalance}
+                onRefreshBalance={handleRefreshBalance}
+                onNavigateToAgency={() => setActiveScreen('agency')}
                 onUserUpdated={(updatedUser) => {
                   setCurrentUserState(updatedUser);
                   setCurrentUser(updatedUser);
+                  setWalletSyncStatus('synced');
+                }}
+              />
+            )}
+
+            {activeScreen === 'agency' && (
+              <AgencyView
+                user={currentUser}
+                lang={lang}
+                walletSyncStatus={walletSyncStatus}
+                isRefreshingBalance={isRefreshingBalance}
+                walletSyncError={walletSyncError}
+                onRefreshBalance={handleRefreshBalance}
+                onUserUpdated={(updatedUser) => {
+                  setCurrentUserState(updatedUser);
+                  setCurrentUser(updatedUser);
+                  setWalletSyncStatus('synced');
                 }}
               />
             )}

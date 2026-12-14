@@ -1,230 +1,1225 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { UserAccount, SupportTicket } from '../types/farm';
-import { OFFICIAL_INFO } from '../utils/farmRules';
-import { apiGetAdminTickets, apiReplyTicket, getFriendlyErrorMessage } from '../services/api';
-import { t } from '../utils/translations';
-import { Headphones, CheckCircle2, Send, Clock, User, Phone, Mail, RefreshCw, AlertCircle } from 'lucide-react';
+import {
+  apiGetAdminTickets,
+  apiMarkTicketSeenByStaff,
+  apiStaffOpenAndLockTicket,
+  apiStaffReplyTicket,
+  apiStaffMarkTicketSolved,
+  apiGetMyReferrals,
+  getFriendlyErrorMessage,
+} from '../services/api';
+import {
+  WalletSyncStatus,
+  formatWalletBalanceDisplay,
+} from '../utils/liveBalance';
+import {
+  STAFF_INVITE_COMMISSION_RATE_PCT,
+  STAFF_SOS_SOLVED_BONUS_PKR,
+  normalizeTicketMessages,
+  evaluateStaffTicketAccess,
+  evaluateSosSolvedBonusEligibility,
+  calculateStaffInviteCommission,
+} from '../utils/staffRules';
+import {
+  Wallet,
+  Gift,
+  LifeBuoy,
+  MessageSquare,
+  Send,
+  CheckCircle2,
+  CheckCheck,
+  Lock,
+  ShieldCheck,
+  RefreshCw,
+  Copy,
+  Check,
+  Share2,
+  Users,
+  Sparkles,
+  AlertCircle,
+  Loader2,
+  Phone,
+  Mail,
+  Award,
+  ArrowLeft,
+  FolderOpen,
+} from 'lucide-react';
 
 interface StaffPortalProps {
   staffUser: UserAccount;
   lang: 'en' | 'ur';
+  walletSyncStatus?: WalletSyncStatus;
+  isRefreshingBalance?: boolean;
+  walletSyncError?: string | null;
+  onRefreshBalance?: () => void;
+  onUserUpdated?: (updatedUser: UserAccount) => void;
 }
 
-export const StaffPortal: React.FC<StaffPortalProps> = ({ staffUser, lang }) => {
-  const strings = t[lang];
+type StaffTabId = 'sos' | 'invite';
+type SosFilterId = 'all' | 'unassigned' | 'mine' | 'solved';
+
+export const StaffPortal: React.FC<StaffPortalProps> = ({
+  staffUser,
+  lang,
+  walletSyncStatus = 'synced',
+  isRefreshingBalance = false,
+  walletSyncError = null,
+  onRefreshBalance,
+  onUserUpdated,
+}) => {
   const isUr = lang === 'ur';
 
-  const [tickets, setTickets] = useState<SupportTicket[]>([]);
-  const [replyTextMap, setReplyTextMap] = useState<Record<string, string>>({});
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [activeTab, setActiveTab] = useState<StaffTabId>('sos');
+  const [sosFilter, setSosFilter] = useState<SosFilterId>('all');
 
-  const fetchTickets = async (forceRefresh: boolean = false) => {
-    if (forceRefresh && isRefreshing) return;
-    if (forceRefresh) setIsRefreshing(true);
-    setFeedback(null);
-    try {
-      const list = await apiGetAdminTickets(100, forceRefresh);
-      setTickets(list);
-    } catch (e: any) {
-      setFeedback({ type: 'error', text: getFriendlyErrorMessage(e, lang) });
-    } finally {
-      if (forceRefresh) setIsRefreshing(false);
-    }
-  };
+  // SOS Messenger Queue state
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [loadingTickets, setLoadingTickets] = useState(false);
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
+  const [openingTicketId, setOpeningTicketId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [isSendingReply, setIsSendingReply] = useState(false);
+  const [isMarkingSolved, setIsMarkingSolved] = useState(false);
+  const [feedbackBanner, setFeedbackBanner] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const seenInFlightRef = useRef<Set<string>>(new Set());
+
+  // Invite & Earn state
+  const [referrals, setReferrals] = useState<UserAccount[]>([]);
+  const [loadingReferrals, setLoadingReferrals] = useState(false);
+  const [referralsLoaded, setReferralsLoaded] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const staffRatePct = Number(staffUser.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT);
+  const inviteWalletBalance = Number(staffUser.staffInviteWalletBalance ?? 0);
+  const sosWalletBalance = Number(staffUser.staffSosWalletBalance ?? 0);
+  const solvedCount = Number(staffUser.staffSolvedTicketsCount ?? 0);
+
+  const inviteWalletDisplay = formatWalletBalanceDisplay({
+    balance: inviteWalletBalance,
+    syncStatus: walletSyncStatus,
+    lang,
+  });
+  const sosWalletDisplay = formatWalletBalanceDisplay({
+    balance: sosWalletBalance,
+    syncStatus: walletSyncStatus,
+    lang,
+  });
+
+  const loadTickets = useCallback(
+    async (forceRefresh: boolean = false) => {
+      setLoadingTickets(true);
+      try {
+        const list = await apiGetAdminTickets(120, forceRefresh);
+        const sorted = [...list].sort(
+          (a, b) =>
+            new Date(b.lastActivityAt || b.createdAt || 0).getTime() -
+            new Date(a.lastActivityAt || a.createdAt || 0).getTime()
+        );
+        setTickets(sorted);
+        // Never auto-open an unassigned or locked-to-other ticket on load.
+        // Keep the current isolated chat open ONLY if this staff still owns it (or it is an openable solved chat).
+        setSelectedTicketId((prev) => {
+          if (!prev) return null;
+          const found = sorted.find((t) => t.id === prev);
+          if (!found) return null;
+          const acc = evaluateStaffTicketAccess(found, staffUser);
+          if (!acc.canOpen || (acc.isUnassigned && !acc.isSolved)) return null;
+          return prev;
+        });
+      } catch (err: any) {
+        setFeedbackBanner({
+          type: 'error',
+          text: getFriendlyErrorMessage(err, lang),
+        });
+      } finally {
+        setLoadingTickets(false);
+      }
+    },
+    [lang, staffUser]
+  );
+
+  const loadReferrals = useCallback(
+    async (forceRefresh: boolean = false) => {
+      if (!staffUser.referralCode) return;
+      setLoadingReferrals(true);
+      try {
+        const list = await apiGetMyReferrals(staffUser.referralCode, forceRefresh);
+        setReferrals(list);
+        setReferralsLoaded(true);
+      } catch (err: any) {
+        setFeedbackBanner({
+          type: 'error',
+          text: getFriendlyErrorMessage(err, lang),
+        });
+      } finally {
+        setLoadingReferrals(false);
+      }
+    },
+    [staffUser.referralCode, lang]
+  );
 
   useEffect(() => {
-    fetchTickets(false);
-  }, [staffUser.id]);
+    loadTickets(false);
+  }, [loadTickets]);
 
-  const handleReply = async (ticketId: string) => {
-    const text = replyTextMap[ticketId]?.trim();
-    if (!text) return;
-    setFeedback(null);
+  useEffect(() => {
+    if (activeTab === 'invite' && !referralsLoaded) {
+      loadReferrals(false);
+    }
+  }, [activeTab, referralsLoaded, loadReferrals]);
 
+  const selectedTicket = useMemo(
+    () => tickets.find((t) => t.id === selectedTicketId) || null,
+    [tickets, selectedTicketId]
+  );
+
+  // Auto-mark user messages as "Seen" ONLY when this staff owns the opened isolated chat
+  useEffect(() => {
+    if (!selectedTicket) return;
+    if (selectedTicket.assignedStaffId !== staffUser.id) return;
+    const msgs = normalizeTicketMessages(selectedTicket);
+    const hasUnseenUserMsg = msgs.some((m) => m.senderRole === 'user' && !m.seenByStaffAt);
+    if (!hasUnseenUserMsg && selectedTicket.seenByStaff) return;
+    if (seenInFlightRef.current.has(selectedTicket.id)) return;
+
+    seenInFlightRef.current.add(selectedTicket.id);
+    apiMarkTicketSeenByStaff(staffUser, selectedTicket.id)
+      .then((updated) => {
+        if (updated) {
+          setTickets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+        }
+      })
+      .catch(() => {
+        // Non-blocking seen receipt
+      })
+      .finally(() => {
+        seenInFlightRef.current.delete(selectedTicket.id);
+      });
+  }, [selectedTicket?.id, selectedTicket?.assignedStaffId, selectedTicket?.seenByStaff, staffUser]);
+
+  // Explicit "Open" handler: immediately locks unassigned SOS tickets atomically to this staff,
+  // moves them under "My Locked", and opens the single isolated Messenger chat box.
+  const handleOpenTicket = async (ticket: SupportTicket) => {
+    if (openingTicketId) return;
+    setFeedbackBanner(null);
+
+    const access = evaluateStaffTicketAccess(ticket, staffUser);
+    if (access.isLockedToOther || !access.canOpen) {
+      setFeedbackBanner({
+        type: 'error',
+        text: isUr
+          ? access.lockReasonUr ||
+            `یہ SOS ٹکٹ ${ticket.assignedStaffName || 'دوسرے اسٹاف'} کے پاس لاک ہے — آپ اسے کھول یا جواب نہیں دے سکتے۔`
+          : access.lockReasonEn ||
+            `Locked by ${ticket.assignedStaffName || 'another staff member'} — you cannot open or reply to this ticket.`,
+      });
+      return;
+    }
+
+    // Already locked to me or openable solved ticket -> open isolated chat directly
+    if (access.isOwnedByMe || access.isSolved) {
+      setSelectedTicketId(ticket.id);
+      setReplyText('');
+      return;
+    }
+
+    // Unassigned ticket -> atomically lock on server right now!
     try {
-      await apiReplyTicket(staffUser, ticketId, text);
-      const repliedAt = new Date().toISOString();
-      setTickets((prev) =>
-        prev.map((tk) =>
-          tk.id === ticketId
-            ? { ...tk, status: 'resolved', staffReply: text, repliedAt }
-            : tk
-        )
-      );
-      setReplyTextMap((prev) => ({ ...prev, [ticketId]: '' }));
-      setFeedback({
+      setOpeningTicketId(ticket.id);
+      const locked = await apiStaffOpenAndLockTicket(staffUser, ticket.id);
+      setTickets((prev) => {
+        const exists = prev.some((t) => t.id === locked.id);
+        return exists ? prev.map((t) => (t.id === locked.id ? locked : t)) : [locked, ...prev];
+      });
+      setSosFilter('mine');
+      setSelectedTicketId(locked.id);
+      setReplyText('');
+      setFeedbackBanner({
         type: 'success',
-        text: isUr ? 'جواب کامیابی سے ارسال کر دیا گیا۔' : 'Reply sent successfully.',
+        text: isUr
+          ? 'یہ SOS ٹکٹ فوراً آپ کے نام لاک کر کے "میری لاک چیٹس" میں منتقل کر دیا گیا ہے۔ اب آپ جواب دے سکتے ہیں اور حل ہونے پر "Mark as Solved (+Rs. 25)" دبا سکتے ہیں۔'
+          : 'SOS ticket locked to you and moved to "My Locked". You can now reply and click "Mark as Solved (+Rs. 25)" once resolved.',
       });
     } catch (err: any) {
-      setFeedback({ type: 'error', text: getFriendlyErrorMessage(err, lang) });
+      setFeedbackBanner({
+        type: 'error',
+        text: getFriendlyErrorMessage(err, lang),
+      });
+      // Re-sync queue immediately so another staff member's lock badge appears
+      loadTickets(true);
+    } finally {
+      setOpeningTicketId(null);
     }
   };
 
-  const openCount = tickets.filter((t) => t.status === 'open').length;
+  const handleSendReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTicket || !replyText.trim() || isSendingReply) return;
+    setFeedbackBanner(null);
+
+    try {
+      setIsSendingReply(true);
+      const updated = await apiStaffReplyTicket(staffUser, selectedTicket.id, replyText.trim());
+      setTickets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      setReplyText('');
+      setFeedbackBanner({
+        type: 'success',
+        text: isUr ? 'پیغام صارف کو کامیابی سے بھیج دیا گیا۔' : 'Reply sent to user.',
+      });
+    } catch (err: any) {
+      setFeedbackBanner({
+        type: 'error',
+        text: getFriendlyErrorMessage(err, lang),
+      });
+      // Re-sync queue in case an Admin unlocked or reassigned this ticket
+      loadTickets(true);
+    } finally {
+      setIsSendingReply(false);
+    }
+  };
+
+  const handleMarkSolved = async () => {
+    if (!selectedTicket || isMarkingSolved) return;
+    setFeedbackBanner(null);
+
+    try {
+      setIsMarkingSolved(true);
+      const result = await apiStaffMarkTicketSolved(staffUser, selectedTicket.id);
+      setTickets((prev) => prev.map((t) => (t.id === result.ticket.id ? result.ticket : t)));
+      if (onUserUpdated && result.updatedStaffUser) {
+        onUserUpdated(result.updatedStaffUser);
+      }
+      setFeedbackBanner({
+        type: 'success',
+        text:
+          result.bonusCreditedPkr > 0
+            ? isUr
+              ? `مسئلہ حل (Solved) کر دیا گیا! Rs. ${result.bonusCreditedPkr} آپ کے SOS بونس والٹ میں جمع ہو گئے۔`
+              : `Marked as Solved! +Rs. ${result.bonusCreditedPkr} credited to your SOS Bonus Wallet.`
+            : isUr
+            ? 'یہ SOS چیٹ حل شدہ (Solved) ہے۔'
+            : 'SOS inquiry marked as Solved.',
+      });
+    } catch (err: any) {
+      setFeedbackBanner({
+        type: 'error',
+        text: getFriendlyErrorMessage(err, lang),
+      });
+    } finally {
+      setIsMarkingSolved(false);
+    }
+  };
+
+  // Filtered tickets for Staff SOS Queue
+  const filteredTickets = useMemo(() => {
+    return tickets.filter((t) => {
+      if (sosFilter === 'unassigned') return t.status !== 'resolved' && !t.assignedStaffId;
+      if (sosFilter === 'mine') return t.assignedStaffId === staffUser.id && t.status !== 'resolved';
+      if (sosFilter === 'solved') return t.status === 'resolved';
+      return true;
+    });
+  }, [tickets, sosFilter, staffUser.id]);
+
+  const unassignedCount = tickets.filter((t) => t.status !== 'resolved' && !t.assignedStaffId).length;
+  const myLockedOpenCount = tickets.filter(
+    (t) => t.assignedStaffId === staffUser.id && t.status !== 'resolved'
+  ).length;
+  const totalSolvedInQueue = tickets.filter((t) => t.status === 'resolved').length;
+
+  // Invite stats derived from referrals
+  const inviteMetrics = useMemo(() => {
+    let activeBuyers = 0;
+    let totalQualifyingSalesPkr = 0;
+    for (const refUser of referrals) {
+      const pkgs = Array.isArray(refUser.packages) ? refUser.packages : [];
+      const userSales = pkgs.reduce((s, p) => s + Number(p.purchasePrice || 0), 0);
+      if (userSales > 0 || Number(refUser.activeHens || 0) > 0) {
+        activeBuyers += 1;
+      }
+      totalQualifyingSalesPkr += userSales;
+    }
+    return {
+      totalInvited: referrals.length,
+      activeBuyers,
+      totalQualifyingSalesPkr,
+    };
+  }, [referrals]);
+
+  const referralCode = staffUser.referralCode || `STF-${staffUser.id.slice(-6).toUpperCase()}`;
+  const shareOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://pakhenfarm.app';
+  const referralLink = `${shareOrigin}/?ref=${encodeURIComponent(referralCode)}`;
+
+  const handleCopyCode = () => {
+    navigator.clipboard?.writeText(referralCode).catch(() => {});
+    setCopiedCode(true);
+    setTimeout(() => setCopiedCode(false), 2000);
+  };
+
+  const handleCopyLink = () => {
+    navigator.clipboard?.writeText(referralLink).catch(() => {});
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2000);
+  };
+
+  const handleWhatsAppShare = () => {
+    const msg = isUr
+      ? `پاک ہین فارم (Pak Hen Farm) میں شامل ہوں — 100٪ فزیکل پولٹری فارمنگ اور شرعی مضاربہ شراکت داری!\nمیرا اسٹاف انوائٹ کوڈ: ${referralCode}\nرجسٹریشن لنک: ${referralLink}`
+      : `Join Pak Hen Farm — 100% Real Physical Poultry Farming & Shariah Mudarabah Partnership!\nUse my Staff Invite Code: ${referralCode}\nRegister here: ${referralLink}`;
+    const url = `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    window.location.href = url;
+  };
+
+  const selectedAccess = selectedTicket
+    ? evaluateStaffTicketAccess(selectedTicket, staffUser)
+    : null;
+  const selectedSolvedEligibility = selectedTicket
+    ? evaluateSosSolvedBonusEligibility(selectedTicket, staffUser.id)
+    : null;
+  const selectedMessages = selectedTicket ? normalizeTicketMessages(selectedTicket) : [];
 
   return (
-    <div className="space-y-6 pb-12">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#d4af37]/30 pb-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-emerald-500 text-[#051a10]">
-              <Headphones className="h-4 w-4" />
-            </span>
-            <h2 className="text-xl sm:text-2xl font-black text-[#d4af37] font-serif">
-              {strings.staffPortalTitle}
-            </h2>
+    <div className="space-y-6 pb-10">
+      {/* Staff Identity Header */}
+      <div className="rounded-3xl border border-[#d4af37]/40 bg-gradient-to-br from-[#0a2618] via-[#0d3320] to-[#051a10] p-5 sm:p-6 shadow-2xl">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#f3df88] to-[#d4af37] text-[#051a10] shadow-lg shadow-[#d4af37]/25">
+              <ShieldCheck className="h-6 w-6" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-xl sm:text-2xl font-black text-[#d4af37] font-serif">
+                  {isUr ? 'اسٹاف پینل (Staff Portal)' : 'Staff Portal'}
+                </h2>
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-0.5 text-[10px] font-black uppercase text-emerald-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  {isUr ? 'فعال اسٹاف' : 'Active Staff'}
+                </span>
+              </div>
+              <p className="text-xs text-[#f4efe6]/80 mt-0.5 font-semibold">
+                {staffUser.fullName}{' '}
+                <span className="font-mono text-[#f3df88]/75 font-normal">
+                  • {staffUser.email} {staffUser.phone ? `• ${staffUser.phone}` : ''}
+                </span>
+              </p>
+            </div>
           </div>
-          <p className="text-xs text-[#f4efe6]/70 mt-1">
-            {strings.staffHelplineNote} • Pakistan Nationwide Farm Services
-          </p>
+
+          <div className="flex items-center gap-2 self-start sm:self-auto">
+            {onRefreshBalance && (
+              <button
+                type="button"
+                onClick={onRefreshBalance}
+                disabled={isRefreshingBalance}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/45 bg-[#051a10] px-3.5 py-2 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] active:scale-95 transition-all cursor-pointer disabled:opacity-55"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-[#d4af37] ${isRefreshingBalance ? 'animate-spin' : ''}`}
+                />
+                <span>
+                  {isRefreshingBalance
+                    ? isUr
+                      ? 'سنک ہو رہا ہے...'
+                      : 'Syncing...'
+                    : isUr
+                    ? 'والٹس ریفریش کریں'
+                    : 'Refresh Wallets'}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {walletSyncError && (
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-500/45 bg-amber-950/60 px-3.5 py-2.5 text-xs text-amber-100">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 text-amber-400 shrink-0" />
+              <span>{walletSyncError}</span>
+            </div>
+            {onRefreshBalance && (
+              <button
+                type="button"
+                onClick={onRefreshBalance}
+                className="rounded-lg bg-[#d4af37] px-2.5 py-1 text-[11px] font-black text-[#051a10] cursor-pointer"
+              >
+                {isUr ? 'دوبارہ کوشش' : 'Retry'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* TWO CLEARLY SEPARATED LIVE STAFF WALLETS */}
+        <div className="mt-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Wallet 1: Invite Commission Wallet (30%) */}
+          <div
+            data-testid="staff-invite-wallet-card"
+            className="rounded-2xl border-2 border-[#d4af37]/50 bg-[#051a10]/85 p-5 shadow-lg space-y-2.5 relative overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#d4af37]/20 border border-[#d4af37]/40 text-[#d4af37]">
+                  <Gift className="h-4.5 w-4.5" />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-black uppercase tracking-wider text-[#d4af37]">
+                    {isUr ? 'والٹ 1 • ریفرل کمیشن' : 'Wallet 1 • Referral Earnings'}
+                  </span>
+                  <h3 className="text-sm font-black text-[#f4efe6]">
+                    {isUr ? 'انوائٹ کمیشن والٹ' : 'Invite Commission Wallet'}
+                  </h3>
+                </div>
+              </div>
+              <span className="rounded-full border border-[#d4af37]/50 bg-[#0a2618] px-2.5 py-1 text-[11px] font-black text-[#f3df88]">
+                {staffRatePct}% {isUr ? 'کمیشن' : 'Commission'}
+              </span>
+            </div>
+
+            <div className="pt-1">
+              {inviteWalletDisplay.isSyncing ? (
+                <div className="flex items-center gap-2 py-1">
+                  <span className="inline-block h-7 w-36 rounded-lg bg-[#d4af37]/20 animate-pulse" />
+                  <span className="text-xs font-bold text-[#f3df88]/75">
+                    {inviteWalletDisplay.text}
+                  </span>
+                </div>
+              ) : inviteWalletDisplay.isError ? (
+                <p className="text-lg font-black text-amber-300">{inviteWalletDisplay.text}</p>
+              ) : (
+                <p
+                  data-testid="staff-invite-wallet-amount"
+                  className="text-2xl sm:text-3xl font-black font-mono text-[#f3df88]"
+                >
+                  {inviteWalletDisplay.text}
+                </p>
+              )}
+            </div>
+
+            <p className="text-[11px] text-[#f4efe6]/65 leading-relaxed">
+              {isUr
+                ? `آپ کے ریفرل کوڈ (${referralCode}) سے آنے والے صارفین کی منظور شدہ خریداری پر ${staffRatePct}% کمیشن براہِ راست اس والٹ میں جمع ہوتا ہے۔`
+                : `Earns ${staffRatePct}% commission on qualifying approved purchases made by users you invite using code ${referralCode}.`}
+            </p>
+          </div>
+
+          {/* Wallet 2: SOS Bonus Wallet (Rs. 25 per Solved SOS) */}
+          <div
+            data-testid="staff-sos-wallet-card"
+            className="rounded-2xl border-2 border-emerald-500/45 bg-[#051a10]/85 p-5 shadow-lg space-y-2.5 relative overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-300">
+                  <LifeBuoy className="h-4.5 w-4.5" />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-black uppercase tracking-wider text-emerald-300">
+                    {isUr ? 'والٹ 2 • کسٹمر سپورٹ بونس' : 'Wallet 2 • SOS Support Rewards'}
+                  </span>
+                  <h3 className="text-sm font-black text-[#f4efe6]">
+                    {isUr ? 'SOS بونس والٹ' : 'SOS Bonus Wallet'}
+                  </h3>
+                </div>
+              </div>
+              <span className="rounded-full border border-emerald-400/45 bg-emerald-950/70 px-2.5 py-1 text-[11px] font-black text-emerald-300">
+                Rs. {STAFF_SOS_SOLVED_BONUS_PKR} / {isUr ? 'حل شدہ SOS' : 'Solved SOS'}
+              </span>
+            </div>
+
+            <div className="pt-1 flex items-baseline justify-between gap-3 flex-wrap">
+              {sosWalletDisplay.isSyncing ? (
+                <div className="flex items-center gap-2 py-1">
+                  <span className="inline-block h-7 w-36 rounded-lg bg-emerald-400/20 animate-pulse" />
+                  <span className="text-xs font-bold text-emerald-200/75">
+                    {sosWalletDisplay.text}
+                  </span>
+                </div>
+              ) : sosWalletDisplay.isError ? (
+                <p className="text-lg font-black text-amber-300">{sosWalletDisplay.text}</p>
+              ) : (
+                <p
+                  data-testid="staff-sos-wallet-amount"
+                  className="text-2xl sm:text-3xl font-black font-mono text-emerald-300"
+                >
+                  {sosWalletDisplay.text}
+                </p>
+              )}
+
+              <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-950/50 px-2.5 py-1 text-[11px] font-bold text-emerald-200">
+                <Award className="h-3.5 w-3.5 text-emerald-400" />
+                <span>
+                  {isUr ? `کل حل شدہ: ${solvedCount}` : `Solved Issues: ${solvedCount}`}
+                </span>
+              </span>
+            </div>
+
+            <p className="text-[11px] text-[#f4efe6]/65 leading-relaxed">
+              {isUr
+                ? `"Open" دباتے ہی SOS ٹکٹ فوراً آپ کے نام لاک ہو کر "میری لاک چیٹس" میں آ جاتا ہے، اور "Solved" کرنے پر Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} صرف ایک بار اس والٹ میں شامل ہوتے ہیں۔`
+                : `Clicking Open immediately locks an unassigned SOS ticket to you under "My Locked". Marking your locked issue Solved credits Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} strictly once to this wallet.`}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Staff Portal Section Navigation */}
+      <div className="grid grid-cols-2 gap-2.5 rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-1.5">
+        <button
+          type="button"
+          onClick={() => setActiveTab('sos')}
+          className={`flex items-center justify-center gap-2 rounded-xl py-3 px-4 text-xs sm:text-sm font-black transition-all cursor-pointer ${
+            activeTab === 'sos'
+              ? 'bg-gradient-to-r from-[#d4af37] to-[#f3df88] text-[#051a10] shadow-md'
+              : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
+          }`}
+        >
+          <MessageSquare className="h-4 w-4" />
+          <span>{isUr ? 'SOS میسنجر قطار' : 'SOS Messenger Queue'}</span>
+          {unassignedCount > 0 && (
+            <span className="inline-flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-rose-500 text-[10px] font-black text-white">
+              {unassignedCount}
+            </span>
+          )}
+        </button>
 
         <button
           type="button"
-          onClick={() => fetchTickets(true)}
-          disabled={isRefreshing}
-          className="flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#0a2618] px-3 py-1.5 text-xs font-bold text-[#f3df88] hover:bg-[#0f3422] cursor-pointer self-start sm:self-auto disabled:opacity-50"
+          onClick={() => setActiveTab('invite')}
+          className={`flex items-center justify-center gap-2 rounded-xl py-3 px-4 text-xs sm:text-sm font-black transition-all cursor-pointer ${
+            activeTab === 'invite'
+              ? 'bg-gradient-to-r from-[#d4af37] to-[#f3df88] text-[#051a10] shadow-md'
+              : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
+          }`}
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-          <span>{isUr ? 'تازہ کریں' : 'Refresh Tickets'}</span>
+          <Gift className="h-4 w-4" />
+          <span>{isUr ? `انوائٹ کریں اور کمائیں (${staffRatePct}%)` : `Invite & Earn (${staffRatePct}%)`}</span>
         </button>
       </div>
 
-      {feedback && (
+      {/* Feedback Toast Banner */}
+      {feedbackBanner && (
         <div
-          className={`flex items-center gap-2 rounded-2xl border p-3.5 text-xs font-semibold ${
-            feedback.type === 'error'
-              ? 'border-rose-500/50 bg-rose-950/70 text-rose-200'
-              : 'border-emerald-500/50 bg-emerald-950/70 text-emerald-200'
+          className={`flex items-start gap-2.5 rounded-2xl border px-4 py-3 text-xs ${
+            feedbackBanner.type === 'success'
+              ? 'border-emerald-500/50 bg-emerald-950/65 text-emerald-100'
+              : 'border-rose-500/50 bg-rose-950/65 text-rose-100'
           }`}
         >
-          {feedback.type === 'error' ? (
-            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+          {feedbackBanner.type === 'success' ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400 mt-0.5" />
           ) : (
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
           )}
-          <span>{feedback.text}</span>
+          <span className="leading-relaxed">{feedbackBanner.text}</span>
         </div>
       )}
 
-      {/* Prominent Helpline Card */}
-      <div className="rounded-3xl border border-emerald-500/40 bg-gradient-to-r from-[#0a2819] to-[#0d3420] p-5 shadow-xl flex items-center justify-between">
-        <div className="space-y-0.5">
-          <span className="text-xs text-emerald-300 font-bold uppercase tracking-wider">
-            {isUr ? 'فارم سپورٹ سسٹم' : 'Farm Customer Helpdesk System'}
-          </span>
-          <div className="text-xl font-bold text-white">
-            {isUr ? 'آن لائن ٹکٹنگ سروس' : 'Active Ticket Service'}
+      {/* TAB 1: MESSENGER SOS QUEUE WITH SEEN, FIRST-REPLY LOCK & RS. 25 SOLVED BONUS */}
+      {activeTab === 'sos' && (
+        <div className="space-y-4">
+          {/* Filter Bar + Refresh */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: isUr ? `سب (${tickets.length})` : `All (${tickets.length})` },
+                  {
+                    id: 'unassigned',
+                    label: isUr ? `نئے / کھلے (${unassignedCount})` : `Unassigned (${unassignedCount})`,
+                  },
+                  {
+                    id: 'mine',
+                    label: isUr ? `میری لاک چیٹس (${myLockedOpenCount})` : `My Locked (${myLockedOpenCount})`,
+                  },
+                  {
+                    id: 'solved',
+                    label: isUr ? `حل شدہ (${totalSolvedInQueue})` : `Solved (${totalSolvedInQueue})`,
+                  },
+                ] as { id: SosFilterId; label: string }[]
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => {
+                    setSosFilter(f.id);
+                    setSelectedTicketId(null);
+                  }}
+                  className={`rounded-xl border px-3 py-1.5 text-xs font-bold transition-all cursor-pointer ${
+                    sosFilter === f.id
+                      ? 'border-[#d4af37] bg-[#d4af37] text-[#051a10]'
+                      : 'border-[#d4af37]/30 bg-[#0a2618] text-[#f4efe6]/80 hover:border-[#d4af37]/60'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => loadTickets(true)}
+              disabled={loadingTickets}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#0a2618] px-3 py-1.5 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingTickets ? 'animate-spin' : ''}`} />
+              <span>{isUr ? 'قطار ریفریش کریں' : 'Refresh Queue'}</span>
+            </button>
           </div>
-        </div>
 
-        <div className="rounded-xl bg-[#051a10] border border-emerald-500/30 px-3 py-1.5 text-xs font-bold text-emerald-400">
-          {openCount} {isUr ? 'کھلے ٹکٹس' : 'Active Inquiries'}
-        </div>
-      </div>
+          {/* Single Isolated Messenger Chat Box vs Queue List */}
+          {selectedTicket &&
+          selectedAccess &&
+          selectedAccess.canOpen &&
+          (!selectedAccess.isUnassigned || selectedAccess.isSolved) ? (
+            <div
+              data-testid="staff-isolated-chat-box"
+              className="rounded-3xl border-2 border-[#d4af37]/45 bg-[#0a2618]/90 flex flex-col min-h-[540px] max-h-[680px] overflow-hidden shadow-2xl"
+            >
+              {/* Isolated Thread Header */}
+              <div className="border-b border-[#d4af37]/25 bg-[#051a10]/90 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    data-testid="staff-chat-back-btn"
+                    onClick={() => {
+                      setSelectedTicketId(null);
+                      setReplyText('');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#0a2618] px-3 py-1.5 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] active:scale-95 transition-all cursor-pointer"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5 text-[#d4af37]" />
+                    <span>{isUr ? 'قطار پر واپس جائیں' : 'Back to SOS Queue'}</span>
+                  </button>
 
-      {/* Tickets List */}
-      <div className="space-y-4">
-        <h3 className="text-base font-bold text-[#f4efe6]">
-          {strings.openTicketsTitle}
-        </h3>
+                  {/* Mark as Solved (+Rs. 25) Button */}
+                  {selectedTicket.status === 'resolved' ? (
+                    <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/45 bg-emerald-950/60 px-3 py-1.5 text-[11px] font-black text-emerald-300">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>
+                        {selectedTicket.sosBonusPaid
+                          ? isUr
+                            ? `حل شدہ • +Rs. ${selectedTicket.sosBonusAmountPkr || STAFF_SOS_SOLVED_BONUS_PKR} ادا شدہ`
+                            : `Solved • +Rs. ${selectedTicket.sosBonusAmountPkr || STAFF_SOS_SOLVED_BONUS_PKR} Credited`
+                          : isUr
+                          ? 'حل شدہ'
+                          : 'Solved'}
+                      </span>
+                    </span>
+                  ) : selectedSolvedEligibility?.eligible ? (
+                    <button
+                      type="button"
+                      data-testid="staff-mark-solved-btn"
+                      onClick={handleMarkSolved}
+                      disabled={isMarkingSolved}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-400 px-3.5 py-2 text-xs font-black text-[#051a10] shadow-md hover:brightness-110 active:scale-95 transition-all cursor-pointer disabled:opacity-55"
+                    >
+                      {isMarkingSolved ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {isUr
+                          ? `حل شدہ نشان زد کریں (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})`
+                          : `Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})`}
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
 
-        {tickets.length === 0 ? (
-          <div className="rounded-3xl border border-[#d4af37]/20 bg-[#0a2618]/60 p-8 text-center text-xs text-[#f4efe6]/50">
-            {isUr ? 'کوئی نیا پیغام یا ٹکٹ موصول نہیں ہوا (ڈیٹا بیس خالی ہے)۔' : 'No support tickets received yet (Database starts empty).'}
-          </div>
-        ) : (
-          <div className="space-y-3.5">
-            {tickets.map((t) => (
-              <div
-                key={t.id}
-                className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-5 shadow-xl space-y-3"
-              >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#d4af37]/20 pb-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-base font-bold text-[#f3df88]">{t.subject}</span>
-                      <span className="font-mono text-xs text-[#f4efe6]/50">#{t.id}</span>
-                    </div>
-                    <div className="flex items-center gap-3 text-xs text-[#f4efe6]/60 mt-1">
-                      <span className="flex items-center gap-1">
-                        <User className="h-3.5 w-3.5 text-[#d4af37]" />
-                        {t.userName}
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <Phone className="h-3.5 w-3.5 text-[#d4af37]" />
-                        {t.userPhone}
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <Mail className="h-3.5 w-3.5 text-[#d4af37]" />
-                        {t.userEmail}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div>
-                    {t.status === 'open' ? (
-                      <span className="rounded-full bg-amber-500/20 border border-amber-500/40 px-3 py-1 text-xs font-bold text-amber-300 inline-flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
-                        <span>{isUr ? 'زیرِ جائزہ' : 'Awaiting Reply'}</span>
-                      </span>
-                    ) : (
-                      <span className="rounded-full bg-emerald-500/20 border border-emerald-500/40 px-3 py-1 text-xs font-bold text-emerald-300 inline-flex items-center gap-1">
-                        <CheckCircle2 className="h-3 w-3" />
-                        <span>{isUr ? 'حل شدہ' : 'Resolved'}</span>
+                <div>
+                  <h3 className="text-sm sm:text-base font-black text-[#f3df88]">
+                    {selectedTicket.subject}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#f4efe6]/75 mt-0.5">
+                    <span className="font-bold text-[#f4efe6]">
+                      {selectedTicket.userName}
+                    </span>
+                    {selectedTicket.userPhone && (
+                      <span className="inline-flex items-center gap-1 font-mono">
+                        <Phone className="h-3 w-3 text-[#d4af37]/70" />
+                        {selectedTicket.userPhone}
                       </span>
                     )}
+                    <span className="inline-flex items-center gap-1 font-mono">
+                      <Mail className="h-3 w-3 text-[#d4af37]/70" />
+                      {selectedTicket.userEmail}
+                    </span>
+                    <span className="font-mono text-[10px] text-[#f4efe6]/50">
+                      #{selectedTicket.id}
+                    </span>
                   </div>
                 </div>
 
-                <div className="rounded-2xl bg-[#051a10]/70 p-3.5 text-xs text-[#f4efe6]/90 leading-relaxed">
-                  {t.message}
+                {/* Lock Status Strip */}
+                <div
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-[11px] font-semibold ${
+                    selectedAccess.isSolved
+                      ? 'border-emerald-500/40 bg-emerald-950/40 text-emerald-200'
+                      : 'border-[#d4af37]/45 bg-[#d4af37]/15 text-[#f3df88]'
+                  }`}
+                >
+                  <Lock className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {selectedAccess.isSolved
+                      ? isUr
+                        ? `یہ SOS چیٹ ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'اسٹاف'} نے حل کر دی ہے۔`
+                        : `Solved by ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'Staff'}.`
+                      : isUr
+                      ? 'یہ نجی SOS چیٹ صرف آپ کے نام لاک ہے۔ مکمل حل پر "Mark as Solved (+Rs. 25)" دبائیں۔'
+                      : 'Isolated Chat Locked to You — other staff cannot open or reply. Tap "Mark as Solved (+Rs. 25)" once resolved.'}
+                  </span>
                 </div>
-
-                {t.staffReply && (
-                  <div className="rounded-2xl bg-emerald-950/40 border border-emerald-500/30 p-3.5 text-xs space-y-1">
-                    <span className="text-[11px] font-bold text-emerald-300 block">
-                      {isUr ? 'اسٹاف کا سرکاری جواب:' : 'Staff Official Reply:'}
-                    </span>
-                    <p className="text-emerald-100">{t.staffReply}</p>
-                    <span className="text-[10px] text-emerald-300/60 block">
-                      {new Date(t.repliedAt || '').toLocaleString()}
-                    </span>
-                  </div>
-                )}
-
-                {t.status === 'open' && (
-                  <div className="pt-2 space-y-2">
-                    <textarea
-                      rows={2}
-                      value={replyTextMap[t.id] || ''}
-                      onChange={(e) =>
-                        setReplyTextMap((prev) => ({ ...prev, [t.id]: e.target.value }))
-                      }
-                      placeholder={strings.replyPlaceholder}
-                      className="w-full rounded-xl border border-[#d4af37]/30 bg-[#051a10] p-2.5 text-xs text-[#f4efe6] placeholder-[#f4efe6]/30 focus:border-[#d4af37] focus:outline-none resize-none"
-                    />
-
-                    <div className="flex justify-end">
-                      <button
-                        onClick={() => handleReply(t.id)}
-                        disabled={!replyTextMap[t.id]?.trim()}
-                        className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#b38f20] px-4 py-2 text-xs font-black text-[#051a10] hover:brightness-105 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-md"
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                        <span>{strings.sendReplyBtn}</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
-            ))}
+
+              {/* Messenger Bubbles */}
+              <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#051a10]/50">
+                {selectedMessages.map((msg) => {
+                  const isUserMsg = msg.senderRole === 'user';
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`flex flex-col ${isUserMsg ? 'items-start' : 'items-end'}`}
+                    >
+                      <div
+                        className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs space-y-1 shadow-md ${
+                          isUserMsg
+                            ? 'rounded-tl-sm border border-[#d4af37]/25 bg-[#0a2618] text-[#f4efe6]'
+                            : 'rounded-tr-sm border border-[#d4af37]/50 bg-gradient-to-br from-[#d4af37]/25 to-[#0d3420] text-[#f4efe6]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3 text-[10px] font-bold">
+                          <span className={isUserMsg ? 'text-[#f3df88]' : 'text-emerald-300'}>
+                            {msg.senderName}
+                          </span>
+                          <span className="font-mono text-[#f4efe6]/45">
+                            {new Date(msg.createdAt).toLocaleTimeString(
+                              isUr ? 'ur-PK' : 'en-US',
+                              { hour: '2-digit', minute: '2-digit' }
+                            )}
+                          </span>
+                        </div>
+                        <p className="leading-relaxed whitespace-pre-wrap">{msg.text}</p>
+                        {isUserMsg && (
+                          <div className="flex items-center justify-end gap-1 text-[10px] text-sky-300/85 pt-0.5">
+                            <CheckCheck className="h-3 w-3" />
+                            <span>{isUr ? 'دیکھ لیا گیا (Seen)' : 'Seen by Staff'}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Reply Composer */}
+              <form
+                onSubmit={handleSendReply}
+                className="border-t border-[#d4af37]/25 bg-[#051a10]/95 p-3 flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={replyText}
+                  onChange={(e) => setReplyText(e.target.value)}
+                  disabled={!selectedAccess.canReply || isSendingReply}
+                  placeholder={
+                    selectedAccess.isSolved
+                      ? isUr
+                        ? 'یہ SOS چیٹ حل ہو چکی ہے'
+                        : 'This SOS inquiry is already Solved'
+                      : isUr
+                      ? 'صارف کے لیے جواب لکھیں...'
+                      : 'Write your Messenger reply to the user...'
+                  }
+                  className="flex-1 rounded-xl border border-[#d4af37]/30 bg-[#0a2618] py-2.5 px-3.5 text-xs sm:text-sm text-[#f4efe6] placeholder-[#f4efe6]/35 focus:border-[#d4af37] focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
+                />
+                <button
+                  type="submit"
+                  disabled={!selectedAccess.canReply || !replyText.trim() || isSendingReply}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#f3df88] px-4 py-2.5 text-xs font-black text-[#051a10] hover:brightness-110 active:scale-95 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {isSendingReply ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Send className="h-4 w-4" />
+                  )}
+                  <span>{isUr ? 'بھیجیں' : 'Send'}</span>
+                </button>
+              </form>
+            </div>
+          ) : (
+            /* Structured SOS Queue List — click "Open" to immediately lock & enter isolated chat */
+            <div
+              data-testid="staff-sos-queue-list"
+              className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-3.5 sm:p-4 space-y-2.5 max-h-[640px] overflow-y-auto"
+            >
+              {loadingTickets && tickets.length === 0 ? (
+                <div className="p-8 text-center text-xs text-[#f4efe6]/60 flex items-center justify-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#d4af37]" />
+                  <span>{isUr ? 'SOS پیغامات لوڈ ہو رہے ہیں...' : 'Loading SOS queue...'}</span>
+                </div>
+              ) : filteredTickets.length === 0 ? (
+                <div className="p-8 text-center text-xs text-[#f4efe6]/55">
+                  {isUr
+                    ? 'اس فلٹر میں کوئی SOS پیغام موجود نہیں۔'
+                    : 'No SOS inquiries in this filter.'}
+                </div>
+              ) : (
+                filteredTickets.map((ticket) => {
+                  const access = evaluateStaffTicketAccess(ticket, staffUser);
+                  const isSolved = ticket.status === 'resolved';
+                  const isUnseen = !ticket.seenByStaff && !isSolved;
+                  const isOpeningThis = openingTicketId === ticket.id;
+
+                  return (
+                    <div
+                      key={ticket.id}
+                      data-testid={`staff-sos-ticket-${ticket.id}`}
+                      className={`rounded-2xl border p-3.5 sm:p-4 transition-all space-y-2 ${
+                        access.isLockedToOther
+                          ? 'border-rose-500/35 bg-[#051a10]/50 opacity-85'
+                          : access.isOwnedByMe && !isSolved
+                          ? 'border-[#d4af37]/60 bg-[#051a10]/90 shadow-md shadow-[#d4af37]/10'
+                          : isSolved
+                          ? 'border-emerald-500/30 bg-[#051a10]/65'
+                          : 'border-[#d4af37]/30 bg-[#051a10]/75 hover:border-[#d4af37]/55'
+                      }`}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="min-w-0 space-y-1 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {isUnseen && !access.isLockedToOther && (
+                              <span
+                                title="Unseen by Staff"
+                                className="h-2.5 w-2.5 rounded-full bg-rose-500 shrink-0"
+                              />
+                            )}
+                            <span className="font-bold text-xs sm:text-sm text-[#f4efe6] truncate">
+                              {ticket.userName || ticket.userEmail}
+                            </span>
+
+                            {/* Status / Lock Badge */}
+                            {access.isLockedToOther ? (
+                              <span
+                                data-testid={`sos-locked-other-badge-${ticket.id}`}
+                                className="inline-flex items-center gap-1 rounded-full border border-rose-500/50 bg-rose-950/70 px-2.5 py-0.5 text-[10px] font-black text-rose-200"
+                              >
+                                <Lock className="h-3 w-3 text-rose-400" />
+                                <span>
+                                  {isUr
+                                    ? access.lockedByLabelUr ||
+                                      `${ticket.assignedStaffName || 'دوسرے اسٹاف'} کے پاس لاک ہے`
+                                    : access.lockedByLabelEn ||
+                                      `Locked by ${ticket.assignedStaffName || 'Staff'}`}
+                                </span>
+                              </span>
+                            ) : isSolved ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-0.5 text-[10px] font-black text-emerald-300">
+                                <CheckCircle2 className="h-3 w-3" />
+                                <span>{isUr ? 'حل شدہ' : 'Solved'}</span>
+                              </span>
+                            ) : access.isOwnedByMe ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-[#d4af37]/55 bg-[#d4af37]/20 px-2.5 py-0.5 text-[10px] font-black text-[#f3df88]">
+                                <Lock className="h-3 w-3 text-[#d4af37]" />
+                                <span>{isUr ? 'آپ کے نام لاک' : 'Locked to You'}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/45 bg-amber-950/55 px-2.5 py-0.5 text-[10px] font-black text-amber-300">
+                                <span>{isUr ? 'نیا / غیر تفویض شدہ' : 'Unassigned'}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <p className="text-xs font-semibold text-[#f3df88] truncate">
+                            {ticket.subject}
+                          </p>
+                          <p className="text-[11px] text-[#f4efe6]/65 line-clamp-1">
+                            {access.isLockedToOther
+                              ? isUr
+                                ? 'یہ پیغام دوسرے اسٹاف کے پاس لاک ہے۔ صرف تفویض شدہ اسٹاف یا ایڈمن اسے کھول سکتے ہیں۔'
+                                : 'Private conversation locked to another staff member.'
+                              : ticket.message}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-[#f4efe6]/45 font-mono pt-0.5">
+                            <span>{ticket.id}</span>
+                            <span>
+                              {new Date(ticket.lastActivityAt || ticket.createdAt).toLocaleString(
+                                isUr ? 'ur-PK' : 'en-US',
+                                { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
+                              )}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Explicit Right-Side Action Control */}
+                        <div className="shrink-0 flex items-center gap-2 self-end sm:self-center">
+                          {access.isLockedToOther ? (
+                            <span
+                              data-testid={`sos-locked-blocked-btn-${ticket.id}`}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-950/45 px-3 py-2 text-[11px] font-bold text-rose-300/90 cursor-not-allowed select-none"
+                            >
+                              <Lock className="h-3.5 w-3.5" />
+                              <span>{isUr ? 'لاک — رسائی بند' : 'Locked'}</span>
+                            </span>
+                          ) : access.isUnassigned ? (
+                            <button
+                              type="button"
+                              data-testid={`sos-open-btn-${ticket.id}`}
+                              onClick={() => handleOpenTicket(ticket)}
+                              disabled={Boolean(openingTicketId)}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#f3df88] px-4 py-2 text-xs font-black text-[#051a10] shadow-md shadow-[#d4af37]/20 hover:brightness-110 active:scale-95 transition-all cursor-pointer disabled:opacity-55"
+                            >
+                              {isOpeningThis ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <FolderOpen className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {isOpeningThis
+                                  ? isUr
+                                    ? 'لاک ہو رہا ہے...'
+                                    : 'Locking...'
+                                  : isUr
+                                  ? 'کھولیں (Open)'
+                                  : 'Open'}
+                              </span>
+                            </button>
+                          ) : access.isOwnedByMe && !isSolved ? (
+                            <button
+                              type="button"
+                              data-testid={`sos-open-mine-btn-${ticket.id}`}
+                              onClick={() => handleOpenTicket(ticket)}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37] bg-[#d4af37]/15 px-3.5 py-2 text-xs font-black text-[#f3df88] hover:bg-[#d4af37]/25 active:scale-95 transition-all cursor-pointer"
+                            >
+                              <MessageSquare className="h-3.5 w-3.5 text-[#d4af37]" />
+                              <span>{isUr ? 'چیٹ کھولیں' : 'Open Chat'}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid={`sos-view-solved-btn-${ticket.id}`}
+                              onClick={() => handleOpenTicket(ticket)}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-3 py-2 text-xs font-bold text-emerald-200 hover:border-emerald-400 active:scale-95 transition-all cursor-pointer"
+                            >
+                              <MessageSquare className="h-3.5 w-3.5" />
+                              <span>{isUr ? 'دیکھیں' : 'View'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: STAFF INVITE & EARN (30% COMMISSION -> INVITE COMMISSION WALLET) */}
+      {activeTab === 'invite' && (
+        <div className="space-y-5">
+          {/* Referral Code & Share Link Card */}
+          <div className="rounded-3xl border-2 border-[#d4af37]/45 bg-gradient-to-br from-[#0a2618] via-[#0e3622] to-[#051a10] p-6 shadow-2xl space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-[#d4af37]/40 bg-[#051a10] px-3 py-1 text-[11px] font-black text-[#f3df88]">
+                  <Sparkles className="h-3.5 w-3.5 text-[#d4af37]" />
+                  <span>
+                    {isUr
+                      ? `اسٹاف انوائٹ پروگرام • ${staffRatePct}% کمیشن`
+                      : `Staff Invite Program • ${staffRatePct}% Commission`}
+                  </span>
+                </div>
+                <h3 className="text-xl font-black text-[#f4efe6] font-serif">
+                  {isUr
+                    ? 'صارفین کو مدعو کریں اور 30% کمیشن کمائیں'
+                    : 'Invite Investors & Earn 30% Commission'}
+                </h3>
+                <p className="text-xs text-[#f4efe6]/70">
+                  {isUr
+                    ? 'آپ کے لنک یا کوڈ سے رجسٹر ہونے والے ہر صارف کے منظور شدہ پیکج آرڈر کا 30% آپ کے انوائٹ کمیشن والٹ میں جمع ہو گا۔'
+                    : 'Every qualifying approved package purchased by users who sign up with your code/link credits 30% directly to your Invite Commission Wallet.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {/* Code Box */}
+              <div className="rounded-2xl border border-[#d4af37]/35 bg-[#051a10]/85 p-4 space-y-2">
+                <span className="block text-[11px] font-bold text-[#f3df88]/80">
+                  {isUr ? 'آپ کا اسٹاف ریفرل کوڈ' : 'Your Staff Referral Code'}
+                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xl font-black font-mono tracking-wider text-[#d4af37]">
+                    {referralCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyCode}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#d4af37] px-3 py-2 text-xs font-black text-[#051a10] hover:brightness-110 cursor-pointer"
+                  >
+                    {copiedCode ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedCode ? (isUr ? 'کاپی ہو گیا' : 'Copied') : isUr ? 'کاپی' : 'Copy'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Share Link Box */}
+              <div className="rounded-2xl border border-[#d4af37]/35 bg-[#051a10]/85 p-4 space-y-2">
+                <span className="block text-[11px] font-bold text-[#f3df88]/80">
+                  {isUr ? 'براہِ راست رجسٹریشن لنک' : 'Direct Invite Share Link'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={referralLink}
+                    className="flex-1 min-w-0 rounded-xl border border-[#d4af37]/25 bg-[#0a2618] px-3 py-2 text-xs font-mono text-[#f4efe6]/85 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCopyLink}
+                    className="shrink-0 inline-flex items-center gap-1 rounded-xl border border-[#d4af37]/50 bg-[#0a2618] px-3 py-2 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
+                  >
+                    {copiedLink ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedLink ? (isUr ? 'کاپی' : 'Copied') : isUr ? 'لنک' : 'Link'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleWhatsAppShare}
+                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-400 px-5 py-2.5 text-xs font-black text-[#051a10] shadow-lg hover:brightness-110 cursor-pointer"
+              >
+                <Share2 className="h-4 w-4" />
+                <span>{isUr ? 'واٹس ایپ پر شیئر کریں' : 'Share on WhatsApp'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => loadReferrals(true)}
+                disabled={loadingReferrals}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#051a10] px-4 py-2.5 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingReferrals ? 'animate-spin' : ''}`} />
+                <span>{isUr ? 'انوائٹ اسٹیٹس ریفریش کریں' : 'Refresh Invite Stats'}</span>
+              </button>
+            </div>
           </div>
-        )}
-      </div>
+
+          {/* Live Invite Stats Grid */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-4 space-y-1">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#f4efe6]/70">
+                <Users className="h-3.5 w-3.5 text-[#d4af37]" />
+                <span>{isUr ? 'کل مدعو صارفین' : 'Total Invited'}</span>
+              </div>
+              <p className="text-2xl font-black font-mono text-[#f4efe6]">
+                {inviteMetrics.totalInvited}
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-emerald-500/35 bg-[#0a2618]/80 p-4 space-y-1">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                <span>{isUr ? 'فعال خریدار' : 'Active Buyers'}</span>
+              </div>
+              <p className="text-2xl font-black font-mono text-emerald-300">
+                {inviteMetrics.activeBuyers}
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-4 space-y-1">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#f3df88]/85">
+                <Wallet className="h-3.5 w-3.5 text-[#d4af37]" />
+                <span>{isUr ? 'کل کوالیفائنگ خریداری' : 'Qualifying Purchases'}</span>
+              </div>
+              <p className="text-lg sm:text-xl font-black font-mono text-[#f3df88]">
+                Rs. {inviteMetrics.totalQualifyingSalesPkr.toLocaleString()}
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-[#d4af37]/45 bg-[#0a2618]/90 p-4 space-y-1">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#f3df88]">
+                <Gift className="h-3.5 w-3.5 text-[#d4af37]" />
+                <span>{isUr ? 'انوائٹ کمیشن والٹ' : 'Invite Commission Wallet'}</span>
+              </div>
+              <p className="text-lg sm:text-xl font-black font-mono text-[#d4af37]">
+                {inviteWalletDisplay.text}
+              </p>
+            </div>
+          </div>
+
+          {/* Referred Users List */}
+          <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-5 space-y-3">
+            <h4 className="text-sm font-black text-[#f4efe6] flex items-center gap-2">
+              <Users className="h-4 w-4 text-[#d4af37]" />
+              <span>{isUr ? 'آپ کے مدعو کردہ صارفین' : 'Users Invited by You'}</span>
+            </h4>
+
+            {loadingReferrals && !referralsLoaded ? (
+              <div className="p-6 text-center text-xs text-[#f4efe6]/60 flex items-center justify-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin text-[#d4af37]" />
+                <span>{isUr ? 'ریفرل فہرست لوڈ ہو رہی ہے...' : 'Loading invited users...'}</span>
+              </div>
+            ) : referrals.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-[#d4af37]/25 bg-[#051a10]/60 p-6 text-center text-xs text-[#f4efe6]/55">
+                {isUr
+                  ? 'ابھی تک آپ کے لنک سے کوئی صارف رجسٹر نہیں ہوا۔ اپنا کوڈ شیئر کریں اور 30% کمیشن کمائیں!'
+                  : 'No invited users yet. Share your staff referral link above to start earning 30% invite commission!'}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {referrals.map((refUser) => {
+                  const pkgs = Array.isArray(refUser.packages) ? refUser.packages : [];
+                  const totalBought = pkgs.reduce((s, p) => s + Number(p.purchasePrice || 0), 0);
+                  const estCommission = calculateStaffInviteCommission(totalBought, staffRatePct);
+
+                  return (
+                    <div
+                      key={refUser.id}
+                      className="rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/80 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div>
+                        <p className="font-bold text-[#f4efe6]">{refUser.fullName}</p>
+                        <p className="text-[11px] text-[#f4efe6]/55 font-mono">
+                          {refUser.email} •{' '}
+                          {new Date(refUser.createdAt).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <div className="text-right">
+                          <span className="block text-[10px] text-[#f4efe6]/55">
+                            {isUr ? 'کل خریداری' : 'Purchases'}
+                          </span>
+                          <span className="font-mono font-bold text-[#f4efe6]">
+                            Rs. {totalBought.toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="text-right rounded-xl border border-[#d4af37]/30 bg-[#0a2618] px-3 py-1.5">
+                          <span className="block text-[10px] text-[#f3df88]/80">
+                            {isUr ? `${staffRatePct}% کمیشن` : `${staffRatePct}% Earned`}
+                          </span>
+                          <span className="font-mono font-black text-[#f3df88]">
+                            Rs. {estCommission.toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
