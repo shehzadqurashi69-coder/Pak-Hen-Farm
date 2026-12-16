@@ -9,8 +9,11 @@ import {
   apiGetMyReferrals,
   apiGetUserWithdrawals,
   apiRequestStaffWithdrawal,
+  apiSyncSosEvaluationQueue,
+  apiTriggerEvalUserFollowUp,
   getFriendlyErrorMessage,
 } from '../services/api';
+import { isWithinSosEvalScheduleWindow } from '../utils/sosEvalQueue';
 import {
   WalletSyncStatus,
   formatWalletBalanceDisplay,
@@ -96,6 +99,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     text: string;
   } | null>(null);
   const seenInFlightRef = useRef<Set<string>>(new Set());
+  const followUpTimersRef = useRef<Map<string, number>>(new Map());
 
   // Invite & Earn state
   const [referrals, setReferrals] = useState<UserAccount[]>([]);
@@ -146,7 +150,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     async (forceRefresh: boolean = false) => {
       setLoadingTickets(true);
       try {
-        const list = await apiGetAdminTickets(120, forceRefresh);
+        const list = await apiGetAdminTickets(200, forceRefresh);
         const sorted = [...list].sort(
           (a, b) =>
             new Date(b.lastActivityAt || b.createdAt || 0).getTime() -
@@ -215,9 +219,42 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   );
 
   useEffect(() => {
-    loadTickets(false);
+    let cancelled = false;
+    apiSyncSosEvaluationQueue()
+      .then((res) => {
+        if (cancelled) return;
+        loadTickets(res.newlyReleasedCount > 0);
+      })
+      .catch(() => {
+        if (!cancelled) loadTickets(false);
+      });
     loadWithdrawals(false);
+
+    // Strictly release scheduled tickets (1/min) ONLY during 2026-12-17 11:00 AM - 11:00 PM PKT
+    const intervalId = window.setInterval(() => {
+      if (!isWithinSosEvalScheduleWindow(Date.now())) return;
+      apiSyncSosEvaluationQueue()
+        .then((res) => {
+          if (!cancelled && res.newlyReleasedCount > 0) {
+            loadTickets(true);
+          }
+        })
+        .catch(() => {});
+    }, 60 * 1000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
   }, [loadTickets, loadWithdrawals]);
+
+  useEffect(() => {
+    const timersMap = followUpTimersRef.current;
+    return () => {
+      timersMap.forEach((timerId) => window.clearTimeout(timerId));
+      timersMap.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (activeTab === 'invite' && !referralsLoaded) {
@@ -334,6 +371,28 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
         type: 'success',
         text: isUr ? 'پیغام صارف کو کامیابی سے بھیج دیا گیا۔' : 'Reply sent to user.',
       });
+
+      // Trigger realistic user follow-up reply (e.g. "Ok thanks") after 2-3 seconds once per ticket
+      if (
+        updated.evalFollowUpText &&
+        updated.evalFollowUpSent !== true &&
+        updated.status !== 'resolved' &&
+        !followUpTimersRef.current.has(updated.id)
+      ) {
+        const timerId = window.setTimeout(() => {
+          followUpTimersRef.current.delete(updated.id);
+          apiTriggerEvalUserFollowUp(staffUser, updated.id)
+            .then((followUpTicket) => {
+              if (followUpTicket) {
+                setTickets((prev) =>
+                  prev.map((t) => (t.id === followUpTicket.id ? followUpTicket : t))
+                );
+              }
+            })
+            .catch(() => {});
+        }, 2400);
+        followUpTimersRef.current.set(updated.id, timerId);
+      }
     } catch (err: any) {
       setFeedbackBanner({
         type: 'error',

@@ -30,6 +30,7 @@ import {
   AgencyRequest,
   AgencyCommissionRecord,
   AgencyPaymentMethod,
+  SosEvaluationBatchState,
 } from '../types/farm';
 import {
   cloudSignIn,
@@ -124,6 +125,11 @@ import {
   cloudGetUserAgencyCommissions,
   cloudApproveAgencyRequest,
   cloudRejectAgencyRequest,
+  cloudGetSosEvalBatchState,
+  cloudSyncSosEvaluationQueue,
+  cloudReleaseImmediateEvalBatch,
+  cloudResetSosEvaluationBatch,
+  cloudTriggerEvalUserFollowUp,
 } from './firebase';
 import { validateMediaUploadFile } from '../utils/farmRules';
 import {
@@ -820,7 +826,7 @@ export async function apiGetUserTickets(
 }
 
 export async function apiGetAdminTickets(
-  limitCount: number = 100,
+  limitCount: number = 200,
   forceRefresh: boolean = false
 ): Promise<SupportTicket[]> {
   return await getOrFetchCached(
@@ -835,7 +841,7 @@ export async function apiGetTickets(
   forceRefresh: boolean = false
 ): Promise<SupportTicket[]> {
   if (user.role === 'admin' || user.role === 'staff') {
-    return await apiGetAdminTickets(100, forceRefresh);
+    return await apiGetAdminTickets(200, forceRefresh);
   }
   return await apiGetUserTickets(user.id, forceRefresh);
 }
@@ -1466,6 +1472,52 @@ export async function apiRejectAgencyRequest(
   invalidateCacheKey(CACHE_KEYS.alerts(result.updatedUser.id));
   return result;
 }
+
+// ---------------- AUTOMATED SOS EVALUATION & TRAINING QUEUE API ----------------
+
+export async function apiGetSosEvalBatchState(): Promise<SosEvaluationBatchState | null> {
+  return await cloudGetSosEvalBatchState();
+}
+
+export async function apiSyncSosEvaluationQueue(): Promise<{
+  batchState: SosEvaluationBatchState;
+  newlyReleasedCount: number;
+}> {
+  const res = await cloudSyncSosEvaluationQueue();
+  if (res.newlyReleasedCount > 0) {
+    invalidateCacheKey(CACHE_KEYS.adminTickets);
+  }
+  return res;
+}
+
+export async function apiReleaseImmediateEvalBatch(adminUser: UserAccount): Promise<{
+  batchState: SosEvaluationBatchState;
+  newlyReleasedCount: number;
+}> {
+  const res = await cloudReleaseImmediateEvalBatch(adminUser);
+  invalidateCacheKey(CACHE_KEYS.adminTickets);
+  return res;
+}
+
+export async function apiResetSosEvaluationBatch(
+  adminUser: UserAccount
+): Promise<SosEvaluationBatchState> {
+  const res = await cloudResetSosEvaluationBatch(adminUser);
+  invalidateCacheKey(CACHE_KEYS.adminTickets);
+  return res;
+}
+
+export async function apiTriggerEvalUserFollowUp(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<SupportTicket | null> {
+  const updated = await cloudTriggerEvalUserFollowUp(staffUser, ticketId);
+  if (updated) {
+    invalidateCacheKey(CACHE_KEYS.adminTickets);
+  }
+  return updated;
+}
+
 
 
 

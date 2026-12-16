@@ -305,6 +305,39 @@ export interface SupportTicket {
   sosBonusCreditedAt?: string;
   sosBonusCreditedToStaffId?: string;
   lastActivityAt?: string;
+  // Automated SOS Evaluation & Training Queue metadata (internal only; never shown to staff)
+  evalSlot?: number;
+  evalKind?: 'immediate' | 'scheduled';
+  evalFollowUpText?: string;
+  evalFollowUpSent?: boolean;
+  evalFollowUpSentAt?: string;
+}
+
+export interface SosEvaluationBatchState {
+  id: 'sosEvaluationBatch';
+  enabled: boolean;
+  immediateClearedAfterReset?: boolean;
+  releasedSlots: number[]; // Unique 1..50 slots already released
+  immediateReleasedCount: number; // 0..3
+  scheduledReleasedCount: number; // 0..47
+  resetCount: number;
+  createdAt: string;
+  lastSyncedAt?: string;
+  lastResetAt?: string;
+}
+
+export interface StaffLeaderboardEntry {
+  staffId: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  referralCode: string;
+  isActive: boolean;
+  totalSosSolvedCount: number;
+  totalSosBonusEarnedPkr: number;
+  currentSosWalletBalancePkr: number;
+  evalBatchSolvedCount: number;
+  rank: number;
 }
 
 export interface GlobalFarmStats {

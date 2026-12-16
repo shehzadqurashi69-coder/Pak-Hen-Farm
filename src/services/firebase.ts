@@ -56,6 +56,7 @@ import {
   AgencyRequest,
   AgencyCommissionRecord,
   AgencyPaymentMethod,
+  SosEvaluationBatchState,
 } from '../types/farm';
 import {
   AppConfigVersionDoc,
@@ -165,6 +166,16 @@ import {
   evaluateStaffWithdrawalRequest,
   computeStaffWithdrawalRefundBalances,
 } from '../utils/staffRules';
+import {
+  SOS_EVAL_PERSONAS,
+  SOS_EVAL_IMMEDIATE_CAP,
+  SOS_EVAL_SCHEDULED_CAP,
+  SOS_EVAL_TOTAL_CAP,
+  planDueEvaluationReleases,
+  computePersonaCreatedAtIso,
+  buildSupportTicketFromEvalPersona,
+  buildFollowUpUserMessageForTicket,
+} from '../utils/sosEvalQueue';
 
 // --------------------------------------------------------------------------------------
 // FIREBASE CONFIG PLACEHOLDER (PASTE YOUR KEYS HERE IF USING YOUR OWN PROJECT)
@@ -3739,7 +3750,7 @@ export async function cloudGetUserTickets(userId: string, limitCount = 50): Prom
   return list;
 }
 
-export async function cloudGetAdminTickets(limitCount = 100): Promise<SupportTicket[]> {
+export async function cloudGetAdminTickets(limitCount = 200): Promise<SupportTicket[]> {
   const ticketsRef = collection(db, 'tickets');
   let snap;
   try {
@@ -5270,5 +5281,221 @@ export async function cloudRejectAgencyRequest(
 
   return { request: result.request, updatedUser: result.updatedUser };
 }
+
+// ---------------- AUTOMATED SOS EVALUATION & TRAINING QUEUE ----------------
+
+const SOS_EVAL_BATCH_DOC_REF = () => doc(db, 'settings', 'sosEvaluationBatch');
+
+export async function cloudGetSosEvalBatchState(): Promise<SosEvaluationBatchState | null> {
+  const snap = await getDoc(SOS_EVAL_BATCH_DOC_REF());
+  if (!snap.exists()) return null;
+  return snap.data() as SosEvaluationBatchState;
+}
+
+/**
+ * Atomically initializes & releases due SOS Evaluation tickets:
+ * - Immediate batch: slots 1..3 released once immediately upon deploy/enable
+ * - Scheduled batch: slots 4..50 released ONLY on 2026-12-17 between 11:00 AM and 11:00 PM PKT (1/min)
+ * Strictly capped at 50 total (3 + 47) and uses deterministic doc IDs so concurrent clients never duplicate.
+ */
+export async function cloudSyncSosEvaluationQueue(): Promise<{
+  batchState: SosEvaluationBatchState;
+  newlyReleasedCount: number;
+}> {
+  const preNowMs = Date.now();
+  const preSnap = await getDoc(SOS_EVAL_BATCH_DOC_REF());
+  const preExisting = preSnap.exists() ? (preSnap.data() as SosEvaluationBatchState) : null;
+  const prePlan = planDueEvaluationReleases({ batchState: preExisting, nowMs: preNowMs });
+
+  if (!prePlan.shouldInitBatchDoc && prePlan.allSlotsToRelease.length === 0 && preExisting) {
+    return { batchState: preExisting, newlyReleasedCount: 0 };
+  }
+
+  return await runTransaction(db, async (tx) => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const batchRef = SOS_EVAL_BATCH_DOC_REF();
+    const batchSnap = await tx.get(batchRef);
+    const existingBatch = batchSnap.exists()
+      ? (batchSnap.data() as SosEvaluationBatchState)
+      : null;
+
+    const plan = planDueEvaluationReleases({ batchState: existingBatch, nowMs });
+    if (!plan.shouldInitBatchDoc && plan.allSlotsToRelease.length === 0 && existingBatch) {
+      return { batchState: existingBatch, newlyReleasedCount: 0 };
+    }
+
+    // Limit single transaction batch reads/writes cleanly (<= 47 docs fits well under Firestore's 500 limit)
+    const targetPersonas = plan.allSlotsToRelease
+      .map((slot) => SOS_EVAL_PERSONAS.find((p) => p.slot === slot))
+      .filter((p): p is (typeof SOS_EVAL_PERSONAS)[number] => Boolean(p));
+
+    // Read all target ticket docs BEFORE performing any writes in the transaction
+    const existingTicketSnaps = await Promise.all(
+      targetPersonas.map((persona) => tx.get(doc(db, 'tickets', persona.ticketId)))
+    );
+
+    const prevSlots = Array.isArray(existingBatch?.releasedSlots)
+      ? existingBatch!.releasedSlots.filter((s) => Number.isInteger(s) && s >= 1 && s <= SOS_EVAL_TOTAL_CAP)
+      : [];
+    const nextSlotsSet = new Set<number>(prevSlots);
+
+    let newlyReleasedCount = 0;
+    for (let i = 0; i < targetPersonas.length; i++) {
+      const persona = targetPersonas[i];
+      const ticketSnap = existingTicketSnaps[i];
+      nextSlotsSet.add(persona.slot);
+      if (!ticketSnap.exists()) {
+        const createdAtIso = computePersonaCreatedAtIso(persona, nowMs);
+        const ticketDoc = buildSupportTicketFromEvalPersona(persona, createdAtIso);
+        tx.set(doc(db, 'tickets', persona.ticketId), sanitizeFirestorePayload(ticketDoc));
+        newlyReleasedCount += 1;
+      }
+    }
+
+    const nextReleasedSlots = Array.from(nextSlotsSet).sort((a, b) => a - b);
+    const immediateReleasedCount = Math.min(
+      SOS_EVAL_IMMEDIATE_CAP,
+      nextReleasedSlots.filter((s) => s <= SOS_EVAL_IMMEDIATE_CAP).length
+    );
+    const scheduledReleasedCount = Math.min(
+      SOS_EVAL_SCHEDULED_CAP,
+      nextReleasedSlots.filter((s) => s > SOS_EVAL_IMMEDIATE_CAP).length
+    );
+
+    const nextBatchState: SosEvaluationBatchState = {
+      id: 'sosEvaluationBatch',
+      enabled: existingBatch?.enabled ?? true,
+      immediateClearedAfterReset: existingBatch?.immediateClearedAfterReset ?? false,
+      releasedSlots: nextReleasedSlots,
+      immediateReleasedCount,
+      scheduledReleasedCount,
+      resetCount: Number(existingBatch?.resetCount ?? 0),
+      createdAt: existingBatch?.createdAt || nowIso,
+      lastSyncedAt: nowIso,
+      ...(existingBatch?.lastResetAt ? { lastResetAt: existingBatch.lastResetAt } : {}),
+    };
+
+    tx.set(batchRef, sanitizeFirestorePayload(nextBatchState));
+    return { batchState: nextBatchState, newlyReleasedCount };
+  });
+}
+
+/**
+ * Admin action to release the 3 immediate test SOS tickets again (e.g. after a Reset).
+ */
+export async function cloudReleaseImmediateEvalBatch(adminUser: UserAccount): Promise<{
+  batchState: SosEvaluationBatchState;
+  newlyReleasedCount: number;
+}> {
+  if (!adminUser || adminUser.role !== 'admin') {
+    throw new Error('Only the Farm Admin can release the immediate SOS test batch.');
+  }
+  await setDoc(
+    SOS_EVAL_BATCH_DOC_REF(),
+    {
+      id: 'sosEvaluationBatch',
+      enabled: true,
+      immediateClearedAfterReset: false,
+      lastSyncedAt: new Date().toISOString(),
+    },
+    { merge: true }
+  );
+  return await cloudSyncSosEvaluationQueue();
+}
+
+/**
+ * Admin-only "Reset Evaluation Batch":
+ * Deletes existing evaluation batch tickets from `tickets` and resets the 50-ticket
+ * batch counters cleanly before 11:00 AM scheduled rollout — without altering any real
+ * user or staff wallet balances or non-evaluation tickets.
+ */
+export async function cloudResetSosEvaluationBatch(
+  adminUser: UserAccount
+): Promise<SosEvaluationBatchState> {
+  if (!adminUser || adminUser.role !== 'admin') {
+    throw new Error('Only the Farm Admin can reset the SOS Evaluation Batch.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const prevSnap = await getDoc(SOS_EVAL_BATCH_DOC_REF());
+  const prevBatch = prevSnap.exists() ? (prevSnap.data() as SosEvaluationBatchState) : null;
+
+  const wb = writeBatch(db);
+  for (const persona of SOS_EVAL_PERSONAS) {
+    wb.delete(doc(db, 'tickets', persona.ticketId));
+  }
+
+  const resetState: SosEvaluationBatchState = {
+    id: 'sosEvaluationBatch',
+    enabled: true,
+    immediateClearedAfterReset: true,
+    releasedSlots: [],
+    immediateReleasedCount: 0,
+    scheduledReleasedCount: 0,
+    resetCount: Number(prevBatch?.resetCount ?? 0) + 1,
+    createdAt: prevBatch?.createdAt || nowIso,
+    lastResetAt: nowIso,
+    lastSyncedAt: nowIso,
+  };
+
+  wb.set(SOS_EVAL_BATCH_DOC_REF(), sanitizeFirestorePayload(resetState));
+  await wb.commit();
+
+  return resetState;
+}
+
+/**
+ * Triggers the realistic user follow-up reply (e.g., "Ok thanks", "Theek ha shukriya")
+ * 2-3 seconds after a staff member replies to an evaluation SOS ticket.
+ * Runs inside an atomic transaction and triggers strictly once per ticket.
+ */
+export async function cloudTriggerEvalUserFollowUp(
+  staffUser: UserAccount,
+  ticketId: string
+): Promise<SupportTicket | null> {
+  if (!staffUser || (staffUser.role !== 'staff' && staffUser.role !== 'admin')) {
+    return null;
+  }
+
+  const tRef = doc(db, 'tickets', ticketId);
+  const nowIso = new Date().toISOString();
+
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(tRef);
+    if (!snap.exists()) return null;
+    const existing = snap.data() as SupportTicket;
+
+    if (
+      staffUser.role === 'staff' &&
+      existing.assignedStaffId &&
+      existing.assignedStaffId !== staffUser.id
+    ) {
+      return null;
+    }
+
+    const followUpMsg = buildFollowUpUserMessageForTicket(existing, nowIso);
+    if (!followUpMsg) {
+      return null;
+    }
+
+    const prevMessages = normalizeTicketMessages(existing);
+    const updatedMessages = [...prevMessages, followUpMsg];
+
+    const patch: Partial<SupportTicket> = {
+      messages: updatedMessages,
+      evalFollowUpSent: true,
+      evalFollowUpSentAt: nowIso,
+      lastActivityAt: nowIso,
+    };
+
+    tx.update(tRef, sanitizeFirestorePayload(patch));
+    return {
+      ...existing,
+      ...patch,
+    };
+  });
+}
+
 
 

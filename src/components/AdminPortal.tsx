@@ -17,6 +17,7 @@ import {
   DailyFarmRecord,
   AdminNotification,
   AgencyRequest,
+  SosEvaluationBatchState,
 } from '../types/farm';
 import {
   apiGetAdminOrders,
@@ -68,8 +69,10 @@ import {
   apiGetStaffMembers,
   apiGetAdminAgencyRequests,
   apiAdminUnlockOrReassignTicket,
+  apiSyncSosEvaluationQueue,
   getFriendlyErrorMessage,
 } from '../services/api';
+import { isWithinSosEvalScheduleWindow } from '../utils/sosEvalQueue';
 import { AppConfigVersionDoc } from '../utils/smartConfigCache';
 import { AdminDailyFarmRecordPanel } from './AdminDailyFarmRecordPanel';
 import { AdminTransparencyLedger } from './AdminTransparencyLedger';
@@ -274,6 +277,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const [ticketSuccessMsg, setTicketSuccessMsg] = useState<string | null>(null);
   const [ticketLockActionId, setTicketLockActionId] = useState<string | null>(null);
   const [reassignStaffMap, setReassignStaffMap] = useState<Record<string, string>>({});
+  const [evalBatchState, setEvalBatchState] = useState<SosEvaluationBatchState | null>(null);
 
   // Search filter for Orders (Search by TxID / Name)
   const [orderTxidSearch, setOrderTxidSearch] = useState('');
@@ -422,8 +426,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             break;
           }
           case 'sos_inbox': {
+            const syncRes = await apiSyncSosEvaluationQueue();
+            setEvalBatchState(syncRes.batchState);
             const [liveTickets, liveStaff] = await Promise.all([
-              apiGetAdminTickets(100, forceRefresh),
+              apiGetAdminTickets(200, forceRefresh || syncRes.newlyReleasedCount > 0),
               apiGetStaffMembers(100, forceRefresh),
             ]);
             setTickets(liveTickets);
@@ -485,8 +491,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             break;
           }
           case 'manage_staff': {
-            const liveStaff = await apiGetStaffMembers(100, forceRefresh);
+            const syncRes = await apiSyncSosEvaluationQueue();
+            setEvalBatchState(syncRes.batchState);
+            const [liveStaff, liveTickets] = await Promise.all([
+              apiGetStaffMembers(100, forceRefresh),
+              apiGetAdminTickets(200, forceRefresh || syncRes.newlyReleasedCount > 0),
+            ]);
             setStaffMembers(liveStaff);
+            setTickets(liveTickets);
             break;
           }
           case 'agency_requests': {
@@ -528,6 +540,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   useEffect(() => {
     loadTabData(activeTab, false);
   }, [activeTab, adminUser.id, loadTabData]);
+
+  // Scheduled 1/min release checker strictly active on 2026-12-17 11:00 AM - 11:00 PM PKT
+  useEffect(() => {
+    if (activeTab !== 'manage_staff' && activeTab !== 'sos_inbox') return;
+    if (!isWithinSosEvalScheduleWindow(Date.now())) return;
+    const timer = window.setInterval(() => {
+      if (!isWithinSosEvalScheduleWindow(Date.now())) return;
+      apiSyncSosEvaluationQueue()
+        .then((res) => {
+          setEvalBatchState(res.batchState);
+          if (res.newlyReleasedCount > 0) {
+            loadTabData(activeTab, true);
+          }
+        })
+        .catch(() => {});
+    }, 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, loadTabData]);
 
   // Bounded real-time listeners for Admin Alerts & Capital Exit Notices (surfaces existing active notices + live submissions/cancellations immediately)
   useEffect(() => {
@@ -2275,11 +2305,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
       </div>
 
-      {/* TAB: MANAGE STAFF (ADMIN REGISTRATION + TWO WALLETS OVERVIEW) */}
+      {/* TAB: MANAGE STAFF (ADMIN REGISTRATION + LEADERBOARD + TWO WALLETS OVERVIEW) */}
       {activeTab === 'manage_staff' && (
         <AdminManageStaffPanel
           adminUser={adminUser}
           staffMembers={staffMembers}
+          tickets={tickets}
+          evalBatchState={evalBatchState}
           lang={lang}
           isRefreshing={isRefreshingTab}
           onRefresh={() => loadTabData('manage_staff', true)}
@@ -2289,6 +2321,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           onStaffUpdated={(updated) => {
             setStaffMembers((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
           }}
+          onEvalBatchUpdated={(nextBatch) => setEvalBatchState(nextBatch)}
+          onTicketsChanged={() => loadTabData('manage_staff', true)}
         />
       )}
 

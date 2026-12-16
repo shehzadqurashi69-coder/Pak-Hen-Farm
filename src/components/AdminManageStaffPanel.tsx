@@ -1,5 +1,9 @@
 import React, { useState } from 'react';
-import { UserAccount } from '../types/farm';
+import {
+  SosEvaluationBatchState,
+  SupportTicket,
+  UserAccount,
+} from '../types/farm';
 import {
   apiRegisterStaffMember,
   apiUpdateStaffStatus,
@@ -11,6 +15,7 @@ import {
   isStaffAccountActive,
   validateStaffRegistrationInput,
 } from '../utils/staffRules';
+import { AdminSosEvaluationPanel } from './AdminSosEvaluationPanel';
 import {
   UserPlus,
   Users,
@@ -37,21 +42,29 @@ import {
 interface AdminManageStaffPanelProps {
   adminUser: UserAccount;
   staffMembers: UserAccount[];
+  tickets?: SupportTicket[];
+  evalBatchState?: SosEvaluationBatchState | null;
   lang: 'en' | 'ur';
   isRefreshing: boolean;
   onRefresh: () => void;
   onStaffCreated: (staff: UserAccount) => void;
   onStaffUpdated: (staff: UserAccount) => void;
+  onEvalBatchUpdated?: (next: SosEvaluationBatchState) => void;
+  onTicketsChanged?: () => void;
 }
 
 export const AdminManageStaffPanel: React.FC<AdminManageStaffPanelProps> = ({
   adminUser,
   staffMembers,
+  tickets = [],
+  evalBatchState = null,
   lang,
   isRefreshing,
   onRefresh,
   onStaffCreated,
   onStaffUpdated,
+  onEvalBatchUpdated,
+  onTicketsChanged,
 }) => {
   const isUr = lang === 'ur';
 
@@ -210,6 +223,19 @@ export const AdminManageStaffPanel: React.FC<AdminManageStaffPanelProps> = ({
           </p>
         </div>
       </div>
+
+      {/* 50-Ticket SOS Evaluation Queue Controls & Staff SOS Performance Leaderboard */}
+      <AdminSosEvaluationPanel
+        adminUser={adminUser}
+        staffMembers={staffMembers}
+        tickets={tickets}
+        batchState={evalBatchState}
+        lang={lang}
+        isRefreshing={isRefreshing}
+        onRefreshAll={onRefresh}
+        onBatchStateUpdated={(next) => onEvalBatchUpdated?.(next)}
+        onTicketsChanged={onTicketsChanged}
+      />
 
       {/* Feedback Alerts */}
       {errorMsg && (
