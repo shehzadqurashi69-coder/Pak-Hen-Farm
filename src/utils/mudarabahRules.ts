@@ -2429,6 +2429,7 @@ export function buildAdminTransparencySummary(
   let paidWithdrawalsPkr = 0;
 
   for (const w of withdrawals) {
+    if (w.walletType === 'staff_combined') continue;
     const amt = Number(w.amount) || 0;
     if (w.status === 'paid') {
       paidWithdrawalsCount += 1;

@@ -2952,13 +2952,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#d4af37]/20 pb-3">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-base font-extrabold text-[#d4af37]">
                           Rs. {w.amount.toLocaleString()}
                         </span>
-                        <span className="text-xs text-[#f3df88]">
-                          ({w.eggsEquivalent} Eggs)
-                        </span>
+                        {w.walletType === 'staff_combined' ? (
+                          <span className="rounded-full border border-[#d4af37]/50 bg-[#d4af37]/15 px-2.5 py-0.5 text-[10px] font-black text-[#f3df88]">
+                            {isUr ? 'اسٹاف پے آؤٹ (انوائٹ + SOS)' : 'Staff Payout (Invite + SOS)'}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-[#f3df88]">
+                            ({w.eggsEquivalent} Eggs)
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-[#f4efe6]/60 mt-0.5">
                         {w.userName} ({w.userEmail}) • User ID: {w.userId}
@@ -2986,11 +2992,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
                   <div className="rounded-2xl bg-[#051a10]/70 p-3 text-xs space-y-1">
                     <div className="text-[#f3df88] font-bold">
-                      Easypaisa Payout Target:
+                      {w.payoutMethod || 'Easypaisa'} Payout Target:
                     </div>
                     <div className="font-mono text-sm text-[#f4efe6] font-bold">
                       {w.easypaisaNumber} ({w.easypaisaTitle})
                     </div>
+                    {w.walletType === 'staff_combined' && (
+                      <div className="text-[11px] text-emerald-300/90 font-mono">
+                        Invite Wallet: -Rs. {Number(w.deductedFromInviteWallet || 0).toLocaleString()} • SOS Wallet: -Rs.{' '}
+                        {Number(w.deductedFromSosWallet || 0).toLocaleString()}
+                      </div>
+                    )}
                     <div className="text-[11px] text-[#f4efe6]/50">
                       Requested: {new Date(w.requestedAt).toLocaleString()}
                     </div>

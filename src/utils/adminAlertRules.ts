@@ -128,6 +128,9 @@ export function buildAdminAlertFromWithdrawalSubmission(
     ? getUserAssignedShedIds({ activeHens: user.activeHens ?? 0, packages: user.packages ?? [] }, now)
     : [];
 
+  const isStaff = withdrawal.walletType === 'staff_combined';
+  const gateway = withdrawal.payoutMethod || user?.paymentGateway || 'Easypaisa';
+
   return {
     id: `ADMALERT-WDR-${withdrawal.id}`,
     type: 'withdrawal_submitted',
@@ -137,15 +140,23 @@ export function buildAdminAlertFromWithdrawalSubmission(
     userEmail,
     userPhone,
     amountPkr: amount,
-    payoutGateway: user?.paymentGateway || 'Easypaisa',
+    payoutGateway: gateway,
     payoutAccountNumber: withdrawal.easypaisaNumber,
     payoutAccountTitle: withdrawal.easypaisaTitle,
     shedIds,
     activeHens: Math.max(0, Number(user?.activeHens) || 0),
-    titleEn: `New Withdrawal Request: Rs. ${amount.toLocaleString()} (${withdrawal.id})`,
-    titleUr: `نئی نکلوائی کی درخواست: Rs. ${amount.toLocaleString()} (${withdrawal.id})`,
-    messageEn: `${userName} (${userPhone || userEmail || withdrawal.userId}) requested a profit withdrawal of Rs. ${amount.toLocaleString()} to ${withdrawal.easypaisaTitle} (${withdrawal.easypaisaNumber}).`,
-    messageUr: `${userName} (${userPhone || userEmail || withdrawal.userId}) نے ${withdrawal.easypaisaTitle} (${withdrawal.easypaisaNumber}) پر Rs. ${amount.toLocaleString()} نکلوانے کی درخواست جمع کروائی۔`,
+    titleEn: isStaff
+      ? `New Staff Withdrawal Request: Rs. ${amount.toLocaleString()} (${withdrawal.id})`
+      : `New Withdrawal Request: Rs. ${amount.toLocaleString()} (${withdrawal.id})`,
+    titleUr: isStaff
+      ? `نئی اسٹاف نکلوائی کی درخواست: Rs. ${amount.toLocaleString()} (${withdrawal.id})`
+      : `نئی نکلوائی کی درخواست: Rs. ${amount.toLocaleString()} (${withdrawal.id})`,
+    messageEn: isStaff
+      ? `Staff Member ${userName} (${userPhone || userEmail || withdrawal.userId}) requested a combined Invite + SOS wallet withdrawal of Rs. ${amount.toLocaleString()} via ${gateway} to ${withdrawal.easypaisaTitle} (${withdrawal.easypaisaNumber}).`
+      : `${userName} (${userPhone || userEmail || withdrawal.userId}) requested a profit withdrawal of Rs. ${amount.toLocaleString()} to ${withdrawal.easypaisaTitle} (${withdrawal.easypaisaNumber}).`,
+    messageUr: isStaff
+      ? `اسٹاف ممبر ${userName} (${userPhone || userEmail || withdrawal.userId}) نے ${gateway} (${withdrawal.easypaisaTitle} • ${withdrawal.easypaisaNumber}) پر مجموعی انوائٹ + SOS والٹس سے Rs. ${amount.toLocaleString()} نکلوانے کی درخواست جمع کروائی۔`
+      : `${userName} (${userPhone || userEmail || withdrawal.userId}) نے ${withdrawal.easypaisaTitle} (${withdrawal.easypaisaNumber}) پر Rs. ${amount.toLocaleString()} نکلوانے کی درخواست جمع کروائی۔`,
     createdAt: withdrawal.requestedAt || now.toISOString(),
     read: false,
   };

@@ -248,8 +248,8 @@ export interface WithdrawalRequest {
   userId: string;
   userName: string;
   userEmail: string;
-  amount: number; // in PKR (Rs. 300 to Rs. 30,000)
-  eggsEquivalent: number; // amount / 30
+  amount: number; // in PKR
+  eggsEquivalent: number; // amount / 30 (0 for staff combined wallet payouts)
   easypaisaNumber: string;
   easypaisaTitle: string;
   status: WithdrawalStatus;
@@ -257,6 +257,10 @@ export interface WithdrawalRequest {
   processedAt?: string;
   adminNote?: string;
   deductedFromWallet?: boolean;
+  walletType?: 'investor_main' | 'staff_combined';
+  payoutMethod?: 'JazzCash' | 'Easypaisa';
+  deductedFromInviteWallet?: number;
+  deductedFromSosWallet?: number;
 }
 
 export interface SupportTicketMessage {

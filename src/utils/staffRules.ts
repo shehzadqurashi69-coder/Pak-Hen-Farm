@@ -403,3 +403,194 @@ export function evaluateSosSolvedBonusEligibility(
   };
 }
 
+export const STAFF_MIN_WITHDRAWAL_PKR = 25;
+export type StaffPayoutMethod = 'JazzCash' | 'Easypaisa';
+
+export interface StaffWalletBreakdown {
+  inviteWalletBalance: number;
+  sosWalletBalance: number;
+  combinedWithdrawableBalance: number;
+}
+
+/**
+ * Calculates live Staff balances across Invite Commission Wallet + SOS Bonus Wallet.
+ */
+export function getStaffWalletBreakdown(
+  staffUser: Pick<UserAccount, 'staffInviteWalletBalance' | 'staffSosWalletBalance'> | null | undefined
+): StaffWalletBreakdown {
+  const inviteWalletBalance = Math.max(
+    0,
+    Math.round(Number(staffUser?.staffInviteWalletBalance ?? 0) || 0)
+  );
+  const sosWalletBalance = Math.max(
+    0,
+    Math.round(Number(staffUser?.staffSosWalletBalance ?? 0) || 0)
+  );
+  return {
+    inviteWalletBalance,
+    sosWalletBalance,
+    combinedWithdrawableBalance: inviteWalletBalance + sosWalletBalance,
+  };
+}
+
+export interface StaffWithdrawalPlan {
+  valid: boolean;
+  errorEn?: string;
+  errorUr?: string;
+  amount: number;
+  payoutMethod: StaffPayoutMethod;
+  cleanAccountNumber: string;
+  cleanAccountTitle: string;
+  inviteWalletBalanceBefore: number;
+  sosWalletBalanceBefore: number;
+  combinedBalanceBefore: number;
+  deductedFromSosWallet: number;
+  deductedFromInviteWallet: number;
+  nextSosWalletBalance: number;
+  nextInviteWalletBalance: number;
+  nextCombinedBalance: number;
+}
+
+/**
+ * Validates a Staff withdrawal request against the combined withdrawable balance
+ * (Invite Commission Wallet + SOS Bonus Wallet) and computes a deterministic,
+ * non-negative deduction split across both wallets.
+ */
+export function evaluateStaffWithdrawalRequest(params: {
+  staffUser: Pick<UserAccount, 'role' | 'staffActive' | 'status' | 'staffInviteWalletBalance' | 'staffSosWalletBalance'>;
+  amount: number;
+  payoutMethod: StaffPayoutMethod;
+  accountNumber: string;
+  accountTitle: string;
+}): StaffWithdrawalPlan {
+  const breakdown = getStaffWalletBreakdown(params.staffUser);
+  const requestedAmount = Math.round(Number(params.amount) || 0);
+  const payoutMethod: StaffPayoutMethod =
+    params.payoutMethod === 'JazzCash' ? 'JazzCash' : 'Easypaisa';
+  const cleanAccountNumber = String(params.accountNumber || '').trim();
+  const cleanAccountTitle = String(params.accountTitle || '').trim();
+
+  const fail = (errorEn: string, errorUr: string): StaffWithdrawalPlan => ({
+    valid: false,
+    errorEn,
+    errorUr,
+    amount: requestedAmount,
+    payoutMethod,
+    cleanAccountNumber,
+    cleanAccountTitle,
+    inviteWalletBalanceBefore: breakdown.inviteWalletBalance,
+    sosWalletBalanceBefore: breakdown.sosWalletBalance,
+    combinedBalanceBefore: breakdown.combinedWithdrawableBalance,
+    deductedFromSosWallet: 0,
+    deductedFromInviteWallet: 0,
+    nextSosWalletBalance: breakdown.sosWalletBalance,
+    nextInviteWalletBalance: breakdown.inviteWalletBalance,
+    nextCombinedBalance: breakdown.combinedWithdrawableBalance,
+  });
+
+  if (params.staffUser.role !== 'staff') {
+    return fail(
+      'Only authorized staff accounts can submit a Staff withdrawal request.',
+      'صرف مجاز اسٹاف اکاؤنٹس ہی اسٹاف نکلوائی کی درخواست جمع کروا سکتے ہیں۔'
+    );
+  }
+
+  if (!isStaffAccountActive(params.staffUser)) {
+    return fail(
+      'Your staff account is currently inactive or suspended. Withdrawals are locked.',
+      'آپ کا اسٹاف اکاؤنٹ فی الحال غیر فعال یا معطل ہے۔ نکلوائی بند ہے۔'
+    );
+  }
+
+  if (breakdown.combinedWithdrawableBalance < STAFF_MIN_WITHDRAWAL_PKR) {
+    return fail(
+      `Minimum Rs. ${STAFF_MIN_WITHDRAWAL_PKR} combined balance is required to withdraw (available: Rs. ${breakdown.combinedWithdrawableBalance.toLocaleString()}).`,
+      `نکلوائی کے لیے کم از کم ${STAFF_MIN_WITHDRAWAL_PKR} روپے مجموعی بیلنس ضروری ہے (موجودہ بیلنس: ${breakdown.combinedWithdrawableBalance.toLocaleString()} روپے)۔`
+    );
+  }
+
+  if (!Number.isFinite(requestedAmount) || requestedAmount < STAFF_MIN_WITHDRAWAL_PKR) {
+    return fail(
+      `Please enter a valid withdrawal amount of at least Rs. ${STAFF_MIN_WITHDRAWAL_PKR}.`,
+      `براہ کرم کم از کم ${STAFF_MIN_WITHDRAWAL_PKR} روپے کی درست نکلوائی رقم درج کریں۔`
+    );
+  }
+
+  if (requestedAmount > breakdown.combinedWithdrawableBalance) {
+    return fail(
+      `Requested amount (Rs. ${requestedAmount.toLocaleString()}) exceeds your combined available balance of Rs. ${breakdown.combinedWithdrawableBalance.toLocaleString()}.`,
+      `درخواست کردہ رقم (${requestedAmount.toLocaleString()} روپے) آپ کے مجموعی دستیاب بیلنس (${breakdown.combinedWithdrawableBalance.toLocaleString()} روپے) سے زیادہ ہے۔`
+    );
+  }
+
+  if (cleanAccountTitle.length < 2) {
+    return fail(
+      'Please enter the payout account holder name / title.',
+      'براہ کرم ادائیگی حاصل کرنے والے اکاؤنٹ ہولڈر کا نام / ٹائٹل درج کریں۔'
+    );
+  }
+
+  const normalizedDigits = normalizeStaffPhone(cleanAccountNumber);
+  if (!normalizedDigits || normalizedDigits.length < 10) {
+    return fail(
+      `Please enter a valid ${payoutMethod} mobile/account number (at least 10 digits).`,
+      `براہ کرم درست ${payoutMethod} موبائل یا اکاؤنٹ نمبر درج کریں (کم از کم 10 ہندسے)۔`
+    );
+  }
+
+  // Deduct cleanly from SOS Bonus Wallet first, then remaining from Invite Commission Wallet
+  const deductedFromSosWallet = Math.min(breakdown.sosWalletBalance, requestedAmount);
+  const deductedFromInviteWallet = requestedAmount - deductedFromSosWallet;
+  const nextSosWalletBalance = breakdown.sosWalletBalance - deductedFromSosWallet;
+  const nextInviteWalletBalance = breakdown.inviteWalletBalance - deductedFromInviteWallet;
+
+  return {
+    valid: true,
+    amount: requestedAmount,
+    payoutMethod,
+    cleanAccountNumber,
+    cleanAccountTitle,
+    inviteWalletBalanceBefore: breakdown.inviteWalletBalance,
+    sosWalletBalanceBefore: breakdown.sosWalletBalance,
+    combinedBalanceBefore: breakdown.combinedWithdrawableBalance,
+    deductedFromSosWallet,
+    deductedFromInviteWallet,
+    nextSosWalletBalance,
+    nextInviteWalletBalance,
+    nextCombinedBalance: nextSosWalletBalance + nextInviteWalletBalance,
+  };
+}
+
+/**
+ * Computes exact refund balances across both staff wallets when an Admin rejects
+ * a pending staff withdrawal request.
+ */
+export function computeStaffWithdrawalRefundBalances(params: {
+  currentInviteWalletBalance: number;
+  currentSosWalletBalance: number;
+  withdrawalAmount: number;
+  deductedFromInviteWallet?: number;
+  deductedFromSosWallet?: number;
+}): StaffWalletBreakdown {
+  const currentInvite = Math.max(0, Math.round(Number(params.currentInviteWalletBalance) || 0));
+  const currentSos = Math.max(0, Math.round(Number(params.currentSosWalletBalance) || 0));
+  const hasExplicitSplit =
+    params.deductedFromInviteWallet !== undefined || params.deductedFromSosWallet !== undefined;
+
+  const refundInvite = hasExplicitSplit
+    ? Math.max(0, Math.round(Number(params.deductedFromInviteWallet) || 0))
+    : 0;
+  const refundSos = hasExplicitSplit
+    ? Math.max(0, Math.round(Number(params.deductedFromSosWallet) || 0))
+    : Math.max(0, Math.round(Number(params.withdrawalAmount) || 0));
+
+  const nextInvite = currentInvite + refundInvite;
+  const nextSos = currentSos + refundSos;
+  return {
+    inviteWalletBalance: nextInvite,
+    sosWalletBalance: nextSos,
+    combinedWithdrawableBalance: nextInvite + nextSos,
+  };
+}
+
+

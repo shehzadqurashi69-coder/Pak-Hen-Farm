@@ -13,6 +13,10 @@ import {
   evaluateStaffTicketAccess,
   evaluateSosSolvedBonusEligibility,
   evaluateAdminTicketUnlockOrReassign,
+  STAFF_MIN_WITHDRAWAL_PKR,
+  getStaffWalletBreakdown,
+  evaluateStaffWithdrawalRequest,
+  computeStaffWithdrawalRefundBalances,
 } from './staffRules';
 import { SupportTicket } from '../types/farm';
 
@@ -222,4 +226,90 @@ test('6. Admin can Unlock or Reassign a locked SOS ticket, while Staff cannot un
   );
   assert.equal(solvedUnlock.allowed, false);
 });
+
+test('7. Staff combined withdrawable balance & deduction validate cleanly across Invite Commission Wallet and SOS Bonus Wallet', () => {
+  const staffActor = {
+    role: 'staff' as const,
+    staffActive: true,
+    status: 'active' as const,
+    staffInviteWalletBalance: 0,
+    staffSosWalletBalance: 150,
+  };
+
+  // Invite Rs. 0 + SOS Rs. 150 -> Combined Rs. 150
+  const breakdown1 = getStaffWalletBreakdown(staffActor);
+  assert.equal(breakdown1.inviteWalletBalance, 0);
+  assert.equal(breakdown1.sosWalletBalance, 150);
+  assert.equal(breakdown1.combinedWithdrawableBalance, 150);
+
+  // Exceeding combined balance is rejected
+  const overPlan = evaluateStaffWithdrawalRequest({
+    staffUser: staffActor,
+    amount: 200,
+    payoutMethod: 'JazzCash',
+    accountNumber: '03001234567',
+    accountTitle: 'Bilal Staff',
+  });
+  assert.equal(overPlan.valid, false);
+  assert.match(overPlan.errorEn || '', /150/);
+
+  // Below minimum is rejected
+  const belowMin = evaluateStaffWithdrawalRequest({
+    staffUser: staffActor,
+    amount: STAFF_MIN_WITHDRAWAL_PKR - 5,
+    payoutMethod: 'Easypaisa',
+    accountNumber: '03001234567',
+    accountTitle: 'Bilal Staff',
+  });
+  assert.equal(belowMin.valid, false);
+
+  // Valid Rs. 150 withdrawal from SOS Bonus Wallet
+  const okSosOnly = evaluateStaffWithdrawalRequest({
+    staffUser: staffActor,
+    amount: 150,
+    payoutMethod: 'JazzCash',
+    accountNumber: '03001234567',
+    accountTitle: 'Bilal Staff',
+  });
+  assert.equal(okSosOnly.valid, true);
+  assert.equal(okSosOnly.deductedFromSosWallet, 150);
+  assert.equal(okSosOnly.deductedFromInviteWallet, 0);
+  assert.equal(okSosOnly.nextSosWalletBalance, 0);
+  assert.equal(okSosOnly.nextInviteWalletBalance, 0);
+
+  // Combined withdrawal spanning both wallets (Invite Rs. 300 + SOS Rs. 150 = Rs. 450, withdraw Rs. 400)
+  const mixedStaff = {
+    ...staffActor,
+    staffInviteWalletBalance: 300,
+    staffSosWalletBalance: 150,
+  };
+  const okCombined = evaluateStaffWithdrawalRequest({
+    staffUser: mixedStaff,
+    amount: 400,
+    payoutMethod: 'Easypaisa',
+    accountNumber: '03119876543',
+    accountTitle: 'Bilal Staff',
+  });
+  assert.equal(okCombined.valid, true);
+  assert.equal(okCombined.combinedBalanceBefore, 450);
+  assert.equal(okCombined.deductedFromSosWallet, 150);
+  assert.equal(okCombined.deductedFromInviteWallet, 250);
+  assert.equal(okCombined.nextSosWalletBalance, 0);
+  assert.equal(okCombined.nextInviteWalletBalance, 50);
+  assert.equal(okCombined.nextCombinedBalance, 50);
+});
+
+test('8. Rejecting a pending staff withdrawal restores exact deducted amounts back to Invite & SOS wallets', () => {
+  const refunded = computeStaffWithdrawalRefundBalances({
+    currentInviteWalletBalance: 50,
+    currentSosWalletBalance: 25, // Earned another Rs. 25 SOS bonus while pending!
+    withdrawalAmount: 400,
+    deductedFromInviteWallet: 250,
+    deductedFromSosWallet: 150,
+  });
+  assert.equal(refunded.inviteWalletBalance, 300);
+  assert.equal(refunded.sosWalletBalance, 175);
+  assert.equal(refunded.combinedWithdrawableBalance, 475);
+});
+
 

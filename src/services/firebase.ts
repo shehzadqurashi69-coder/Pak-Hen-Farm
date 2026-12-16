@@ -161,6 +161,9 @@ import {
   evaluateStaffTicketAccess,
   evaluateSosSolvedBonusEligibility,
   evaluateAdminTicketUnlockOrReassign,
+  StaffPayoutMethod,
+  evaluateStaffWithdrawalRequest,
+  computeStaffWithdrawalRefundBalances,
 } from '../utils/staffRules';
 
 // --------------------------------------------------------------------------------------
@@ -1729,18 +1732,117 @@ export async function cloudMarkWithdrawalPaid(id: string, adminNote?: string): P
       throw new Error(`Withdrawal is already ${wData.status}`);
     }
 
+    const currentNote = adminNote || (wData.payoutMethod ? `Paid via ${wData.payoutMethod}` : 'Paid via Easypaisa');
+
     // Do nothing to the user's balance since it was already deducted
     transaction.update(wRef, {
       status: 'paid',
       processedAt: new Date().toISOString(),
-      adminNote: adminNote || 'Paid via Easypaisa',
+      adminNote: currentNote,
     });
   });
 }
 
 /**
+ * Atomic Staff Combined Wallet Withdrawal (Invite Commission Wallet + SOS Bonus Wallet):
+ * - Validates against live combined balance (Invite + SOS) inside Firestore transaction
+ * - Deducts cleanly across staffSosWalletBalance and staffInviteWalletBalance without touching investor walletBalance
+ * - Records WithdrawalRequest with status 'pending' and exact split metadata for safe review/refund
+ */
+export async function cloudRequestStaffWithdrawal(
+  staffUser: UserAccount,
+  params: {
+    amount: number;
+    payoutMethod: StaffPayoutMethod;
+    accountNumber: string;
+    accountTitle: string;
+  }
+): Promise<{ withdrawal: WithdrawalRequest; updatedUser: UserAccount }> {
+  const userRef = doc(db, 'users', staffUser.id);
+  const wId =
+    'SWDR-' +
+    Date.now().toString(36).toUpperCase() +
+    '-' +
+    Math.floor(100 + Math.random() * 900);
+  const wRef = doc(db, 'withdrawals', wId);
+  const nowStr = new Date().toISOString();
+
+  let createdWithdrawal: WithdrawalRequest | null = null;
+  let finalUpdatedUser: UserAccount | null = null;
+
+  await runTransaction(db, async (transaction) => {
+    const userDoc = await transaction.get(userRef);
+    if (!userDoc.exists()) {
+      throw new Error('Staff account not found.');
+    }
+
+    const liveStaff = userDoc.data() as UserAccount;
+    const plan = evaluateStaffWithdrawalRequest({
+      staffUser: liveStaff,
+      amount: params.amount,
+      payoutMethod: params.payoutMethod,
+      accountNumber: params.accountNumber,
+      accountTitle: params.accountTitle,
+    });
+
+    if (!plan.valid) {
+      throw new Error(plan.errorEn || 'Invalid staff withdrawal request.');
+    }
+
+    transaction.update(userRef, {
+      staffSosWalletBalance: plan.nextSosWalletBalance,
+      staffInviteWalletBalance: plan.nextInviteWalletBalance,
+    });
+
+    const withdrawal: WithdrawalRequest = {
+      id: wId,
+      userId: liveStaff.id,
+      userName: liveStaff.fullName || liveStaff.email,
+      userEmail: liveStaff.email || '',
+      amount: plan.amount,
+      eggsEquivalent: 0,
+      easypaisaNumber: plan.cleanAccountNumber,
+      easypaisaTitle: plan.cleanAccountTitle,
+      status: 'pending',
+      requestedAt: nowStr,
+      deductedFromWallet: true,
+      walletType: 'staff_combined',
+      payoutMethod: plan.payoutMethod,
+      deductedFromInviteWallet: plan.deductedFromInviteWallet,
+      deductedFromSosWallet: plan.deductedFromSosWallet,
+    };
+
+    transaction.set(wRef, sanitizeFirestorePayload(withdrawal));
+
+    const adminAlert = buildAdminAlertFromWithdrawalSubmission(
+      withdrawal,
+      liveStaff,
+      new Date(nowStr)
+    );
+    transaction.set(
+      doc(db, 'adminAlerts', adminAlert.id),
+      sanitizeFirestorePayload(adminAlert)
+    );
+
+    createdWithdrawal = withdrawal;
+    finalUpdatedUser = {
+      ...liveStaff,
+      staffSosWalletBalance: plan.nextSosWalletBalance,
+      staffInviteWalletBalance: plan.nextInviteWalletBalance,
+    };
+  });
+
+  if (!createdWithdrawal || !finalUpdatedUser) {
+    throw new Error('Failed to process staff withdrawal request.');
+  }
+
+  return { withdrawal: createdWithdrawal, updatedUser: finalUpdatedUser };
+}
+
+/**
  * If Admin 'Rejects' the request, accurately REFUND (Add back) EXACTLY the requested amount
- * to the user's wallet balance. Ensure the math strictly prevents double-adding.
+ * to the user's wallet balance (or back into Staff Invite + SOS wallets for staff_combined payouts).
+ * Ensure the math strictly prevents double-adding.
  */
 export async function cloudRejectWithdrawal(wId: string, reason: string): Promise<void> {
   const wRef = doc(db, 'withdrawals', wId);
@@ -1760,13 +1862,27 @@ export async function cloudRejectWithdrawal(wId: string, reason: string): Promis
 
     if (userDoc.exists()) {
       const userData = userDoc.data() as UserAccount;
-      const currentBalance = Number(userData.walletBalance) || 0;
-      // Accurately refund EXACTLY the requested amount (strictly prevents double-adding)
-      const newBalance = refundWithdrawalBalance(currentBalance, wData.amount);
+      if (wData.walletType === 'staff_combined' || userData.role === 'staff') {
+        const refunded = computeStaffWithdrawalRefundBalances({
+          currentInviteWalletBalance: Number(userData.staffInviteWalletBalance) || 0,
+          currentSosWalletBalance: Number(userData.staffSosWalletBalance) || 0,
+          withdrawalAmount: Number(wData.amount) || 0,
+          deductedFromInviteWallet: wData.deductedFromInviteWallet,
+          deductedFromSosWallet: wData.deductedFromSosWallet,
+        });
+        transaction.update(userRef, {
+          staffInviteWalletBalance: refunded.inviteWalletBalance,
+          staffSosWalletBalance: refunded.sosWalletBalance,
+        });
+      } else {
+        const currentBalance = Number(userData.walletBalance) || 0;
+        // Accurately refund EXACTLY the requested amount (strictly prevents double-adding)
+        const newBalance = refundWithdrawalBalance(currentBalance, wData.amount);
 
-      transaction.update(userRef, {
-        walletBalance: newBalance,
-      });
+        transaction.update(userRef, {
+          walletBalance: newBalance,
+        });
+      }
     }
 
     // Mark as rejected inside the same atomic transaction

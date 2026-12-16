@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { UserAccount, SupportTicket } from '../types/farm';
+import { UserAccount, SupportTicket, WithdrawalRequest } from '../types/farm';
 import {
   apiGetAdminTickets,
   apiMarkTicketSeenByStaff,
@@ -7,6 +7,8 @@ import {
   apiStaffReplyTicket,
   apiStaffMarkTicketSolved,
   apiGetMyReferrals,
+  apiGetUserWithdrawals,
+  apiRequestStaffWithdrawal,
   getFriendlyErrorMessage,
 } from '../services/api';
 import {
@@ -16,10 +18,14 @@ import {
 import {
   STAFF_INVITE_COMMISSION_RATE_PCT,
   STAFF_SOS_SOLVED_BONUS_PKR,
+  STAFF_MIN_WITHDRAWAL_PKR,
+  StaffPayoutMethod,
   normalizeTicketMessages,
   evaluateStaffTicketAccess,
   evaluateSosSolvedBonusEligibility,
   calculateStaffInviteCommission,
+  getStaffWalletBreakdown,
+  evaluateStaffWithdrawalRequest,
 } from '../utils/staffRules';
 import {
   Wallet,
@@ -44,6 +50,10 @@ import {
   Award,
   ArrowLeft,
   FolderOpen,
+  ArrowDownToLine,
+  X,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 
 interface StaffPortalProps {
@@ -94,9 +104,26 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  // Staff Withdrawal Modal & History state
+  const [showWithdrawModal, setShowWithdrawModal] = useState(false);
+  const [withdrawPayoutMethod, setWithdrawPayoutMethod] = useState<StaffPayoutMethod>('JazzCash');
+  const [withdrawAccountNumber, setWithdrawAccountNumber] = useState(
+    staffUser.easypaisaNumber || staffUser.phone || ''
+  );
+  const [withdrawAccountTitle, setWithdrawAccountTitle] = useState(
+    staffUser.easypaisaTitle || staffUser.fullName || ''
+  );
+  const [withdrawAmount, setWithdrawAmount] = useState('');
+  const [isSubmittingWithdraw, setIsSubmittingWithdraw] = useState(false);
+  const [withdrawModalError, setWithdrawModalError] = useState<string | null>(null);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [loadingWithdrawals, setLoadingWithdrawals] = useState(false);
+
   const staffRatePct = Number(staffUser.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT);
-  const inviteWalletBalance = Number(staffUser.staffInviteWalletBalance ?? 0);
-  const sosWalletBalance = Number(staffUser.staffSosWalletBalance ?? 0);
+  const walletBreakdown = useMemo(() => getStaffWalletBreakdown(staffUser), [staffUser]);
+  const inviteWalletBalance = walletBreakdown.inviteWalletBalance;
+  const sosWalletBalance = walletBreakdown.sosWalletBalance;
+  const combinedWithdrawableBalance = walletBreakdown.combinedWithdrawableBalance;
   const solvedCount = Number(staffUser.staffSolvedTicketsCount ?? 0);
 
   const inviteWalletDisplay = formatWalletBalanceDisplay({
@@ -106,6 +133,11 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   });
   const sosWalletDisplay = formatWalletBalanceDisplay({
     balance: sosWalletBalance,
+    syncStatus: walletSyncStatus,
+    lang,
+  });
+  const combinedWalletDisplay = formatWalletBalanceDisplay({
+    balance: combinedWithdrawableBalance,
     syncStatus: walletSyncStatus,
     lang,
   });
@@ -163,15 +195,46 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     [staffUser.referralCode, lang]
   );
 
+  const loadWithdrawals = useCallback(
+    async (forceRefresh: boolean = false) => {
+      setLoadingWithdrawals(true);
+      try {
+        const list = await apiGetUserWithdrawals(staffUser.id, forceRefresh);
+        const sorted = [...list].sort(
+          (a, b) =>
+            new Date(b.requestedAt || 0).getTime() - new Date(a.requestedAt || 0).getTime()
+        );
+        setWithdrawals(sorted);
+      } catch {
+        // Non-blocking history fetch
+      } finally {
+        setLoadingWithdrawals(false);
+      }
+    },
+    [staffUser.id]
+  );
+
   useEffect(() => {
     loadTickets(false);
-  }, [loadTickets]);
+    loadWithdrawals(false);
+  }, [loadTickets, loadWithdrawals]);
 
   useEffect(() => {
     if (activeTab === 'invite' && !referralsLoaded) {
       loadReferrals(false);
     }
   }, [activeTab, referralsLoaded, loadReferrals]);
+
+  useEffect(() => {
+    if (!showWithdrawModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSubmittingWithdraw) {
+        setShowWithdrawModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showWithdrawModal, isSubmittingWithdraw]);
 
   const selectedTicket = useMemo(
     () => tickets.find((t) => t.id === selectedTicketId) || null,
@@ -312,6 +375,90 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       });
     } finally {
       setIsMarkingSolved(false);
+    }
+  };
+
+  const handleOpenWithdrawModal = () => {
+    setWithdrawModalError(null);
+    if (!withdrawAccountNumber.trim()) {
+      setWithdrawAccountNumber(staffUser.easypaisaNumber || staffUser.phone || '');
+    }
+    if (!withdrawAccountTitle.trim()) {
+      setWithdrawAccountTitle(staffUser.easypaisaTitle || staffUser.fullName || '');
+    }
+    if (!withdrawAmount && combinedWithdrawableBalance >= STAFF_MIN_WITHDRAWAL_PKR) {
+      setWithdrawAmount(String(combinedWithdrawableBalance));
+    }
+    setShowWithdrawModal(true);
+    loadWithdrawals(true);
+  };
+
+  const liveWithdrawPreview = useMemo(
+    () =>
+      evaluateStaffWithdrawalRequest({
+        staffUser,
+        amount: Number(withdrawAmount) || 0,
+        payoutMethod: withdrawPayoutMethod,
+        accountNumber: withdrawAccountNumber,
+        accountTitle: withdrawAccountTitle,
+      }),
+    [staffUser, withdrawAmount, withdrawPayoutMethod, withdrawAccountNumber, withdrawAccountTitle]
+  );
+
+  const handleSubmitStaffWithdraw = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmittingWithdraw) return;
+    setWithdrawModalError(null);
+
+    if (walletSyncStatus === 'syncing') {
+      setWithdrawModalError(
+        isUr
+          ? 'آپ کے والٹ بیلنس ابھی سنک ہو رہے ہیں۔ براہ کرم چند سیکنڈ انتظار کریں۔'
+          : 'Your live wallet balances are still syncing. Please wait a moment.'
+      );
+      return;
+    }
+
+    const plan = evaluateStaffWithdrawalRequest({
+      staffUser,
+      amount: Number(withdrawAmount) || 0,
+      payoutMethod: withdrawPayoutMethod,
+      accountNumber: withdrawAccountNumber,
+      accountTitle: withdrawAccountTitle,
+    });
+
+    if (!plan.valid) {
+      setWithdrawModalError(
+        (isUr ? plan.errorUr : plan.errorEn) || 'Invalid withdrawal request.'
+      );
+      return;
+    }
+
+    try {
+      setIsSubmittingWithdraw(true);
+      const res = await apiRequestStaffWithdrawal(staffUser, {
+        amount: plan.amount,
+        payoutMethod: plan.payoutMethod,
+        accountNumber: plan.cleanAccountNumber,
+        accountTitle: plan.cleanAccountTitle,
+      });
+
+      setWithdrawals((prev) => [res.withdrawal, ...prev]);
+      if (onUserUpdated && res.updatedUser) {
+        onUserUpdated(res.updatedUser);
+      }
+      setWithdrawAmount('');
+      setShowWithdrawModal(false);
+      setFeedbackBanner({
+        type: 'success',
+        text: isUr
+          ? `آپ کی Rs. ${res.withdrawal.amount.toLocaleString()} کی اسٹاف نکلوائی درخواست (${res.withdrawal.payoutMethod || withdrawPayoutMethod}) جمع ہو گئی ہے اور اس کا اسٹیٹس "Pending" ہے۔`
+          : `Staff withdraw request for Rs. ${res.withdrawal.amount.toLocaleString()} via ${res.withdrawal.payoutMethod || withdrawPayoutMethod} submitted with status "Pending".`,
+      });
+    } catch (err: any) {
+      setWithdrawModalError(getFriendlyErrorMessage(err, lang));
+    } finally {
+      setIsSubmittingWithdraw(false);
     }
   };
 
@@ -563,6 +710,55 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                 : `Clicking Open immediately locks an unassigned SOS ticket to you under "My Locked". Marking your locked issue Solved credits Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} strictly once to this wallet.`}
             </p>
           </div>
+        </div>
+
+        {/* Combined Total Withdrawable Balance + Prominent Withdraw CTA */}
+        <div
+          data-testid="staff-combined-withdraw-bar"
+          className="mt-4 rounded-2xl border border-[#d4af37]/45 bg-[#051a10]/90 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg"
+        >
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-black uppercase tracking-wider text-[#d4af37]">
+                {isUr
+                  ? 'مجموعی قابلِ نکلوائی بیلنس (انوائٹ + SOS)'
+                  : 'Combined Total Withdrawable Balance (Invite + SOS)'}
+              </span>
+              {withdrawals.filter((w) => w.status === 'pending').length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-950/60 px-2 py-0.5 text-[10px] font-black text-amber-200">
+                  <Clock className="h-3 w-3" />
+                  <span>
+                    {withdrawals.filter((w) => w.status === 'pending').length}{' '}
+                    {isUr ? 'زیرِ التواء' : 'Pending'}
+                  </span>
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span
+                data-testid="staff-combined-wallet-amount"
+                className="text-2xl sm:text-3xl font-black font-mono text-[#f4efe6]"
+              >
+                {combinedWalletDisplay.text}
+              </span>
+              {walletSyncStatus === 'synced' && (
+                <span className="text-[11px] text-[#f4efe6]/65 font-mono">
+                  ({isUr ? 'انوائٹ' : 'Invite'}: Rs. {inviteWalletBalance.toLocaleString()} + SOS: Rs.{' '}
+                  {sosWalletBalance.toLocaleString()})
+                </span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            data-testid="staff-open-withdraw-btn"
+            onClick={handleOpenWithdrawModal}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-5 py-3 text-xs sm:text-sm font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-95 transition-all cursor-pointer shrink-0"
+          >
+            <ArrowDownToLine className="h-4 w-4" />
+            <span>{isUr ? 'رقم نکلوائیں (Withdraw)' : 'Withdraw'}</span>
+          </button>
         </div>
       </div>
 
@@ -1217,6 +1413,323 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                 })}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* STAFF WITHDRAW MODAL (Combined Invite Commission Wallet + SOS Bonus Wallet) */}
+      {showWithdrawModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="staff-withdraw-modal-title"
+          data-testid="staff-withdraw-modal"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+        >
+          <div className="w-full max-w-lg rounded-3xl border-2 border-[#d4af37]/60 bg-gradient-to-b from-[#0d3320] via-[#0a2618] to-[#051a10] p-4 sm:p-6 shadow-2xl space-y-4 sm:space-y-5 my-auto max-h-[90vh] overflow-y-auto">
+            {/* Modal Header */}
+            <div className="flex items-start justify-between gap-3 border-b border-[#d4af37]/25 pb-3.5">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#f3df88] to-[#d4af37] text-[#051a10] shadow-md">
+                  <Wallet className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3
+                    id="staff-withdraw-modal-title"
+                    className="text-lg font-black text-[#f3df88] font-serif"
+                  >
+                    {isUr ? 'اسٹاف بیلنس نکلوائیں' : 'Staff Wallet Withdraw'}
+                  </h3>
+                  <p className="text-[11px] text-[#f4efe6]/70">
+                    {isUr
+                      ? 'انوائٹ کمیشن والٹ + SOS بونس والٹ سے مشترکہ نکلوائی'
+                      : 'Withdraw from your combined Invite Commission + SOS Bonus wallets'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label={isUr ? 'بند کریں' : 'Close'}
+                disabled={isSubmittingWithdraw}
+                onClick={() => setShowWithdrawModal(false)}
+                className="rounded-xl border border-[#d4af37]/30 bg-[#051a10] p-2 text-[#f3df88] hover:border-[#d4af37] cursor-pointer disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* 3 Wallet Breakdown Summary Cards */}
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div
+                  data-testid="staff-withdraw-invite-bal"
+                  className="rounded-2xl border border-[#d4af37]/35 bg-[#051a10]/85 p-3.5 space-y-0.5"
+                >
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#d4af37]">
+                    {isUr ? '1. انوائٹ کمیشن والٹ' : '1. Invite Commission Wallet'}
+                  </span>
+                  <p className="text-lg font-black font-mono text-[#f3df88]">
+                    {inviteWalletDisplay.text}
+                  </p>
+                </div>
+
+                <div
+                  data-testid="staff-withdraw-sos-bal"
+                  className="rounded-2xl border border-emerald-500/40 bg-[#051a10]/85 p-3.5 space-y-0.5"
+                >
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                    {isUr ? '2. SOS بونس والٹ' : '2. SOS Bonus Wallet'}
+                  </span>
+                  <p className="text-lg font-black font-mono text-emerald-300">
+                    {sosWalletDisplay.text}
+                  </p>
+                </div>
+              </div>
+
+              <div
+                data-testid="staff-withdraw-combined-bal"
+                className="rounded-2xl border-2 border-[#d4af37]/60 bg-gradient-to-r from-[#0e3823] to-[#051a10] p-4 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <span className="block text-[11px] font-black uppercase tracking-wider text-[#f3df88]">
+                    {isUr
+                      ? '3. مجموعی قابلِ نکلوائی بیلنس'
+                      : '3. Combined Total Withdrawable Balance'}
+                  </span>
+                  <span className="text-[11px] text-[#f4efe6]/65">
+                    {isUr
+                      ? 'انوائٹ کمیشن والٹ + SOS بونس والٹ'
+                      : 'Invite Commission Wallet + SOS Bonus Wallet'}
+                  </span>
+                </div>
+                <span className="text-xl sm:text-2xl font-black font-mono text-[#d4af37] whitespace-nowrap shrink-0">
+                  {combinedWalletDisplay.text}
+                </span>
+              </div>
+            </div>
+
+            {withdrawModalError && (
+              <div className="flex items-start gap-2 rounded-2xl border border-rose-500/50 bg-rose-950/70 p-3 text-xs text-rose-100">
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+                <span>{withdrawModalError}</span>
+              </div>
+            )}
+
+            {/* Staff Withdrawal Form */}
+            <form onSubmit={handleSubmitStaffWithdraw} className="space-y-4">
+              {/* Payout Method Selector */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-[#f3df88]">
+                  {isUr ? 'ادائیگی کا طریقہ منتخب کریں' : 'Payout Method'}
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {(['JazzCash', 'Easypaisa'] as StaffPayoutMethod[]).map((method) => (
+                    <button
+                      key={method}
+                      type="button"
+                      onClick={() => setWithdrawPayoutMethod(method)}
+                      className={`rounded-xl border py-2.5 px-3 text-xs font-black transition-all cursor-pointer ${
+                        withdrawPayoutMethod === method
+                          ? 'border-[#d4af37] bg-[#d4af37] text-[#051a10] shadow-md'
+                          : 'border-[#d4af37]/30 bg-[#051a10] text-[#f4efe6]/80 hover:border-[#d4af37]/60'
+                      }`}
+                    >
+                      {method}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="staff-withdraw-account-title"
+                    className="block text-xs font-bold text-[#f3df88]"
+                  >
+                    {isUr ? 'اکاؤنٹ ہولڈر کا نام' : 'Account Title / Name'}
+                  </label>
+                  <input
+                    id="staff-withdraw-account-title"
+                    type="text"
+                    required
+                    value={withdrawAccountTitle}
+                    onChange={(e) => setWithdrawAccountTitle(e.target.value)}
+                    placeholder={isUr ? 'مثلاً بلال احمد' : 'e.g. Bilal Staff'}
+                    className="w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] px-3.5 py-2.5 text-xs sm:text-sm text-[#f4efe6] placeholder-[#f4efe6]/35 focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="staff-withdraw-account-number"
+                    className="block text-xs font-bold text-[#f3df88]"
+                  >
+                    {isUr ? `${withdrawPayoutMethod} نمبر` : `${withdrawPayoutMethod} Account Number`}
+                  </label>
+                  <input
+                    id="staff-withdraw-account-number"
+                    type="tel"
+                    required
+                    value={withdrawAccountNumber}
+                    onChange={(e) => setWithdrawAccountNumber(e.target.value)}
+                    placeholder="03001234567"
+                    className="w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] px-3.5 py-2.5 text-xs sm:text-sm font-mono text-[#f4efe6] placeholder-[#f4efe6]/35 focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Amount Input + Max Button */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="staff-withdraw-amount"
+                    className="block text-xs font-bold text-[#f3df88]"
+                  >
+                    {isUr
+                      ? `رقم (کم از کم Rs. ${STAFF_MIN_WITHDRAWAL_PKR})`
+                      : `Withdraw Amount (Min Rs. ${STAFF_MIN_WITHDRAWAL_PKR})`}
+                  </label>
+                  {combinedWithdrawableBalance >= STAFF_MIN_WITHDRAWAL_PKR && (
+                    <button
+                      type="button"
+                      onClick={() => setWithdrawAmount(String(combinedWithdrawableBalance))}
+                      className="text-[11px] font-black text-[#d4af37] hover:underline cursor-pointer"
+                    >
+                      {isUr
+                        ? `مکمل رقم: Rs. ${combinedWithdrawableBalance.toLocaleString()}`
+                        : `Use Max (Rs. ${combinedWithdrawableBalance.toLocaleString()})`}
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="staff-withdraw-amount"
+                  type="number"
+                  min={STAFF_MIN_WITHDRAWAL_PKR}
+                  max={Math.max(STAFF_MIN_WITHDRAWAL_PKR, combinedWithdrawableBalance)}
+                  step={1}
+                  required
+                  value={withdrawAmount}
+                  onChange={(e) => setWithdrawAmount(e.target.value)}
+                  placeholder={
+                    combinedWithdrawableBalance >= STAFF_MIN_WITHDRAWAL_PKR
+                      ? String(combinedWithdrawableBalance)
+                      : String(STAFF_MIN_WITHDRAWAL_PKR)
+                  }
+                  className="w-full rounded-xl border border-[#d4af37]/35 bg-[#051a10] px-3.5 py-2.5 text-sm font-mono font-bold text-[#f4efe6] placeholder-[#f4efe6]/35 focus:border-[#d4af37] focus:outline-none"
+                />
+
+                {liveWithdrawPreview.valid && (
+                  <p className="text-[11px] text-emerald-300/90 font-mono">
+                    {isUr
+                      ? `کٹوتی تفصیل: SOS والٹ -Rs. ${liveWithdrawPreview.deductedFromSosWallet.toLocaleString()} • انوائٹ والٹ -Rs. ${liveWithdrawPreview.deductedFromInviteWallet.toLocaleString()}`
+                      : `Wallet Deduction: SOS Wallet -Rs. ${liveWithdrawPreview.deductedFromSosWallet.toLocaleString()} • Invite Wallet -Rs. ${liveWithdrawPreview.deductedFromInviteWallet.toLocaleString()}`}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                data-testid="staff-submit-withdraw-btn"
+                disabled={isSubmittingWithdraw || combinedWithdrawableBalance < STAFF_MIN_WITHDRAWAL_PKR}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-5 py-3 text-sm font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-98 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {isSubmittingWithdraw ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>{isUr ? 'درخواست جمع ہو رہی ہے...' : 'Submitting Request...'}</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowDownToLine className="h-4 w-4" />
+                    <span>{isUr ? 'نکلوائی کی درخواست جمع کروائیں' : 'Submit Withdraw Request'}</span>
+                  </>
+                )}
+              </button>
+            </form>
+
+            {/* Recent Staff Withdrawals History */}
+            <div className="border-t border-[#d4af37]/20 pt-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-black uppercase tracking-wider text-[#f3df88]">
+                  {isUr ? 'اسٹاف نکلوائی کا ریکارڈ' : 'Recent Staff Withdrawals'}
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => loadWithdrawals(true)}
+                  disabled={loadingWithdrawals}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#d4af37] hover:underline cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingWithdrawals ? 'animate-spin' : ''}`} />
+                  <span>{isUr ? 'ریفریش' : 'Refresh'}</span>
+                </button>
+              </div>
+
+              {loadingWithdrawals && withdrawals.length === 0 ? (
+                <div className="py-4 text-center text-xs text-[#f4efe6]/55">
+                  {isUr ? 'ریکارڈ لوڈ ہو رہا ہے...' : 'Loading withdrawal history...'}
+                </div>
+              ) : withdrawals.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-[#d4af37]/25 bg-[#051a10]/55 p-4 text-center text-xs text-[#f4efe6]/55">
+                  {isUr
+                    ? 'ابھی تک کوئی اسٹاف نکلوائی کی درخواست موجود نہیں۔'
+                    : 'No staff withdrawal requests submitted yet.'}
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
+                  {withdrawals.slice(0, 10).map((w) => (
+                    <div
+                      key={w.id}
+                      className="rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/80 p-3 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-black text-[#f3df88]">
+                            Rs. {Number(w.amount || 0).toLocaleString()}
+                          </span>
+                          <span className="text-[10px] text-[#f4efe6]/65">
+                            • {w.payoutMethod || 'Easypaisa'} ({w.easypaisaNumber})
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-[#f4efe6]/50 font-mono truncate">
+                          {new Date(w.requestedAt).toLocaleString(isUr ? 'ur-PK' : 'en-US')}
+                        </p>
+                      </div>
+
+                      <span
+                        className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-black ${
+                          w.status === 'paid'
+                            ? 'border-emerald-500/45 bg-emerald-950/60 text-emerald-300'
+                            : w.status === 'rejected'
+                            ? 'border-rose-500/45 bg-rose-950/60 text-rose-300'
+                            : 'border-amber-500/45 bg-amber-950/60 text-amber-300'
+                        }`}
+                      >
+                        {w.status === 'paid' ? (
+                          <CheckCircle2 className="h-3 w-3" />
+                        ) : w.status === 'rejected' ? (
+                          <XCircle className="h-3 w-3" />
+                        ) : (
+                          <Clock className="h-3 w-3" />
+                        )}
+                        <span>
+                          {w.status === 'paid'
+                            ? isUr
+                              ? 'ادا شدہ'
+                              : 'Paid'
+                            : w.status === 'rejected'
+                            ? isUr
+                              ? 'مسترد و واپس'
+                              : 'Rejected'
+                            : isUr
+                            ? 'زیرِ التواء'
+                            : 'Pending'}
+                        </span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

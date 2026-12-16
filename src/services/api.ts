@@ -39,6 +39,7 @@ import {
   cloudApproveOrder,
   cloudRejectOrder,
   cloudRequestWithdrawal,
+  cloudRequestStaffWithdrawal,
   cloudMarkWithdrawalPaid,
   cloudRejectWithdrawal,
   cloudCollectEggs,
@@ -614,6 +615,23 @@ export async function apiCreateWithdrawal(
   invalidateCacheKey(CACHE_KEYS.user(user.id));
   invalidateCacheKey(CACHE_KEYS.userWithdrawals(user.id));
   invalidateCacheKey(CACHE_KEYS.adminWithdrawals);
+  return result;
+}
+
+export async function apiRequestStaffWithdrawal(
+  staffUser: UserAccount,
+  details: {
+    amount: number;
+    payoutMethod: 'JazzCash' | 'Easypaisa';
+    accountNumber: string;
+    accountTitle: string;
+  }
+): Promise<{ withdrawal: WithdrawalRequest; updatedUser: UserAccount }> {
+  const result = await cloudRequestStaffWithdrawal(staffUser, details);
+  invalidateCacheKey(CACHE_KEYS.user(staffUser.id));
+  invalidateCacheKey(CACHE_KEYS.userWithdrawals(staffUser.id));
+  invalidateCacheKey(CACHE_KEYS.adminWithdrawals);
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
   return result;
 }
 
