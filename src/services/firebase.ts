@@ -167,10 +167,11 @@ import {
   computeStaffWithdrawalRefundBalances,
 } from '../utils/staffRules';
 import {
+  SOS_EVAL_7DAY_SCHEDULE,
   SOS_EVAL_PERSONAS,
-  SOS_EVAL_IMMEDIATE_CAP,
-  SOS_EVAL_SCHEDULED_CAP,
   SOS_EVAL_TOTAL_CAP,
+  DEFAULT_SCHEDULE_SEED,
+  getPktDateString,
   planDueEvaluationReleases,
   computePersonaCreatedAtIso,
   buildSupportTicketFromEvalPersona,
@@ -3750,7 +3751,7 @@ export async function cloudGetUserTickets(userId: string, limitCount = 50): Prom
   return list;
 }
 
-export async function cloudGetAdminTickets(limitCount = 200): Promise<SupportTicket[]> {
+export async function cloudGetAdminTickets(limitCount = 450): Promise<SupportTicket[]> {
   const ticketsRef = collection(db, 'tickets');
   let snap;
   try {
@@ -5293,10 +5294,10 @@ export async function cloudGetSosEvalBatchState(): Promise<SosEvaluationBatchSta
 }
 
 /**
- * Atomically initializes & releases due SOS Evaluation tickets:
- * - Immediate batch: slots 1..3 released once immediately upon deploy/enable
- * - Scheduled batch: slots 4..50 released ONLY on 2026-12-17 between 11:00 AM and 11:00 PM PKT (1/min)
- * Strictly capped at 50 total (3 + 47) and uses deterministic doc IDs so concurrent clients never duplicate.
+ * Atomically initializes/upgrades & releases AT MOST 1 due 7-day staggered SOS Evaluation ticket:
+ * - Days 1..7 (2026-12-18..2026-12-24) with strict daily caps (40, 50, 32, 44, 36, 48, 35)
+ * - Active Window strictly 12:00 PM - 11:00 PM PKT (UTC+5)
+ * - Enforces anti-bulk-dump cooldown (>= 4 mins) & deterministic doc IDs so concurrent clients never dump or duplicate
  */
 export async function cloudSyncSosEvaluationQueue(): Promise<{
   batchState: SosEvaluationBatchState;
@@ -5307,7 +5308,7 @@ export async function cloudSyncSosEvaluationQueue(): Promise<{
   const preExisting = preSnap.exists() ? (preSnap.data() as SosEvaluationBatchState) : null;
   const prePlan = planDueEvaluationReleases({ batchState: preExisting, nowMs: preNowMs });
 
-  if (!prePlan.shouldInitBatchDoc && prePlan.allSlotsToRelease.length === 0 && preExisting) {
+  if (!prePlan.shouldInitOrUpgradeBatchDoc && prePlan.allSlotsToRelease.length === 0 && preExisting) {
     return { batchState: preExisting, newlyReleasedCount: 0 };
   }
 
@@ -5320,59 +5321,69 @@ export async function cloudSyncSosEvaluationQueue(): Promise<{
       ? (batchSnap.data() as SosEvaluationBatchState)
       : null;
 
+    const isLegacyBatch = Boolean(existingBatch && existingBatch.scheduleMode !== '7day_staggered');
     const plan = planDueEvaluationReleases({ batchState: existingBatch, nowMs });
-    if (!plan.shouldInitBatchDoc && plan.allSlotsToRelease.length === 0 && existingBatch) {
+
+    if (!plan.shouldInitOrUpgradeBatchDoc && plan.allSlotsToRelease.length === 0 && existingBatch) {
       return { batchState: existingBatch, newlyReleasedCount: 0 };
     }
 
-    // Limit single transaction batch reads/writes cleanly (<= 47 docs fits well under Firestore's 500 limit)
-    const targetPersonas = plan.allSlotsToRelease
-      .map((slot) => SOS_EVAL_PERSONAS.find((p) => p.slot === slot))
-      .filter((p): p is (typeof SOS_EVAL_PERSONAS)[number] => Boolean(p));
+    const targetPersona =
+      plan.slotToRelease !== null
+        ? SOS_EVAL_PERSONAS.find((p) => p.slot === plan.slotToRelease) || null
+        : null;
 
-    // Read all target ticket docs BEFORE performing any writes in the transaction
-    const existingTicketSnaps = await Promise.all(
-      targetPersonas.map((persona) => tx.get(doc(db, 'tickets', persona.ticketId)))
-    );
+    const existingTicketSnap = targetPersona
+      ? await tx.get(doc(db, 'tickets', targetPersona.ticketId))
+      : null;
 
-    const prevSlots = Array.isArray(existingBatch?.releasedSlots)
-      ? existingBatch!.releasedSlots.filter((s) => Number.isInteger(s) && s >= 1 && s <= SOS_EVAL_TOTAL_CAP)
-      : [];
+    const prevSlots =
+      !isLegacyBatch && Array.isArray(existingBatch?.releasedSlots)
+        ? existingBatch!.releasedSlots.filter((s) => Number.isInteger(s) && s >= 1 && s <= SOS_EVAL_TOTAL_CAP)
+        : [];
     const nextSlotsSet = new Set<number>(prevSlots);
 
     let newlyReleasedCount = 0;
-    for (let i = 0; i < targetPersonas.length; i++) {
-      const persona = targetPersonas[i];
-      const ticketSnap = existingTicketSnaps[i];
-      nextSlotsSet.add(persona.slot);
-      if (!ticketSnap.exists()) {
-        const createdAtIso = computePersonaCreatedAtIso(persona, nowMs);
-        const ticketDoc = buildSupportTicketFromEvalPersona(persona, createdAtIso);
-        tx.set(doc(db, 'tickets', persona.ticketId), sanitizeFirestorePayload(ticketDoc));
-        newlyReleasedCount += 1;
+    let lastTicketReleasedAt = !isLegacyBatch ? existingBatch?.lastTicketReleasedAt : undefined;
+    let lastTicketReleasedDate = !isLegacyBatch ? existingBatch?.lastTicketReleasedDate : undefined;
+
+    if (targetPersona) {
+      nextSlotsSet.add(targetPersona.slot);
+      if (existingTicketSnap && !existingTicketSnap.exists()) {
+        const createdAtIso = computePersonaCreatedAtIso(targetPersona, nowMs);
+        const ticketDoc = buildSupportTicketFromEvalPersona(targetPersona, createdAtIso);
+        tx.set(doc(db, 'tickets', targetPersona.ticketId), sanitizeFirestorePayload(ticketDoc));
+        newlyReleasedCount = 1;
+        lastTicketReleasedAt = nowIso;
+        lastTicketReleasedDate = getPktDateString(nowMs);
       }
     }
 
     const nextReleasedSlots = Array.from(nextSlotsSet).sort((a, b) => a - b);
-    const immediateReleasedCount = Math.min(
-      SOS_EVAL_IMMEDIATE_CAP,
-      nextReleasedSlots.filter((s) => s <= SOS_EVAL_IMMEDIATE_CAP).length
-    );
-    const scheduledReleasedCount = Math.min(
-      SOS_EVAL_SCHEDULED_CAP,
-      nextReleasedSlots.filter((s) => s > SOS_EVAL_IMMEDIATE_CAP).length
-    );
+    const releasedByDay: Record<string, number> = {};
+    for (const dayCfg of SOS_EVAL_7DAY_SCHEDULE) {
+      let c = 0;
+      for (const s of nextReleasedSlots) {
+        if (s >= dayCfg.startSlot && s <= dayCfg.endSlot) c += 1;
+      }
+      releasedByDay[dayCfg.date] = Math.min(dayCfg.cap, c);
+    }
 
     const nextBatchState: SosEvaluationBatchState = {
       id: 'sosEvaluationBatch',
       enabled: existingBatch?.enabled ?? true,
-      immediateClearedAfterReset: existingBatch?.immediateClearedAfterReset ?? false,
+      scheduleMode: '7day_staggered',
+      scheduleActivatedAt:
+        (!isLegacyBatch && existingBatch?.scheduleActivatedAt) || nowIso,
+      scheduleSeed: existingBatch?.scheduleSeed || DEFAULT_SCHEDULE_SEED,
       releasedSlots: nextReleasedSlots,
-      immediateReleasedCount,
-      scheduledReleasedCount,
+      releasedByDay,
+      scheduledReleasedCount: Math.min(SOS_EVAL_TOTAL_CAP, nextReleasedSlots.length),
       resetCount: Number(existingBatch?.resetCount ?? 0),
       createdAt: existingBatch?.createdAt || nowIso,
       lastSyncedAt: nowIso,
+      ...(lastTicketReleasedAt ? { lastTicketReleasedAt } : {}),
+      ...(lastTicketReleasedDate ? { lastTicketReleasedDate } : {}),
       ...(existingBatch?.lastResetAt ? { lastResetAt: existingBatch.lastResetAt } : {}),
     };
 
@@ -5382,33 +5393,9 @@ export async function cloudSyncSosEvaluationQueue(): Promise<{
 }
 
 /**
- * Admin action to release the 3 immediate test SOS tickets again (e.g. after a Reset).
- */
-export async function cloudReleaseImmediateEvalBatch(adminUser: UserAccount): Promise<{
-  batchState: SosEvaluationBatchState;
-  newlyReleasedCount: number;
-}> {
-  if (!adminUser || adminUser.role !== 'admin') {
-    throw new Error('Only the Farm Admin can release the immediate SOS test batch.');
-  }
-  await setDoc(
-    SOS_EVAL_BATCH_DOC_REF(),
-    {
-      id: 'sosEvaluationBatch',
-      enabled: true,
-      immediateClearedAfterReset: false,
-      lastSyncedAt: new Date().toISOString(),
-    },
-    { merge: true }
-  );
-  return await cloudSyncSosEvaluationQueue();
-}
-
-/**
- * Admin-only "Reset Evaluation Batch":
- * Deletes existing evaluation batch tickets from `tickets` and resets the 50-ticket
- * batch counters cleanly before 11:00 AM scheduled rollout — without altering any real
- * user or staff wallet balances or non-evaluation tickets.
+ * Admin-only "Reset 7-Day Evaluation Batch":
+ * Deletes existing 7-day evaluation batch tickets (`SOS-PK7D...`) from `tickets` and resets
+ * counters cleanly — without altering any real user or staff wallet balances or non-eval tickets.
  */
 export async function cloudResetSosEvaluationBatch(
   adminUser: UserAccount
@@ -5421,6 +5408,12 @@ export async function cloudResetSosEvaluationBatch(
   const prevSnap = await getDoc(SOS_EVAL_BATCH_DOC_REF());
   const prevBatch = prevSnap.exists() ? (prevSnap.data() as SosEvaluationBatchState) : null;
 
+  const emptyByDay: Record<string, number> = {};
+  for (const d of SOS_EVAL_7DAY_SCHEDULE) {
+    emptyByDay[d.date] = 0;
+  }
+
+  // Delete 285 persona doc IDs cleanly (Firestore writeBatch limit is 500 ops; 285 + 1 = 286)
   const wb = writeBatch(db);
   for (const persona of SOS_EVAL_PERSONAS) {
     wb.delete(doc(db, 'tickets', persona.ticketId));
@@ -5429,9 +5422,11 @@ export async function cloudResetSosEvaluationBatch(
   const resetState: SosEvaluationBatchState = {
     id: 'sosEvaluationBatch',
     enabled: true,
-    immediateClearedAfterReset: true,
+    scheduleMode: '7day_staggered',
+    scheduleActivatedAt: nowIso,
+    scheduleSeed: prevBatch?.scheduleSeed || DEFAULT_SCHEDULE_SEED,
     releasedSlots: [],
-    immediateReleasedCount: 0,
+    releasedByDay: emptyByDay,
     scheduledReleasedCount: 0,
     resetCount: Number(prevBatch?.resetCount ?? 0) + 1,
     createdAt: prevBatch?.createdAt || nowIso,

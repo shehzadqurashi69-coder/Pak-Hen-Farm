@@ -307,23 +307,52 @@ export interface SupportTicket {
   lastActivityAt?: string;
   // Automated SOS Evaluation & Training Queue metadata (internal only; never shown to staff)
   evalSlot?: number;
-  evalKind?: 'immediate' | 'scheduled';
+  evalDayKey?: string; // e.g. '2026-12-18' .. '2026-12-24'
+  evalDayIndex?: number; // 1..7
+  evalKind?: 'immediate' | 'scheduled' | 'staggered_7day';
   evalFollowUpText?: string;
   evalFollowUpSent?: boolean;
   evalFollowUpSentAt?: string;
 }
 
+export interface SosEvalDayScheduleConfig {
+  dayIndex: number; // 1..7
+  date: string; // YYYY-MM-DD in PKT (UTC+5)
+  labelEn: string;
+  labelUr: string;
+  cap: number; // Strict daily cap (32..50)
+  startSlot: number; // 1-indexed inclusive global slot
+  endSlot: number; // 1-indexed inclusive global slot
+}
+
 export interface SosEvaluationBatchState {
   id: 'sosEvaluationBatch';
   enabled: boolean;
+  scheduleMode?: '7day_staggered';
+  scheduleActivatedAt?: string; // ISO timestamp when 7-day schedule was activated
+  scheduleSeed?: string; // Deterministic seed for randomized natural pacing
   immediateClearedAfterReset?: boolean;
-  releasedSlots: number[]; // Unique 1..50 slots already released
-  immediateReleasedCount: number; // 0..3
-  scheduledReleasedCount: number; // 0..47
+  releasedSlots: number[]; // Unique 1..285 slots already released
+  releasedByDay?: Record<string, number>; // e.g. { '2026-12-18': 12, ... }
+  lastTicketReleasedAt?: string; // ISO timestamp of the latest released eval ticket (anti-dump drip)
+  lastTicketReleasedDate?: string; // PKT YYYY-MM-DD of latest released eval ticket
+  immediateReleasedCount?: number; // legacy optional
+  scheduledReleasedCount: number; // Total 7-day scheduled slots released (0..285)
   resetCount: number;
   createdAt: string;
   lastSyncedAt?: string;
   lastResetAt?: string;
+}
+
+export interface SosEvalDaySummaryRow {
+  dayIndex: number;
+  date: string;
+  labelEn: string;
+  labelUr: string;
+  cap: number;
+  releasedCount: number;
+  solvedCount: number;
+  status: 'completed' | 'active_window' | 'upcoming_today' | 'after_window' | 'future' | 'past';
 }
 
 export interface StaffLeaderboardEntry {

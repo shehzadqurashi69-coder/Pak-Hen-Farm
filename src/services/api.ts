@@ -127,7 +127,6 @@ import {
   cloudRejectAgencyRequest,
   cloudGetSosEvalBatchState,
   cloudSyncSosEvaluationQueue,
-  cloudReleaseImmediateEvalBatch,
   cloudResetSosEvaluationBatch,
   cloudTriggerEvalUserFollowUp,
 } from './firebase';
@@ -826,7 +825,7 @@ export async function apiGetUserTickets(
 }
 
 export async function apiGetAdminTickets(
-  limitCount: number = 200,
+  limitCount: number = 450,
   forceRefresh: boolean = false
 ): Promise<SupportTicket[]> {
   return await getOrFetchCached(
@@ -841,7 +840,7 @@ export async function apiGetTickets(
   forceRefresh: boolean = false
 ): Promise<SupportTicket[]> {
   if (user.role === 'admin' || user.role === 'staff') {
-    return await apiGetAdminTickets(200, forceRefresh);
+    return await apiGetAdminTickets(450, forceRefresh);
   }
   return await apiGetUserTickets(user.id, forceRefresh);
 }
@@ -1487,15 +1486,6 @@ export async function apiSyncSosEvaluationQueue(): Promise<{
   if (res.newlyReleasedCount > 0) {
     invalidateCacheKey(CACHE_KEYS.adminTickets);
   }
-  return res;
-}
-
-export async function apiReleaseImmediateEvalBatch(adminUser: UserAccount): Promise<{
-  batchState: SosEvaluationBatchState;
-  newlyReleasedCount: number;
-}> {
-  const res = await cloudReleaseImmediateEvalBatch(adminUser);
-  invalidateCacheKey(CACHE_KEYS.adminTickets);
   return res;
 }
 

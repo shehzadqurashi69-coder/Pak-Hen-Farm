@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { UserAccount, SupportTicket, WithdrawalRequest } from '../types/farm';
+import { UserAccount, SupportTicket, WithdrawalRequest, SosEvaluationBatchState } from '../types/farm';
 import {
   apiGetAdminTickets,
   apiMarkTicketSeenByStaff,
@@ -13,7 +13,7 @@ import {
   apiTriggerEvalUserFollowUp,
   getFriendlyErrorMessage,
 } from '../services/api';
-import { isWithinSosEvalScheduleWindow } from '../utils/sosEvalQueue';
+import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
 import {
   WalletSyncStatus,
   formatWalletBalanceDisplay,
@@ -150,7 +150,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     async (forceRefresh: boolean = false) => {
       setLoadingTickets(true);
       try {
-        const list = await apiGetAdminTickets(200, forceRefresh);
+        const list = await apiGetAdminTickets(450, forceRefresh);
         const sorted = [...list].sort(
           (a, b) =>
             new Date(b.lastActivityAt || b.createdAt || 0).getTime() -
@@ -218,11 +218,14 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     [staffUser.id]
   );
 
+  const [evalBatchState, setEvalBatchState] = useState<SosEvaluationBatchState | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     apiSyncSosEvaluationQueue()
       .then((res) => {
         if (cancelled) return;
+        setEvalBatchState(res.batchState);
         loadTickets(res.newlyReleasedCount > 0);
       })
       .catch(() => {
@@ -230,23 +233,34 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       });
     loadWithdrawals(false);
 
-    // Strictly release scheduled tickets (1/min) ONLY during 2026-12-17 11:00 AM - 11:00 PM PKT
-    const intervalId = window.setInterval(() => {
-      if (!isWithinSosEvalScheduleWindow(Date.now())) return;
+    return () => {
+      cancelled = true;
+    };
+  }, [loadTickets, loadWithdrawals]);
+
+  // Smart next-slot release timer for 7-day staggered evaluation queue (12:00 PM - 11:00 PM PKT)
+  useEffect(() => {
+    const delayMs = getNextEvaluationCheckDelayMs(evalBatchState, Date.now());
+    if (delayMs === null) return;
+    let cancelled = false;
+    const timerId = window.setTimeout(() => {
+      if (cancelled) return;
       apiSyncSosEvaluationQueue()
         .then((res) => {
-          if (!cancelled && res.newlyReleasedCount > 0) {
+          if (cancelled) return;
+          setEvalBatchState(res.batchState);
+          if (res.newlyReleasedCount > 0) {
             loadTickets(true);
           }
         })
         .catch(() => {});
-    }, 60 * 1000);
+    }, delayMs);
 
     return () => {
       cancelled = true;
-      window.clearInterval(intervalId);
+      window.clearTimeout(timerId);
     };
-  }, [loadTickets, loadWithdrawals]);
+  }, [evalBatchState, loadTickets]);
 
   useEffect(() => {
     const timersMap = followUpTimersRef.current;

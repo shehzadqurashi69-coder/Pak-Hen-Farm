@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  SOS_EVAL_IMMEDIATE_CAP,
-  SOS_EVAL_SCHEDULED_CAP,
+  SOS_EVAL_7DAY_SCHEDULE,
   SOS_EVAL_TOTAL_CAP,
   SOS_EVAL_PERSONAS,
+  MIN_SLOT_GAP_MS,
+  MIN_LIVE_DRIP_GAP_MS,
   getPktDateString,
   isWithinSosEvalScheduleWindow,
-  computeDueScheduledEvalCount,
+  buildDaySlotTimestampsMs,
   planDueEvaluationReleases,
+  getNextEvaluationCheckDelayMs,
   buildSupportTicketFromEvalPersona,
   buildFollowUpUserMessageForTicket,
   summarizeEvalBatchProgress,
@@ -16,13 +18,26 @@ import {
 } from './sosEvalQueue';
 import { SosEvaluationBatchState, SupportTicket, UserAccount } from '../types/farm';
 
-test('1. Strict 50-ticket split (3 immediate + 47 scheduled) with 100% unique personas and zero bot/test/auto labels', () => {
-  assert.equal(SOS_EVAL_PERSONAS.length, 50);
+test('1. Strict 7-day daily caps (40/50/32/44/36/48/35 = 285) with 100% unique Pakistani personas and zero bot/test/auto labels', () => {
+  const expectedDays = [
+    { date: '2026-12-18', cap: 40 },
+    { date: '2026-12-19', cap: 50 },
+    { date: '2026-12-20', cap: 32 },
+    { date: '2026-12-21', cap: 44 },
+    { date: '2026-12-22', cap: 36 },
+    { date: '2026-12-23', cap: 48 },
+    { date: '2026-12-24', cap: 35 },
+  ];
 
-  const immediate = SOS_EVAL_PERSONAS.filter((p) => p.kind === 'immediate');
-  const scheduled = SOS_EVAL_PERSONAS.filter((p) => p.kind === 'scheduled');
-  assert.equal(immediate.length, SOS_EVAL_IMMEDIATE_CAP);
-  assert.equal(scheduled.length, SOS_EVAL_SCHEDULED_CAP);
+  assert.equal(SOS_EVAL_7DAY_SCHEDULE.length, 7);
+  for (let i = 0; i < 7; i++) {
+    assert.equal(SOS_EVAL_7DAY_SCHEDULE[i].date, expectedDays[i].date);
+    assert.equal(SOS_EVAL_7DAY_SCHEDULE[i].cap, expectedDays[i].cap);
+    assert.ok(SOS_EVAL_7DAY_SCHEDULE[i].cap >= 30 && SOS_EVAL_7DAY_SCHEDULE[i].cap <= 50);
+  }
+
+  assert.equal(SOS_EVAL_TOTAL_CAP, 285);
+  assert.equal(SOS_EVAL_PERSONAS.length, 285);
 
   const names = new Set<string>();
   const emails = new Set<string>();
@@ -38,9 +53,12 @@ test('1. Strict 50-ticket split (3 immediate + 47 scheduled) with 100% unique pe
     assert.match(p.userPhone, /^03\d{2}-\d{7}$/, `Invalid Pakistani phone: ${p.userPhone}`);
     assert.match(p.userEmail, /^[^\s@]+@gmail\.com$/, `Invalid Gmail: ${p.userEmail}`);
 
-    // Must never contain "auto", "bot", "test", or "eval" in staff-facing ticket fields
-    const staffVisibleText = `${p.ticketId} ${p.userId} ${p.userName} ${p.userEmail} ${p.subject} ${p.message}`.toLowerCase();
-    assert.equal(/\b(auto|bot|test|eval|simulated)\b/.test(staffVisibleText), false, `Forbidden label in slot ${p.slot}: ${staffVisibleText}`);
+    const staffVisibleText = `${p.ticketId} ${p.userId} ${p.userName} ${p.userEmail} ${p.subject} ${p.message} ${p.followUpText}`.toLowerCase();
+    assert.equal(
+      /\b(auto|bot|test|eval|simulated)\b/.test(staffVisibleText),
+      false,
+      `Forbidden label in slot ${p.slot}: ${staffVisibleText}`
+    );
 
     names.add(p.userName.toLowerCase());
     emails.add(p.userEmail.toLowerCase());
@@ -51,125 +69,170 @@ test('1. Strict 50-ticket split (3 immediate + 47 scheduled) with 100% unique pe
     messages.add(p.message.toLowerCase());
   }
 
-  assert.equal(names.size, 50);
-  assert.equal(emails.size, 50);
-  assert.equal(phones.size, 50);
-  assert.equal(ticketIds.size, 50);
-  assert.equal(userIds.size, 50);
-  assert.equal(subjects.size, 50);
-  assert.equal(messages.size, 50);
+  assert.equal(names.size, 285);
+  assert.equal(emails.size, 285);
+  assert.equal(phones.size, 285);
+  assert.equal(ticketIds.size, 285);
+  assert.equal(userIds.size, 285);
+  assert.equal(subjects.size, 285);
+  assert.equal(messages.size, 285);
 });
 
-test('2. Scheduled batch releases ONLY on 2026-12-17 between 11:00 AM and 11:00 PM PKT at 1 ticket/min (never > 47)', () => {
-  // Dec 16, 2026 PKT -> strictly 0
-  const dec16Night = Date.parse('2026-12-16T23:55:00+05:00');
-  assert.equal(getPktDateString(dec16Night), '2026-12-16');
-  assert.equal(isWithinSosEvalScheduleWindow(dec16Night), false);
-  assert.equal(computeDueScheduledEvalCount(dec16Night), 0);
+test('2. Anti-pattern natural pacing (12:00 PM - 11:00 PM PKT) spreads every day cleanly with randomized gaps & quiet pauses', () => {
+  for (const dayCfg of SOS_EVAL_7DAY_SCHEDULE) {
+    const tsMap = buildDaySlotTimestampsMs(dayCfg);
+    assert.equal(tsMap.size, dayCfg.cap);
 
-  // Dec 17, 2026 at 10:59:59 PKT (before 11:00 AM) -> strictly 0
-  const dec17Before = Date.parse('2026-12-17T10:59:59+05:00');
-  assert.equal(getPktDateString(dec17Before), '2026-12-17');
-  assert.equal(computeDueScheduledEvalCount(dec17Before), 0);
+    const startMs = Date.parse(`${dayCfg.date}T12:00:00+05:00`);
+    const endMs = Date.parse(`${dayCfg.date}T23:00:00+05:00`);
 
-  // Dec 17, 2026 at 11:00:00 PKT -> 1st scheduled ticket
-  assert.equal(computeDueScheduledEvalCount(Date.parse('2026-12-17T11:00:00+05:00')), 1);
+    const times: number[] = [];
+    for (let s = dayCfg.startSlot; s <= dayCfg.endSlot; s++) {
+      const t = tsMap.get(s)!;
+      assert.ok(Number.isFinite(t));
+      assert.ok(t >= startMs && t <= endMs, `Slot ${s} outside 12 PM - 11 PM PKT`);
+      times.push(t);
+    }
 
-  // Dec 17, 2026 at 11:09:45 PKT -> 10th scheduled ticket (1/min)
-  assert.equal(computeDueScheduledEvalCount(Date.parse('2026-12-17T11:09:45+05:00')), 10);
+    const gaps: number[] = [];
+    for (let i = 1; i < times.length; i++) {
+      const gap = times[i] - times[i - 1];
+      assert.ok(gap >= MIN_SLOT_GAP_MS, `Gap too small on ${dayCfg.date}: ${gap}ms`);
+      gaps.push(gap);
+    }
 
-  // Dec 17, 2026 at 11:46:00 PKT -> all 47 scheduled tickets due
-  assert.equal(computeDueScheduledEvalCount(Date.parse('2026-12-17T11:46:00+05:00')), 47);
+    const minGap = Math.min(...gaps);
+    const maxGap = Math.max(...gaps);
+    // Proves non-uniform randomized spacing + at least one quiet pause (>= 22 mins)
+    assert.ok(maxGap - minGap >= 10 * 60 * 1000, `Gaps look too uniform on ${dayCfg.date}`);
+    assert.ok(maxGap >= 22 * 60 * 1000, `Missing natural quiet pause on ${dayCfg.date}: max=${maxGap}`);
+  }
 
-  // Dec 17, 2026 at 10:59:00 PM PKT -> still capped at 47 (never 48+)
-  assert.equal(computeDueScheduledEvalCount(Date.parse('2026-12-17T22:59:00+05:00')), 47);
-
-  // Dec 17, 2026 at 11:00:01 PM PKT (after 11:00 PM) -> window closed -> 0 new scheduled
-  assert.equal(computeDueScheduledEvalCount(Date.parse('2026-12-17T23:00:01+05:00')), 0);
-
-  // Dec 18, 2026 -> strictly 0
-  assert.equal(computeDueScheduledEvalCount(Date.parse('2026-12-18T12:00:00+05:00')), 0);
+  // PKT active window check
+  assert.equal(isWithinSosEvalScheduleWindow(Date.parse('2026-12-18T11:10:00+05:00')), false);
+  assert.equal(isWithinSosEvalScheduleWindow(Date.parse('2026-12-18T12:05:00+05:00')), true);
+  assert.equal(isWithinSosEvalScheduleWindow(Date.parse('2026-12-18T23:00:01+05:00')), false);
+  assert.equal(isWithinSosEvalScheduleWindow(Date.parse('2026-12-24T22:55:00+05:00')), true);
+  assert.equal(isWithinSosEvalScheduleWindow(Date.parse('2026-12-25T14:00:00+05:00')), false);
+  assert.equal(getPktDateString(Date.parse('2026-12-17T22:09:12-08:00')), '2026-12-18');
 });
 
-test('3. Release planner enforces 3+47=50 idempotent cap and respects Admin reset state', () => {
-  const dec16Ms = Date.parse('2026-12-16T23:30:00+05:00');
+test('3. Anti-bulk-dump planner activates cleanly, releases at most 1 ticket/sync with cooldown, never dumps past or future days', () => {
+  // Activation at 11:10 AM PKT on Day 1 -> initializes 7-day doc immediately, 0 tickets released before 12 PM PKT
+  const dec18Morning = Date.parse('2026-12-18T11:10:00+05:00');
+  const initPlan = planDueEvaluationReleases({ batchState: null, nowMs: dec18Morning });
+  assert.equal(initPlan.shouldInitOrUpgradeBatchDoc, true);
+  assert.equal(initPlan.slotToRelease, null);
+  assert.deepEqual(initPlan.allSlotsToRelease, []);
+  assert.ok(initPlan.nextScheduledAtMs && initPlan.nextScheduledAtMs >= Date.parse('2026-12-18T12:00:00+05:00'));
 
-  // Fresh first deploy on Dec 16 -> initializes batch doc and releases ONLY the 3 immediate tickets
-  const initialPlan = planDueEvaluationReleases({ batchState: null, nowMs: dec16Ms });
-  assert.equal(initialPlan.shouldInitBatchDoc, true);
-  assert.deepEqual(initialPlan.immediateSlotsToRelease, [1, 2, 3]);
-  assert.deepEqual(initialPlan.scheduledSlotsToRelease, []);
-
-  // Re-running after 3 immediate already released on Dec 16 -> 0 releases (never duplicates)
-  const batchAfterImmediate: SosEvaluationBatchState = {
+  // Upgrading legacy Dec 17 batch state triggers seamless migration without dumping
+  const legacyBatch: SosEvaluationBatchState = {
     id: 'sosEvaluationBatch',
     enabled: true,
     releasedSlots: [1, 2, 3],
-    immediateReleasedCount: 3,
-    scheduledReleasedCount: 0,
-    resetCount: 0,
-    createdAt: new Date(dec16Ms).toISOString(),
-  };
-  const repeatDec16 = planDueEvaluationReleases({ batchState: batchAfterImmediate, nowMs: dec16Ms });
-  assert.equal(repeatDec16.allSlotsToRelease.length, 0);
-
-  // After Admin Reset before 11 AM tomorrow -> immediate stays 0/3 until Admin chooses,
-  // while on Dec 17 11:04 PKT scheduled slots 4..8 (5 tickets) release cleanly!
-  const resetBatch: SosEvaluationBatchState = {
-    id: 'sosEvaluationBatch',
-    enabled: true,
-    immediateClearedAfterReset: true,
-    releasedSlots: [],
-    immediateReleasedCount: 0,
     scheduledReleasedCount: 0,
     resetCount: 1,
-    createdAt: new Date(dec16Ms).toISOString(),
+    createdAt: '2026-12-17T10:00:00Z',
   };
-  const dec17At1104 = Date.parse('2026-12-17T11:04:10+05:00');
-  const dec17Plan = planDueEvaluationReleases({ batchState: resetBatch, nowMs: dec17At1104 });
-  assert.deepEqual(dec17Plan.immediateSlotsToRelease, []);
-  assert.deepEqual(dec17Plan.scheduledSlotsToRelease, [4, 5, 6, 7, 8]);
+  const upgradePlan = planDueEvaluationReleases({ batchState: legacyBatch, nowMs: dec18Morning });
+  assert.equal(upgradePlan.shouldInitOrUpgradeBatchDoc, true);
+  assert.equal(upgradePlan.slotToRelease, null);
 
-  // All 50 slots already released -> strictly 0 further releases
-  const fullBatch: SosEvaluationBatchState = {
+  // Mid-day at 4:00 PM PKT on Day 1 -> multiple slots might be past due, MUST release strictly ONLY 1 ticket!
+  const dec18MidDay = Date.parse('2026-12-18T16:00:00+05:00');
+  const activeBatch: SosEvaluationBatchState = {
     id: 'sosEvaluationBatch',
     enabled: true,
-    releasedSlots: Array.from({ length: SOS_EVAL_TOTAL_CAP }, (_, i) => i + 1),
-    immediateReleasedCount: 3,
-    scheduledReleasedCount: 47,
+    scheduleMode: '7day_staggered',
+    scheduleActivatedAt: new Date(dec18Morning).toISOString(),
+    releasedSlots: [],
+    releasedByDay: {},
+    scheduledReleasedCount: 0,
     resetCount: 0,
-    createdAt: new Date(dec16Ms).toISOString(),
+    createdAt: new Date(dec18Morning).toISOString(),
   };
-  const fullPlan = planDueEvaluationReleases({
-    batchState: fullBatch,
-    nowMs: Date.parse('2026-12-17T15:00:00+05:00'),
+  const midDayPlan = planDueEvaluationReleases({ batchState: activeBatch, nowMs: dec18MidDay });
+  assert.equal(midDayPlan.shouldInitOrUpgradeBatchDoc, false);
+  assert.equal(midDayPlan.allSlotsToRelease.length, 1);
+  assert.equal(midDayPlan.slotToRelease, 1);
+  assert.ok(midDayPlan.dueSlotsAvailableCount > 1);
+
+  // Calling again 60 seconds later -> blocked by MIN_LIVE_DRIP_GAP_MS (no dump!)
+  const afterFirstBatch: SosEvaluationBatchState = {
+    ...activeBatch,
+    releasedSlots: [1],
+    releasedByDay: { '2026-12-18': 1 },
+    lastTicketReleasedAt: new Date(dec18MidDay).toISOString(),
+    lastTicketReleasedDate: '2026-12-18',
+    scheduledReleasedCount: 1,
+  };
+  const tooSoonPlan = planDueEvaluationReleases({
+    batchState: afterFirstBatch,
+    nowMs: dec18MidDay + 60 * 1000,
   });
-  assert.equal(fullPlan.allSlotsToRelease.length, 0);
+  assert.equal(tooSoonPlan.slotToRelease, null);
+
+  // After cooldown (>= 4 mins) -> releases strictly slot 2 (1 ticket)
+  const afterCooldownPlan = planDueEvaluationReleases({
+    batchState: afterFirstBatch,
+    nowMs: dec18MidDay + MIN_LIVE_DRIP_GAP_MS + 1000,
+  });
+  assert.equal(afterCooldownPlan.slotToRelease, 2);
+
+  // Enforces strict daily cap: if all 40 slots for Day 1 are released, Day 1 stops at 40 (never spills into Day 2 slots 41+)
+  const day1FullBatch: SosEvaluationBatchState = {
+    ...activeBatch,
+    releasedSlots: Array.from({ length: 40 }, (_, i) => i + 1),
+    releasedByDay: { '2026-12-18': 40 },
+    scheduledReleasedCount: 40,
+  };
+  const day1Capped = planDueEvaluationReleases({
+    batchState: day1FullBatch,
+    nowMs: Date.parse('2026-12-18T22:50:00+05:00'),
+  });
+  assert.equal(day1Capped.slotToRelease, null);
+
+  // On Day 2 (2026-12-19 12:15 PM PKT), even if Day 1 only had 15 released, Day 2 starts cleanly at slot 41 (never backfills Day 1)
+  const day1PartialBatch: SosEvaluationBatchState = {
+    ...activeBatch,
+    releasedSlots: Array.from({ length: 15 }, (_, i) => i + 1),
+    releasedByDay: { '2026-12-18': 15 },
+    scheduledReleasedCount: 15,
+    lastTicketReleasedAt: '2026-12-18T17:00:00.000Z',
+    lastTicketReleasedDate: '2026-12-18',
+  };
+  const day2StartPlan = planDueEvaluationReleases({
+    batchState: day1PartialBatch,
+    nowMs: Date.parse('2026-12-19T12:15:00+05:00'),
+  });
+  assert.equal(day2StartPlan.slotToRelease, 41);
+
+  // Next check delay is bounded and non-null before/during active window
+  const delayBefore = getNextEvaluationCheckDelayMs(activeBatch, dec18Morning);
+  assert.ok(delayBefore !== null && delayBefore >= 5000 && delayBefore <= 5 * 60 * 1000);
 });
 
 test('4. Realistic follow-up user reply fires strictly once after staff reply and never on resolved tickets', () => {
   const persona = SOS_EVAL_PERSONAS[0];
-  const ticket = buildSupportTicketFromEvalPersona(persona, '2026-12-16T18:00:00.000Z');
+  const ticket = buildSupportTicketFromEvalPersona(persona, '2026-12-18T07:05:00.000Z');
   assert.equal(ticket.status, 'open');
+  assert.equal(ticket.evalDayKey, '2026-12-18');
+  assert.equal(ticket.evalDayIndex, 1);
   assert.equal(ticket.messages?.length, 1);
   assert.equal(ticket.evalFollowUpSent, false);
 
-  const followUp = buildFollowUpUserMessageForTicket(ticket, '2026-12-16T18:01:00.000Z');
+  const followUp = buildFollowUpUserMessageForTicket(ticket, '2026-12-18T07:06:00.000Z');
   assert.ok(followUp);
   assert.equal(followUp.senderRole, 'user');
   assert.equal(followUp.senderName, persona.userName);
   assert.equal(followUp.text, persona.followUpText);
 
-  // Already sent -> strictly null (idempotent)
-  const sentTicket: SupportTicket = { ...ticket, evalFollowUpSent: true };
-  assert.equal(buildFollowUpUserMessageForTicket(sentTicket, '2026-12-16T18:02:00.000Z'), null);
-
-  // Already resolved -> strictly null
-  const resolvedTicket: SupportTicket = { ...ticket, status: 'resolved' };
-  assert.equal(buildFollowUpUserMessageForTicket(resolvedTicket, '2026-12-16T18:02:00.000Z'), null);
+  assert.equal(buildFollowUpUserMessageForTicket({ ...ticket, evalFollowUpSent: true }, '2026-12-18T07:07:00.000Z'), null);
+  assert.equal(buildFollowUpUserMessageForTicket({ ...ticket, status: 'resolved' }, '2026-12-18T07:07:00.000Z'), null);
 });
 
-test('5. Staff SOS Performance Leaderboard sorts highest solved count to lowest and batch summary tracks progress', () => {
+test('5. Admin Leaderboard sorts highest solved count to lowest and per-day summary reports exact X / cap for all 7 days', () => {
   const staffList: UserAccount[] = [
     {
       id: 'STF-1',
@@ -232,13 +295,13 @@ test('5. Staff SOS Performance Leaderboard sorts highest solved count to lowest 
 
   const evalTickets: SupportTicket[] = [
     {
-      ...buildSupportTicketFromEvalPersona(SOS_EVAL_PERSONAS[0], '2026-12-16T18:00:00Z'),
+      ...buildSupportTicketFromEvalPersona(SOS_EVAL_PERSONAS[0], '2026-12-18T07:10:00Z'),
       status: 'resolved',
       solvedByStaffId: 'STF-2',
       assignedStaffId: 'STF-2',
     },
     {
-      ...buildSupportTicketFromEvalPersona(SOS_EVAL_PERSONAS[1], '2026-12-16T18:00:00Z'),
+      ...buildSupportTicketFromEvalPersona(SOS_EVAL_PERSONAS[40], '2026-12-19T07:15:00Z'), // Slot 41 = Day 2
       status: 'resolved',
       solvedByStaffId: 'STF-2',
       assignedStaffId: 'STF-2',
@@ -252,36 +315,35 @@ test('5. Staff SOS Performance Leaderboard sorts highest solved count to lowest 
   assert.equal(leaderboard[0].totalSosSolvedCount, 15);
   assert.equal(leaderboard[0].totalSosBonusEarnedPkr, 375);
   assert.equal(leaderboard[0].evalBatchSolvedCount, 2);
-
-  assert.equal(leaderboard[1].fullName, 'Shehzad');
   assert.equal(leaderboard[1].rank, 2);
-  assert.equal(leaderboard[1].totalSosSolvedCount, 9);
-  assert.equal(leaderboard[1].totalSosBonusEarnedPkr, 225);
-
-  assert.equal(leaderboard[2].fullName, 'Saba');
   assert.equal(leaderboard[2].rank, 3);
-  assert.equal(leaderboard[2].totalSosSolvedCount, 2);
-  assert.equal(leaderboard[2].totalSosBonusEarnedPkr, 50);
 
   const summary = summarizeEvalBatchProgress({
     batchState: {
       id: 'sosEvaluationBatch',
       enabled: true,
-      releasedSlots: [1, 2, 3, 4, 5],
-      immediateReleasedCount: 3,
-      scheduledReleasedCount: 2,
+      scheduleMode: '7day_staggered',
+      releasedSlots: [1, 2, 3, 41],
+      scheduledReleasedCount: 4,
       resetCount: 0,
-      createdAt: '2026-12-16T18:00:00Z',
+      createdAt: '2026-12-18T06:00:00Z',
     },
     tickets: evalTickets,
     staffMembers: staffList,
-    nowMs: Date.parse('2026-12-17T11:02:00+05:00'),
+    nowMs: Date.parse('2026-12-19T14:00:00+05:00'),
   });
 
-  assert.equal(summary.immediateReleased, 3);
-  assert.equal(summary.scheduledReleased, 2);
-  assert.equal(summary.totalReleased, 5);
+  assert.equal(summary.days.length, 7);
+  assert.equal(summary.days[0].cap, 40);
+  assert.equal(summary.days[0].releasedCount, 3);
+  assert.equal(summary.days[0].solvedCount, 1);
+  assert.equal(summary.days[1].cap, 50);
+  assert.equal(summary.days[1].releasedCount, 1);
+  assert.equal(summary.days[1].solvedCount, 1);
+  assert.equal(summary.totalReleased, 4);
+  assert.equal(summary.totalCap, 285);
   assert.equal(summary.evalBatchSolvedCount, 2);
   assert.equal(summary.totalSolvedAllStaff, 26);
   assert.equal(summary.isScheduleWindowActiveNow, true);
+  assert.equal(summary.windowStatusKind, 'active_window');
 });

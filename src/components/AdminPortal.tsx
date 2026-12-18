@@ -72,7 +72,7 @@ import {
   apiSyncSosEvaluationQueue,
   getFriendlyErrorMessage,
 } from '../services/api';
-import { isWithinSosEvalScheduleWindow } from '../utils/sosEvalQueue';
+import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
 import { AppConfigVersionDoc } from '../utils/smartConfigCache';
 import { AdminDailyFarmRecordPanel } from './AdminDailyFarmRecordPanel';
 import { AdminTransparencyLedger } from './AdminTransparencyLedger';
@@ -429,7 +429,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             const syncRes = await apiSyncSosEvaluationQueue();
             setEvalBatchState(syncRes.batchState);
             const [liveTickets, liveStaff] = await Promise.all([
-              apiGetAdminTickets(200, forceRefresh || syncRes.newlyReleasedCount > 0),
+              apiGetAdminTickets(450, forceRefresh || syncRes.newlyReleasedCount > 0),
               apiGetStaffMembers(100, forceRefresh),
             ]);
             setTickets(liveTickets);
@@ -495,7 +495,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             setEvalBatchState(syncRes.batchState);
             const [liveStaff, liveTickets] = await Promise.all([
               apiGetStaffMembers(100, forceRefresh),
-              apiGetAdminTickets(200, forceRefresh || syncRes.newlyReleasedCount > 0),
+              apiGetAdminTickets(450, forceRefresh || syncRes.newlyReleasedCount > 0),
             ]);
             setStaffMembers(liveStaff);
             setTickets(liveTickets);
@@ -541,23 +541,44 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
     loadTabData(activeTab, false);
   }, [activeTab, adminUser.id, loadTabData]);
 
-  // Scheduled 1/min release checker strictly active on 2026-12-17 11:00 AM - 11:00 PM PKT
+  // Activate & sync 7-day staggered SOS Evaluation schedule immediately on Admin mount
+  useEffect(() => {
+    if (!adminUser?.id || adminUser.role !== 'admin') return;
+    let cancelled = false;
+    apiSyncSosEvaluationQueue()
+      .then((res) => {
+        if (!cancelled) setEvalBatchState(res.batchState);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [adminUser.id, adminUser.role]);
+
+  // Smart next-slot release scheduler (active 12:00 PM - 11:00 PM PKT on Days 1..7 with anti-dump pacing)
   useEffect(() => {
     if (activeTab !== 'manage_staff' && activeTab !== 'sos_inbox') return;
-    if (!isWithinSosEvalScheduleWindow(Date.now())) return;
-    const timer = window.setInterval(() => {
-      if (!isWithinSosEvalScheduleWindow(Date.now())) return;
+    const delayMs = getNextEvaluationCheckDelayMs(evalBatchState, Date.now());
+    if (delayMs === null) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
       apiSyncSosEvaluationQueue()
         .then((res) => {
+          if (cancelled) return;
           setEvalBatchState(res.batchState);
           if (res.newlyReleasedCount > 0) {
             loadTabData(activeTab, true);
           }
         })
         .catch(() => {});
-    }, 60 * 1000);
-    return () => window.clearInterval(timer);
-  }, [activeTab, loadTabData]);
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeTab, evalBatchState, loadTabData]);
 
   // Bounded real-time listeners for Admin Alerts & Capital Exit Notices (surfaces existing active notices + live submissions/cancellations immediately)
   useEffect(() => {
