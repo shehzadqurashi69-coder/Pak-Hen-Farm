@@ -240,6 +240,64 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "agencyOwnerId", "buyerUserId", "orderId", "packageAmountPkr", "commissionAmountPkr", "createdAt"]
+    },
+    "StaffVerification": {
+      "title": "StaffVerification",
+      "description": "Mandatory staff profile photo and live camera face verification record reviewed by Admin",
+      "type": "object",
+      "properties": {
+        "staffId": { "type": "string" },
+        "staffName": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "staffPhone": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending_profile", "pending_verification", "verified", "rejected"] },
+        "profilePhotoUrl": { "type": "string" },
+        "liveCaptureUrl": { "type": "string" },
+        "profilePhotoHash": { "type": "string" },
+        "liveCaptureHash": { "type": "string" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "reviewedBy": { "type": "string" },
+        "rejectionReason": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["staffId", "staffName", "staffEmail", "status", "updatedAt"]
+    },
+    "AdminStaffChatThread": {
+      "title": "AdminStaffChatThread",
+      "description": "Direct messaging thread metadata between a Staff member and Admin",
+      "type": "object",
+      "properties": {
+        "staffId": { "type": "string" },
+        "staffName": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "staffPhone": { "type": "string" },
+        "lastMessageText": { "type": "string" },
+        "lastMessageHasImage": { "type": "boolean" },
+        "lastMessageSenderRole": { "type": "string", "enum": ["staff", "admin"] },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "unreadByAdminCount": { "type": "number" },
+        "unreadByStaffCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["staffId", "staffName", "lastMessageSenderRole", "lastMessageAt", "updatedAt"]
+    },
+    "AdminStaffChatMessage": {
+      "title": "AdminStaffChatMessage",
+      "description": "Individual text or photo message inside adminStaffChats/{staffId}/messages",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "threadStaffId": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["staff", "admin"] },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "text": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "imageSizeBytes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "threadStaffId", "senderRole", "senderId", "createdAt"]
     }
   },
   "firestore": {
@@ -298,6 +356,14 @@
     "agencyCommissions": {
       "entity": "AgencyCommissionRecord",
       "description": "30% Agency invite commission ledger separate from Main Wallet"
+    },
+    "staffVerifications": {
+      "entity": "StaffVerification",
+      "description": "Mandatory staff profile photo and live camera face verification records"
+    },
+    "adminStaffChats": {
+      "entity": "AdminStaffChatThread",
+      "description": "Persistent direct messaging threads between Staff and Admin (with messages subcollection)"
     }
   }
 }

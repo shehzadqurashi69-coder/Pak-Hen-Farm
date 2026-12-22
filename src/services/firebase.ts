@@ -57,7 +57,18 @@ import {
   AgencyCommissionRecord,
   AgencyPaymentMethod,
   SosEvaluationBatchState,
+  StaffVerificationRecord,
+  StaffVerificationStatus,
+  AdminStaffChatThread,
+  AdminStaffChatMessage,
 } from '../types/farm';
+import {
+  isStaffVerified,
+  evaluateStaffVerificationSubmission,
+  sanitizeRejectionReason,
+  validateDirectChatMessageInput,
+  buildChatThreadPreview,
+} from '../utils/staffVerificationRules';
 import {
   AppConfigVersionDoc,
   DEFAULT_APP_CONFIG_VERSION,
@@ -4368,6 +4379,7 @@ export async function cloudRegisterStaffMember(
     role: 'staff',
     status: input.active ? 'active' : 'suspended',
     staffActive: input.active,
+    verificationStatus: 'pending_profile',
     walletBalance: 0,
     staffInviteWalletBalance: 0,
     staffSosWalletBalance: 0,
@@ -4568,15 +4580,28 @@ export async function cloudStaffOpenAndLockTicket(
   }
 
   const tRef = doc(db, 'tickets', ticketId);
+  const staffRef = doc(db, 'users', staffUser.id);
   const nowIso = new Date().toISOString();
 
   return await runTransaction(db, async (tx) => {
-    const snap = await tx.get(tRef);
+    const [snap, staffSnap] = await Promise.all([tx.get(tRef), tx.get(staffRef)]);
     if (!snap.exists()) {
       throw new Error('Support inquiry not found.');
     }
+    if (!staffSnap.exists()) {
+      throw new Error('Staff account record not found.');
+    }
+    const freshStaff = staffSnap.data() as UserAccount;
+    if (!isStaffAccountActive(freshStaff)) {
+      throw new Error('Your staff account is inactive. Please contact Admin.');
+    }
+    if (!isStaffVerified(freshStaff)) {
+      throw new Error(
+        'Face verification required. Complete Profile Photo & Live Selfie verification and wait for Admin approval before opening SOS tickets.'
+      );
+    }
     const existing = snap.data() as SupportTicket;
-    const access = evaluateStaffTicketAccess(existing, staffUser);
+    const access = evaluateStaffTicketAccess(existing, freshStaff);
 
     if (!access.canOpen || access.isLockedToOther) {
       throw new Error(
@@ -4712,15 +4737,28 @@ export async function cloudStaffReplyTicket(
   }
 
   const tRef = doc(db, 'tickets', ticketId);
+  const staffRef = doc(db, 'users', staffUser.id);
   const nowIso = new Date().toISOString();
 
   return await runTransaction(db, async (tx) => {
-    const snap = await tx.get(tRef);
+    const [snap, staffSnap] = await Promise.all([tx.get(tRef), tx.get(staffRef)]);
     if (!snap.exists()) {
       throw new Error('Support inquiry not found.');
     }
+    if (!staffSnap.exists()) {
+      throw new Error('Staff account record not found.');
+    }
+    const freshStaff = staffSnap.data() as UserAccount;
+    if (!isStaffAccountActive(freshStaff)) {
+      throw new Error('Your staff account is inactive. Please contact Admin.');
+    }
+    if (!isStaffVerified(freshStaff)) {
+      throw new Error(
+        'Face verification required. Only Admin-verified staff members can reply to SOS tickets.'
+      );
+    }
     const existing = snap.data() as SupportTicket;
-    const access = evaluateStaffTicketAccess(existing, staffUser);
+    const access = evaluateStaffTicketAccess(existing, freshStaff);
     if (!access.canReply) {
       throw new Error(access.lockReasonEn || 'This inquiry is locked to another staff member.');
     }
@@ -4803,6 +4841,11 @@ export async function cloudStaffMarkTicketSolved(
 
     if (!isStaffAccountActive(freshStaff)) {
       throw new Error('Your staff account is inactive. Please contact Admin.');
+    }
+    if (!isStaffVerified(freshStaff)) {
+      throw new Error(
+        'Face verification required. Only Admin-verified staff members can mark SOS tickets as Solved.'
+      );
     }
 
     const eligibility = evaluateSosSolvedBonusEligibility(existingTicket, staffUser.id);
@@ -5491,6 +5534,377 @@ export async function cloudTriggerEvalUserFollowUp(
     };
   });
 }
+
+// ======================================================================================
+// MANDATORY STAFF FACE VERIFICATION & STAFF-TO-ADMIN DIRECT MESSAGING
+// ======================================================================================
+
+export async function cloudGetStaffVerification(
+  staffId: string
+): Promise<StaffVerificationRecord | null> {
+  if (!staffId) return null;
+  const snap = await getDoc(doc(db, 'staffVerifications', staffId));
+  if (!snap.exists()) return null;
+  return snap.data() as StaffVerificationRecord;
+}
+
+export async function cloudGetAllStaffVerifications(
+  limitCount: number = 150
+): Promise<StaffVerificationRecord[]> {
+  const q = query(collection(db, 'staffVerifications'), limit(limitCount));
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => d.data() as StaffVerificationRecord);
+}
+
+export function subscribeToStaffVerification(
+  staffId: string,
+  callback: (record: StaffVerificationRecord | null) => void
+): Unsubscribe {
+  if (!staffId) {
+    callback(null);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'staffVerifications', staffId),
+    (snap) => {
+      if (!snap.exists()) {
+        callback(null);
+        return;
+      }
+      callback(snap.data() as StaffVerificationRecord);
+    },
+    (err) => {
+      console.warn('Staff verification listener error:', err);
+    }
+  );
+}
+
+export function subscribeToAllStaffVerifications(
+  callback: (records: StaffVerificationRecord[]) => void,
+  limitCount: number = 150
+): Unsubscribe {
+  const q = query(collection(db, 'staffVerifications'), limit(limitCount));
+  return onSnapshot(
+    q,
+    (snap) => {
+      callback(snap.docs.map((d) => d.data() as StaffVerificationRecord));
+    },
+    (err) => {
+      console.warn('All staff verifications listener error:', err);
+    }
+  );
+}
+
+export async function cloudSubmitStaffVerification(
+  staffUser: UserAccount,
+  payload: {
+    profilePhotoUrl: string;
+    liveCaptureUrl: string;
+    profilePhotoHash?: string;
+    liveCaptureHash?: string;
+    profilePhotoSizeBytes?: number;
+    liveCaptureSizeBytes?: number;
+  }
+): Promise<{
+  record: StaffVerificationRecord;
+  updatedUser: UserAccount;
+}> {
+  if (!staffUser || staffUser.role !== 'staff') {
+    throw new Error('Only staff accounts can submit face verification.');
+  }
+
+  const check = evaluateStaffVerificationSubmission({
+    profilePhotoUrl: payload.profilePhotoUrl,
+    liveCaptureUrl: payload.liveCaptureUrl,
+  });
+  if (!check.valid) {
+    throw new Error(check.errorEn || 'Please provide both a profile photo and a live selfie.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const verifRef = doc(db, 'staffVerifications', staffUser.id);
+  const userRef = doc(db, 'users', staffUser.id);
+
+  return await runTransaction(db, async (tx) => {
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists()) {
+      throw new Error('Staff account record not found.');
+    }
+    const freshUser = userSnap.data() as UserAccount;
+
+    const record: StaffVerificationRecord = {
+      staffId: freshUser.id,
+      staffName: freshUser.fullName || freshUser.email,
+      staffEmail: freshUser.email,
+      staffPhone: freshUser.phone || '',
+      status: 'pending_verification',
+      profilePhotoUrl: payload.profilePhotoUrl.trim(),
+      liveCaptureUrl: payload.liveCaptureUrl.trim(),
+      profilePhotoHash: payload.profilePhotoHash || undefined,
+      liveCaptureHash: payload.liveCaptureHash || undefined,
+      profilePhotoSizeBytes: payload.profilePhotoSizeBytes,
+      liveCaptureSizeBytes: payload.liveCaptureSizeBytes,
+      submittedAt: nowIso,
+      rejectionReason: '',
+      updatedAt: nowIso,
+    };
+
+    const userPatch: Partial<UserAccount> = {
+      verificationStatus: 'pending_verification',
+      profilePhotoUrl: record.profilePhotoUrl,
+      liveCaptureUrl: record.liveCaptureUrl,
+      verificationSubmittedAt: nowIso,
+      verificationRejectionReason: '',
+    };
+
+    tx.set(verifRef, sanitizeFirestorePayload(record), { merge: true });
+    tx.update(userRef, sanitizeFirestorePayload(userPatch));
+
+    return {
+      record,
+      updatedUser: {
+        ...freshUser,
+        ...userPatch,
+      },
+    };
+  });
+}
+
+export async function cloudReviewStaffVerification(
+  adminUser: UserAccount,
+  staffId: string,
+  decision: 'verified' | 'rejected',
+  rejectionReason?: string
+): Promise<{
+  record: StaffVerificationRecord;
+  updatedStaffUser: UserAccount;
+}> {
+  if (!adminUser || adminUser.role !== 'admin') {
+    throw new Error('Only the Farm Admin can verify or reject staff accounts.');
+  }
+  if (!staffId) {
+    throw new Error('Invalid staff member ID.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const cleanReason = decision === 'rejected' ? sanitizeRejectionReason(rejectionReason) : '';
+  const verifRef = doc(db, 'staffVerifications', staffId);
+  const userRef = doc(db, 'users', staffId);
+
+  return await runTransaction(db, async (tx) => {
+    const [userSnap, verifSnap] = await Promise.all([tx.get(userRef), tx.get(verifRef)]);
+    if (!userSnap.exists()) {
+      throw new Error('Staff account not found.');
+    }
+    const freshStaff = userSnap.data() as UserAccount;
+    const prevVerif = verifSnap.exists() ? (verifSnap.data() as StaffVerificationRecord) : null;
+
+    const status: StaffVerificationStatus = decision;
+    const nextRecord: StaffVerificationRecord = {
+      staffId: freshStaff.id,
+      staffName: freshStaff.fullName || freshStaff.email,
+      staffEmail: freshStaff.email,
+      staffPhone: freshStaff.phone || '',
+      status,
+      profilePhotoUrl: prevVerif?.profilePhotoUrl || freshStaff.profilePhotoUrl,
+      liveCaptureUrl: prevVerif?.liveCaptureUrl || freshStaff.liveCaptureUrl,
+      profilePhotoHash: prevVerif?.profilePhotoHash,
+      liveCaptureHash: prevVerif?.liveCaptureHash,
+      profilePhotoSizeBytes: prevVerif?.profilePhotoSizeBytes,
+      liveCaptureSizeBytes: prevVerif?.liveCaptureSizeBytes,
+      submittedAt: prevVerif?.submittedAt || freshStaff.verificationSubmittedAt,
+      reviewedAt: nowIso,
+      reviewedBy: adminUser.email || adminUser.id,
+      rejectionReason: cleanReason,
+      updatedAt: nowIso,
+    };
+
+    const userPatch: Partial<UserAccount> = {
+      verificationStatus: status,
+      verificationReviewedAt: nowIso,
+      verificationReviewedBy: adminUser.email || adminUser.id,
+      verificationRejectionReason: cleanReason,
+    };
+
+    tx.set(verifRef, sanitizeFirestorePayload(nextRecord), { merge: true });
+    tx.update(userRef, sanitizeFirestorePayload(userPatch));
+
+    return {
+      record: nextRecord,
+      updatedStaffUser: {
+        ...freshStaff,
+        ...userPatch,
+      },
+    };
+  });
+}
+
+export async function cloudSendAdminStaffChatMessage(input: {
+  threadStaffId: string;
+  staffName: string;
+  staffEmail: string;
+  staffPhone: string;
+  staffProfilePhotoUrl?: string;
+  senderRole: 'staff' | 'admin';
+  senderId: string;
+  senderName: string;
+  text?: string;
+  imageUrl?: string;
+  imageSizeBytes?: number;
+}): Promise<{
+  message: AdminStaffChatMessage;
+  thread: AdminStaffChatThread;
+}> {
+  if (!input.threadStaffId) {
+    throw new Error('Missing staff thread ID.');
+  }
+
+  const validated = validateDirectChatMessageInput({
+    text: input.text,
+    imageUrl: input.imageUrl,
+  });
+  if (!validated.valid) {
+    throw new Error(validated.errorEn || 'Invalid message.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const messageId =
+    'ADMMSG-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
+
+  const threadRef = doc(db, 'adminStaffChats', input.threadStaffId);
+  const msgRef = doc(db, 'adminStaffChats', input.threadStaffId, 'messages', messageId);
+
+  const message: AdminStaffChatMessage = {
+    id: messageId,
+    threadStaffId: input.threadStaffId,
+    senderRole: input.senderRole,
+    senderId: input.senderId,
+    senderName: input.senderName,
+    text: validated.cleanText,
+    imageUrl: validated.cleanImageUrl,
+    imageSizeBytes: input.imageSizeBytes,
+    createdAt: nowIso,
+    readByAdminAt: input.senderRole === 'admin' ? nowIso : undefined,
+    readByStaffAt: input.senderRole === 'staff' ? nowIso : undefined,
+  };
+
+  return await runTransaction(db, async (tx) => {
+    const threadSnap = await tx.get(threadRef);
+    const prev = threadSnap.exists() ? (threadSnap.data() as AdminStaffChatThread) : null;
+
+    const nextUnreadAdmin =
+      input.senderRole === 'staff' ? Number(prev?.unreadByAdminCount ?? 0) + 1 : 0;
+    const nextUnreadStaff =
+      input.senderRole === 'admin' ? Number(prev?.unreadByStaffCount ?? 0) + 1 : 0;
+
+    const thread: AdminStaffChatThread = {
+      staffId: input.threadStaffId,
+      staffName: input.staffName || prev?.staffName || input.staffEmail,
+      staffEmail: input.staffEmail || prev?.staffEmail || '',
+      staffPhone: input.staffPhone || prev?.staffPhone || '',
+      staffProfilePhotoUrl: input.staffProfilePhotoUrl || prev?.staffProfilePhotoUrl,
+      lastMessageText: buildChatThreadPreview(validated.cleanText, Boolean(validated.cleanImageUrl)),
+      lastMessageHasImage: Boolean(validated.cleanImageUrl),
+      lastMessageSenderRole: input.senderRole,
+      lastMessageAt: nowIso,
+      unreadByAdminCount: nextUnreadAdmin,
+      unreadByStaffCount: nextUnreadStaff,
+      updatedAt: nowIso,
+    };
+
+    tx.set(msgRef, sanitizeFirestorePayload(message));
+    tx.set(threadRef, sanitizeFirestorePayload(thread), { merge: true });
+
+    return { message, thread };
+  });
+}
+
+export function subscribeToAdminStaffChats(
+  callback: (threads: AdminStaffChatThread[]) => void,
+  limitCount: number = 100
+): Unsubscribe {
+  const q = query(collection(db, 'adminStaffChats'), limit(limitCount));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const threads = snap.docs
+        .map((d) => d.data() as AdminStaffChatThread)
+        .sort(
+          (a, b) =>
+            new Date(b.lastMessageAt || b.updatedAt || 0).getTime() -
+            new Date(a.lastMessageAt || a.updatedAt || 0).getTime()
+        );
+      callback(threads);
+    },
+    (err) => {
+      console.warn('Admin-staff chats listener error:', err);
+    }
+  );
+}
+
+export function subscribeToAdminStaffChatThread(
+  staffId: string,
+  callback: (thread: AdminStaffChatThread | null) => void
+): Unsubscribe {
+  if (!staffId) {
+    callback(null);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'adminStaffChats', staffId),
+    (snap) => {
+      callback(snap.exists() ? (snap.data() as AdminStaffChatThread) : null);
+    },
+    (err) => {
+      console.warn('Staff chat thread listener error:', err);
+    }
+  );
+}
+
+export function subscribeToAdminStaffChatMessages(
+  staffId: string,
+  callback: (messages: AdminStaffChatMessage[]) => void,
+  limitCount: number = 150
+): Unsubscribe {
+  if (!staffId) {
+    callback([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'adminStaffChats', staffId, 'messages'),
+    orderBy('createdAt', 'asc'),
+    limit(limitCount)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      callback(snap.docs.map((d) => d.data() as AdminStaffChatMessage));
+    },
+    (err) => {
+      console.warn('Admin-staff chat messages listener error:', err);
+    }
+  );
+}
+
+export async function cloudMarkAdminStaffChatRead(
+  staffId: string,
+  readerRole: 'admin' | 'staff'
+): Promise<void> {
+  if (!staffId) return;
+  const threadRef = doc(db, 'adminStaffChats', staffId);
+  try {
+    const snap = await getDoc(threadRef);
+    if (!snap.exists()) return;
+    if (readerRole === 'admin') {
+      await updateDoc(threadRef, { unreadByAdminCount: 0 });
+    } else {
+      await updateDoc(threadRef, { unreadByStaffCount: 0 });
+    }
+  } catch (err) {
+    console.warn('Could not mark admin-staff chat read:', err);
+  }
+}
+
 
 
 

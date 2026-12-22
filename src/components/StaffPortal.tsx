@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { UserAccount, SupportTicket, WithdrawalRequest, SosEvaluationBatchState } from '../types/farm';
+import {
+  UserAccount,
+  SupportTicket,
+  WithdrawalRequest,
+  SosEvaluationBatchState,
+  StaffVerificationRecord,
+  AdminStaffChatThread,
+} from '../types/farm';
 import {
   apiGetAdminTickets,
   apiMarkTicketSeenByStaff,
@@ -11,9 +18,18 @@ import {
   apiRequestStaffWithdrawal,
   apiSyncSosEvaluationQueue,
   apiTriggerEvalUserFollowUp,
+  apiSubscribeStaffVerification,
+  apiSubscribeAdminStaffChatThread,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
+import {
+  canStaffAccessSosQueue,
+  getVerificationStatusLabel,
+  buildUnreadStaffChatCount,
+} from '../utils/staffVerificationRules';
+import { StaffFaceVerificationGate } from './StaffFaceVerificationGate';
+import { StaffAdminChatPanel } from './StaffAdminChatPanel';
 import {
   WalletSyncStatus,
   formatWalletBalanceDisplay,
@@ -69,7 +85,7 @@ interface StaffPortalProps {
   onUserUpdated?: (updatedUser: UserAccount) => void;
 }
 
-type StaffTabId = 'sos' | 'invite';
+type StaffTabId = 'sos' | 'invite' | 'contact_admin';
 type SosFilterId = 'all' | 'unassigned' | 'mine' | 'solved';
 
 export const StaffPortal: React.FC<StaffPortalProps> = ({
@@ -85,6 +101,37 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
   const [activeTab, setActiveTab] = useState<StaffTabId>('sos');
   const [sosFilter, setSosFilter] = useState<SosFilterId>('all');
+
+  // Live Staff Face Verification & Direct Admin Chat Thread State
+  const [verificationRecord, setVerificationRecord] = useState<StaffVerificationRecord | null>(
+    null
+  );
+  const [adminChatThread, setAdminChatThread] = useState<AdminStaffChatThread | null>(null);
+  const [verificationLoaded, setVerificationLoaded] = useState(false);
+
+  const effectiveStaffUser = useMemo<UserAccount>(() => {
+    if (!verificationRecord) return staffUser;
+    return {
+      ...staffUser,
+      verificationStatus: verificationRecord.status,
+      verificationRejectionReason:
+        verificationRecord.rejectionReason ?? staffUser.verificationRejectionReason,
+      profilePhotoUrl: verificationRecord.profilePhotoUrl ?? staffUser.profilePhotoUrl,
+      liveCaptureUrl: verificationRecord.liveCaptureUrl ?? staffUser.liveCaptureUrl,
+      verificationSubmittedAt:
+        verificationRecord.submittedAt ?? staffUser.verificationSubmittedAt,
+      verificationReviewedAt: verificationRecord.reviewedAt ?? staffUser.verificationReviewedAt,
+      verificationReviewedBy: verificationRecord.reviewedBy ?? staffUser.verificationReviewedBy,
+    };
+  }, [staffUser, verificationRecord]);
+
+  const sosAccess = useMemo(
+    () => canStaffAccessSosQueue(effectiveStaffUser),
+    [effectiveStaffUser]
+  );
+  const isVerifiedForSos = sosAccess.allowed;
+  const unreadAdminChatCount = buildUnreadStaffChatCount(adminChatThread);
+  const verifStatusLabel = getVerificationStatusLabel(sosAccess.status);
 
   // SOS Messenger Queue state
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
@@ -220,7 +267,31 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
   const [evalBatchState, setEvalBatchState] = useState<SosEvaluationBatchState | null>(null);
 
+  // Live Firestore subscriptions for Verification Gate & Direct Admin Chat unread count
   useEffect(() => {
+    if (!staffUser?.id) return;
+    const unsubVerif = apiSubscribeStaffVerification(staffUser.id, (rec) => {
+      setVerificationRecord(rec);
+      setVerificationLoaded(true);
+    });
+    const unsubChatThread = apiSubscribeAdminStaffChatThread(staffUser.id, (thread) => {
+      setAdminChatThread(thread);
+    });
+    return () => {
+      unsubVerif();
+      unsubChatThread();
+    };
+  }, [staffUser?.id]);
+
+  // Only load/sync SOS Queue once staff is explicitly verified by Admin
+  useEffect(() => {
+    loadWithdrawals(false);
+    if (!isVerifiedForSos) {
+      setTickets([]);
+      setSelectedTicketId(null);
+      return;
+    }
+
     let cancelled = false;
     apiSyncSosEvaluationQueue()
       .then((res) => {
@@ -231,15 +302,15 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       .catch(() => {
         if (!cancelled) loadTickets(false);
       });
-    loadWithdrawals(false);
 
     return () => {
       cancelled = true;
     };
-  }, [loadTickets, loadWithdrawals]);
+  }, [isVerifiedForSos, loadTickets, loadWithdrawals]);
 
   // Smart next-slot release timer for 7-day staggered evaluation queue (12:00 PM - 11:00 PM PKT)
   useEffect(() => {
+    if (!isVerifiedForSos) return;
     const delayMs = getNextEvaluationCheckDelayMs(evalBatchState, Date.now());
     if (delayMs === null) return;
     let cancelled = false;
@@ -260,7 +331,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       cancelled = true;
       window.clearTimeout(timerId);
     };
-  }, [evalBatchState, loadTickets]);
+  }, [isVerifiedForSos, evalBatchState, loadTickets]);
 
   useEffect(() => {
     const timersMap = followUpTimersRef.current;
@@ -616,9 +687,26 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                 <h2 className="text-xl sm:text-2xl font-black text-[#d4af37] font-serif">
                   {isUr ? 'اسٹاف پینل (Staff Portal)' : 'Staff Portal'}
                 </h2>
-                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-0.5 text-[10px] font-black uppercase text-emerald-300">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  {isUr ? 'فعال اسٹاف' : 'Active Staff'}
+                <span
+                  data-testid="staff-verification-status-badge"
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-black uppercase ${
+                    isVerifiedForSos
+                      ? 'border-emerald-500/40 bg-emerald-950/60 text-emerald-300'
+                      : sosAccess.status === 'rejected'
+                      ? 'border-rose-500/45 bg-rose-950/65 text-rose-200'
+                      : 'border-amber-400/45 bg-amber-950/65 text-amber-200'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      isVerifiedForSos
+                        ? 'bg-emerald-400'
+                        : sosAccess.status === 'rejected'
+                        ? 'bg-rose-400'
+                        : 'bg-amber-400'
+                    }`}
+                  />
+                  {isUr ? verifStatusLabel.ur : verifStatusLabel.en}
                 </span>
               </div>
               <p className="text-xs text-[#f4efe6]/80 mt-0.5 font-semibold">
@@ -836,9 +924,10 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       </div>
 
       {/* Staff Portal Section Navigation */}
-      <div className="grid grid-cols-2 gap-2.5 rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-1.5">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-1.5">
         <button
           type="button"
+          data-testid="staff-tab-sos"
           onClick={() => setActiveTab('sos')}
           className={`flex items-center justify-center gap-2 rounded-xl py-3 px-4 text-xs sm:text-sm font-black transition-all cursor-pointer ${
             activeTab === 'sos'
@@ -846,9 +935,13 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
               : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
           }`}
         >
-          <MessageSquare className="h-4 w-4" />
+          {isVerifiedForSos ? (
+            <MessageSquare className="h-4 w-4" />
+          ) : (
+            <Lock className="h-4 w-4" />
+          )}
           <span>{isUr ? 'SOS میسنجر قطار' : 'SOS Messenger Queue'}</span>
-          {unassignedCount > 0 && (
+          {isVerifiedForSos && unassignedCount > 0 && (
             <span className="inline-flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-rose-500 text-[10px] font-black text-white">
               {unassignedCount}
             </span>
@@ -857,6 +950,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
         <button
           type="button"
+          data-testid="staff-tab-invite"
           onClick={() => setActiveTab('invite')}
           className={`flex items-center justify-center gap-2 rounded-xl py-3 px-4 text-xs sm:text-sm font-black transition-all cursor-pointer ${
             activeTab === 'invite'
@@ -866,6 +960,25 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
         >
           <Gift className="h-4 w-4" />
           <span>{isUr ? `انوائٹ کریں اور کمائیں (${staffRatePct}%)` : `Invite & Earn (${staffRatePct}%)`}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="staff-tab-contact-admin"
+          onClick={() => setActiveTab('contact_admin')}
+          className={`flex items-center justify-center gap-2 rounded-xl py-3 px-4 text-xs sm:text-sm font-black transition-all cursor-pointer ${
+            activeTab === 'contact_admin'
+              ? 'bg-gradient-to-r from-[#d4af37] to-[#f3df88] text-[#051a10] shadow-md'
+              : 'text-[#f4efe6]/75 hover:text-[#f4efe6]'
+          }`}
+        >
+          <ShieldCheck className="h-4 w-4" />
+          <span>{isUr ? 'ایڈمن سے رابطہ' : 'Contact Admin'}</span>
+          {unreadAdminChatCount > 0 && (
+            <span className="inline-flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-rose-500 text-[10px] font-black text-white animate-pulse">
+              {unreadAdminChatCount}
+            </span>
+          )}
         </button>
       </div>
 
@@ -887,8 +1000,30 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
         </div>
       )}
 
-      {/* TAB 1: MESSENGER SOS QUEUE WITH SEEN, FIRST-REPLY LOCK & RS. 25 SOLVED BONUS */}
-      {activeTab === 'sos' && (
+      {/* TAB 1: MANDATORY FACE VERIFICATION GATE OR VERIFIED MESSENGER SOS QUEUE */}
+      {activeTab === 'sos' && !isVerifiedForSos && (
+        verificationLoaded || walletSyncStatus !== 'syncing' ? (
+          <StaffFaceVerificationGate
+            staffUser={effectiveStaffUser}
+            verificationRecord={verificationRecord}
+            lang={lang}
+            onSubmitted={(updatedUser, record) => {
+              setVerificationRecord(record);
+              onUserUpdated?.(updatedUser);
+            }}
+            onOpenContactAdmin={() => setActiveTab('contact_admin')}
+          />
+        ) : (
+          <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/80 p-10 text-center space-y-2">
+            <Loader2 className="h-6 w-6 animate-spin text-[#d4af37] mx-auto" />
+            <p className="text-xs font-bold text-[#f3df88]">
+              {isUr ? 'اسٹاف تصدیق اسٹیٹس لوڈ ہو رہا ہے...' : 'Checking verification status...'}
+            </p>
+          </div>
+        )
+      )}
+
+      {activeTab === 'sos' && isVerifiedForSos && (
         <div className="space-y-4">
           {/* Filter Bar + Refresh */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -1488,6 +1623,21 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* TAB 3: STAFF-TO-ADMIN DIRECT MESSAGING ("CONTACT ADMIN" WITH PHOTOS) */}
+      {activeTab === 'contact_admin' && (
+        <StaffAdminChatPanel
+          threadStaffId={staffUser.id}
+          staffName={staffUser.fullName || staffUser.email}
+          staffEmail={staffUser.email}
+          staffPhone={staffUser.phone || ''}
+          staffProfilePhotoUrl={effectiveStaffUser.profilePhotoUrl}
+          viewerRole="staff"
+          senderId={staffUser.id}
+          senderName={staffUser.fullName || staffUser.email}
+          lang={lang}
+        />
       )}
 
       {/* STAFF WITHDRAW MODAL (Combined Invite Commission Wallet + SOS Bonus Wallet) */}

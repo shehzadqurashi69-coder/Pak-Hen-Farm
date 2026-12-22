@@ -31,6 +31,9 @@ import {
   AgencyCommissionRecord,
   AgencyPaymentMethod,
   SosEvaluationBatchState,
+  StaffVerificationRecord,
+  AdminStaffChatThread,
+  AdminStaffChatMessage,
 } from '../types/farm';
 import {
   cloudSignIn,
@@ -129,6 +132,17 @@ import {
   cloudSyncSosEvaluationQueue,
   cloudResetSosEvaluationBatch,
   cloudTriggerEvalUserFollowUp,
+  cloudGetStaffVerification,
+  cloudGetAllStaffVerifications,
+  subscribeToStaffVerification,
+  subscribeToAllStaffVerifications,
+  cloudSubmitStaffVerification,
+  cloudReviewStaffVerification,
+  cloudSendAdminStaffChatMessage,
+  subscribeToAdminStaffChats,
+  subscribeToAdminStaffChatThread,
+  subscribeToAdminStaffChatMessages,
+  cloudMarkAdminStaffChatRead,
 } from './firebase';
 import { validateMediaUploadFile } from '../utils/farmRules';
 import {
@@ -191,6 +205,7 @@ export const CACHE_KEYS = {
   userAgencyRequests: (userId: string) => `agencyRequests:user:${userId}`,
   adminAgencyRequests: 'agencyRequests:admin',
   userAgencyCommissions: (userId: string) => `agencyCommissions:user:${userId}`,
+  staffVerifications: 'staff:verifications',
 } as const;
 
 // ---------------- AUTH ----------------
@@ -1507,6 +1522,125 @@ export async function apiTriggerEvalUserFollowUp(
   }
   return updated;
 }
+
+// ---------------- MANDATORY STAFF FACE VERIFICATION & DIRECT ADMIN CHAT ----------------
+
+export async function apiGetStaffVerification(
+  staffId: string
+): Promise<StaffVerificationRecord | null> {
+  return await cloudGetStaffVerification(staffId);
+}
+
+export async function apiGetAllStaffVerifications(
+  limitCount: number = 150,
+  forceRefresh: boolean = false
+): Promise<StaffVerificationRecord[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.staffVerifications,
+    () => cloudGetAllStaffVerifications(limitCount),
+    { ttlMs: 15 * 1000, forceRefresh, persist: false }
+  );
+}
+
+export function apiSubscribeStaffVerification(
+  staffId: string,
+  callback: (record: StaffVerificationRecord | null) => void
+) {
+  return subscribeToStaffVerification(staffId, callback);
+}
+
+export function apiSubscribeAllStaffVerifications(
+  callback: (records: StaffVerificationRecord[]) => void,
+  limitCount: number = 150
+) {
+  return subscribeToAllStaffVerifications(callback, limitCount);
+}
+
+export async function apiSubmitStaffVerification(
+  staffUser: UserAccount,
+  payload: {
+    profilePhotoUrl: string;
+    liveCaptureUrl: string;
+    profilePhotoHash?: string;
+    liveCaptureHash?: string;
+    profilePhotoSizeBytes?: number;
+    liveCaptureSizeBytes?: number;
+  }
+): Promise<{
+  record: StaffVerificationRecord;
+  updatedUser: UserAccount;
+}> {
+  const res = await cloudSubmitStaffVerification(staffUser, payload);
+  invalidateCacheKey(CACHE_KEYS.user(staffUser.id));
+  invalidateCacheKey(CACHE_KEYS.adminStaff);
+  invalidateCacheKey(CACHE_KEYS.staffVerifications);
+  return res;
+}
+
+export async function apiReviewStaffVerification(
+  adminUser: UserAccount,
+  staffId: string,
+  decision: 'verified' | 'rejected',
+  rejectionReason?: string
+): Promise<{
+  record: StaffVerificationRecord;
+  updatedStaffUser: UserAccount;
+}> {
+  const res = await cloudReviewStaffVerification(adminUser, staffId, decision, rejectionReason);
+  invalidateCacheKey(CACHE_KEYS.user(staffId));
+  invalidateCacheKey(CACHE_KEYS.adminStaff);
+  invalidateCacheKey(CACHE_KEYS.staffVerifications);
+  return res;
+}
+
+export async function apiSendAdminStaffChatMessage(input: {
+  threadStaffId: string;
+  staffName: string;
+  staffEmail: string;
+  staffPhone: string;
+  staffProfilePhotoUrl?: string;
+  senderRole: 'staff' | 'admin';
+  senderId: string;
+  senderName: string;
+  text?: string;
+  imageUrl?: string;
+  imageSizeBytes?: number;
+}): Promise<{
+  message: AdminStaffChatMessage;
+  thread: AdminStaffChatThread;
+}> {
+  return await cloudSendAdminStaffChatMessage(input);
+}
+
+export function apiSubscribeAdminStaffChats(
+  callback: (threads: AdminStaffChatThread[]) => void,
+  limitCount: number = 100
+) {
+  return subscribeToAdminStaffChats(callback, limitCount);
+}
+
+export function apiSubscribeAdminStaffChatThread(
+  staffId: string,
+  callback: (thread: AdminStaffChatThread | null) => void
+) {
+  return subscribeToAdminStaffChatThread(staffId, callback);
+}
+
+export function apiSubscribeAdminStaffChatMessages(
+  staffId: string,
+  callback: (messages: AdminStaffChatMessage[]) => void,
+  limitCount: number = 150
+) {
+  return subscribeToAdminStaffChatMessages(staffId, callback, limitCount);
+}
+
+export async function apiMarkAdminStaffChatRead(
+  staffId: string,
+  readerRole: 'admin' | 'staff'
+): Promise<void> {
+  await cloudMarkAdminStaffChatRead(staffId, readerRole);
+}
+
 
 
 

@@ -65,5 +65,14 @@ service cloud.firestore {
     match /agencyCommissions/{recordId} {
       allow read, write: if true;
     }
+    match /staffVerifications/{staffId} {
+      allow read, write: if true;
+    }
+    match /adminStaffChats/{staffId} {
+      allow read, write: if true;
+      match /messages/{messageId} {
+        allow read, write: if true;
+      }
+    }
   }
 }

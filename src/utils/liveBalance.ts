@@ -65,6 +65,13 @@ export const FORBIDDEN_SESSION_FINANCIAL_FIELDS = [
   'agencyCycleQualifyingPurchasesCount',
   'agencyExpiredAt',
   'agencyPendingRequestId',
+  'verificationStatus',
+  'verificationRejectionReason',
+  'profilePhotoUrl',
+  'liveCaptureUrl',
+  'verificationSubmittedAt',
+  'verificationReviewedAt',
+  'verificationReviewedBy',
   'password',
 ] as const;
 

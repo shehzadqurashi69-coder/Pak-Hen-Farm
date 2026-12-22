@@ -18,6 +18,8 @@ import {
   AdminNotification,
   AgencyRequest,
   SosEvaluationBatchState,
+  StaffVerificationRecord,
+  AdminStaffChatThread,
 } from '../types/farm';
 import {
   apiGetAdminOrders,
@@ -70,6 +72,9 @@ import {
   apiGetAdminAgencyRequests,
   apiAdminUnlockOrReassignTicket,
   apiSyncSosEvaluationQueue,
+  apiSubscribeAllStaffVerifications,
+  apiSubscribeAdminStaffChats,
+  apiGetAllStaffVerifications,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
@@ -79,6 +84,13 @@ import { AdminTransparencyLedger } from './AdminTransparencyLedger';
 import { AdminCapitalExitNoticesPanel } from './AdminCapitalExitNoticesPanel';
 import { AdminManageStaffPanel } from './AdminManageStaffPanel';
 import { AdminAgencyRequestsPanel } from './AdminAgencyRequestsPanel';
+import { AdminStaffVerificationPanel } from './AdminStaffVerificationPanel';
+import { AdminStaffInboxPanel } from './AdminStaffInboxPanel';
+import {
+  buildUnreadAdminChatCount,
+  mergeStaffVerificationEntries,
+  summarizeVerificationCounts,
+} from '../utils/staffVerificationRules';
 import {
   mergeAndHydrateAdminNotifications,
   summarizeCapitalExitNotices,
@@ -180,6 +192,8 @@ type AdminTabId =
   | 'daily_farm_entry'
   | 'transparency_ledger'
   | 'manage_staff'
+  | 'staff_verification'
+  | 'staff_inbox'
   | 'agency_requests'
   | 'users'
   | 'stats';
@@ -200,6 +214,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   });
   const [usersList, setUsersList] = useState<UserAccount[]>([]);
   const [staffMembers, setStaffMembers] = useState<UserAccount[]>([]);
+  const [staffVerifications, setStaffVerifications] = useState<StaffVerificationRecord[]>([]);
+  const [staffChatThreads, setStaffChatThreads] = useState<AdminStaffChatThread[]>([]);
   const [agencyRequests, setAgencyRequests] = useState<AgencyRequest[]>([]);
   const [loading, setLoading] = useState(false);
   const [isRefreshingTab, setIsRefreshingTab] = useState(false);
@@ -501,6 +517,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             setTickets(liveTickets);
             break;
           }
+          case 'staff_verification': {
+            const [liveStaff, liveVerifs] = await Promise.all([
+              apiGetStaffMembers(100, forceRefresh),
+              apiGetAllStaffVerifications(150, forceRefresh),
+            ]);
+            setStaffMembers(liveStaff);
+            setStaffVerifications(liveVerifs);
+            break;
+          }
+          case 'staff_inbox': {
+            const liveStaff = await apiGetStaffMembers(100, forceRefresh);
+            setStaffMembers(liveStaff);
+            break;
+          }
           case 'agency_requests': {
             const liveAgencyReqs = await apiGetAdminAgencyRequests(120, forceRefresh);
             setAgencyRequests(liveAgencyReqs);
@@ -605,11 +635,30 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       setCapitalExits(liveExits);
     }, 120);
 
+    const unsubVerifs = apiSubscribeAllStaffVerifications((liveVerifs) => {
+      setStaffVerifications(liveVerifs);
+    }, 150);
+
+    const unsubStaffChats = apiSubscribeAdminStaffChats((liveThreads) => {
+      setStaffChatThreads(liveThreads);
+    }, 100);
+
     return () => {
       unsubAlerts();
       unsubExits();
+      unsubVerifs();
+      unsubStaffChats();
     };
   }, [adminUser?.id, adminUser?.role]);
+
+  const pendingVerificationCount = React.useMemo(() => {
+    const merged = mergeStaffVerificationEntries(staffMembers, staffVerifications);
+    return summarizeVerificationCounts(merged).pendingVerification;
+  }, [staffMembers, staffVerifications]);
+  const unreadStaffChatCount = React.useMemo(
+    () => buildUnreadAdminChatCount(staffChatThreads),
+    [staffChatThreads]
+  );
 
   // Financial calculations
   const totalApprovedDeposits = orders
@@ -2067,8 +2116,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </div>
       </div>
 
-      {/* Admin Tabs (Balanced 2-Row Dedicated Control Tabs) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-7 gap-2 rounded-2xl bg-[#0a2618] p-1.5 border border-[#d4af37]/30">
+      {/* Admin Tabs (Balanced 3-Row Dedicated Control Tabs) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 rounded-2xl bg-[#0a2618] p-1.5 border border-[#d4af37]/30">
         <button
           onClick={() => setActiveTab('orders')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
@@ -2281,6 +2330,46 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
+          data-testid="admin-tab-staff-verification"
+          onClick={() => setActiveTab('staff_verification')}
+          className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'staff_verification'
+              ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+              : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
+          }`}
+        >
+          <span className="flex items-center justify-center gap-1">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span>{isUr ? 'اسٹاف تصدیق' : 'Staff Verification'}</span>
+            {pendingVerificationCount > 0 && (
+              <span className="inline-flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-amber-400 text-[10px] font-black text-[#051a10] animate-pulse">
+                {pendingVerificationCount}
+              </span>
+            )}
+          </span>
+        </button>
+
+        <button
+          data-testid="admin-tab-staff-inbox"
+          onClick={() => setActiveTab('staff_inbox')}
+          className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'staff_inbox'
+              ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
+              : 'text-[#f4efe6]/70 hover:text-[#f4efe6]'
+          }`}
+        >
+          <span className="flex items-center justify-center gap-1">
+            <MessageSquare className="h-3.5 w-3.5" />
+            <span>{isUr ? 'اسٹاف ان باکس' : 'Staff Inbox'}</span>
+            {unreadStaffChatCount > 0 && (
+              <span className="inline-flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-rose-500 text-[10px] font-black text-white animate-pulse">
+                {unreadStaffChatCount}
+              </span>
+            )}
+          </span>
+        </button>
+
+        <button
           data-testid="admin-tab-agency-requests"
           onClick={() => setActiveTab('agency_requests')}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
@@ -2344,6 +2433,41 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           }}
           onEvalBatchUpdated={(nextBatch) => setEvalBatchState(nextBatch)}
           onTicketsChanged={() => loadTabData('manage_staff', true)}
+        />
+      )}
+
+      {/* TAB: STAFF VERIFICATION (PROFILE PHOTO VS LIVE SELFIE REVIEW) */}
+      {activeTab === 'staff_verification' && (
+        <AdminStaffVerificationPanel
+          adminUser={adminUser}
+          staffMembers={staffMembers}
+          verificationRecords={staffVerifications}
+          lang={lang}
+          isRefreshing={isRefreshingTab}
+          onRefresh={() => loadTabData('staff_verification', true)}
+          onReviewed={(record, updatedStaff) => {
+            setStaffVerifications((prev) => {
+              const exists = prev.some((r) => r.staffId === record.staffId);
+              return exists
+                ? prev.map((r) => (r.staffId === record.staffId ? record : r))
+                : [record, ...prev];
+            });
+            setStaffMembers((prev) =>
+              prev.map((s) => (s.id === updatedStaff.id ? updatedStaff : s))
+            );
+          }}
+        />
+      )}
+
+      {/* TAB: STAFF INBOX / CONTACT ADMIN (REAL-TIME DIRECT MESSAGING WITH PHOTOS) */}
+      {activeTab === 'staff_inbox' && (
+        <AdminStaffInboxPanel
+          adminUser={adminUser}
+          staffMembers={staffMembers}
+          threads={staffChatThreads}
+          lang={lang}
+          isRefreshing={isRefreshingTab}
+          onRefresh={() => loadTabData('staff_inbox', true)}
         />
       )}
 

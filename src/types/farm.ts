@@ -132,6 +132,14 @@ export interface UserAccount {
   staffRegisteredBy?: string;
   staffRegisteredAt?: string;
   staffNormalizedPhone?: string; // Canonical digits-only phone key for Gmail/Phone Staff login
+  // Mandatory Staff Face Verification Gate (strictly additive)
+  verificationStatus?: StaffVerificationStatus; // 'pending_profile' | 'pending_verification' | 'verified' | 'rejected'
+  verificationRejectionReason?: string;
+  profilePhotoUrl?: string;
+  liveCaptureUrl?: string;
+  verificationSubmittedAt?: string;
+  verificationReviewedAt?: string;
+  verificationReviewedBy?: string;
   // Agency System Additive Fields (never alters existing investor walletBalance/activeHens/packages)
   agencyStatus?: 'none' | 'pending' | 'active' | 'expired';
   agencyWalletBalance?: number; // Separate 30% Agency Commission Wallet (PKR) — NEVER mixed with Main Wallet
@@ -716,6 +724,60 @@ export interface AgencyCommissionRecord {
   commissionAmountPkr: number;
   qualifiesForWeeklyMaintenance: boolean;
   createdAt: string;
+}
+
+export type StaffVerificationStatus =
+  | 'pending_profile'
+  | 'pending_verification'
+  | 'verified'
+  | 'rejected';
+
+export interface StaffVerificationRecord {
+  staffId: string;
+  staffName: string;
+  staffEmail: string;
+  staffPhone: string;
+  status: StaffVerificationStatus;
+  profilePhotoUrl?: string;
+  liveCaptureUrl?: string;
+  profilePhotoHash?: string; // 16-char hex 8x8 perceptual aHash for non-blocking duplicate warning
+  liveCaptureHash?: string; // 16-char hex 8x8 perceptual aHash for non-blocking duplicate warning
+  profilePhotoSizeBytes?: number;
+  liveCaptureSizeBytes?: number;
+  submittedAt?: string;
+  reviewedAt?: string;
+  reviewedBy?: string;
+  rejectionReason?: string;
+  updatedAt: string;
+}
+
+export interface AdminStaffChatThread {
+  staffId: string;
+  staffName: string;
+  staffEmail: string;
+  staffPhone: string;
+  staffProfilePhotoUrl?: string;
+  lastMessageText: string;
+  lastMessageHasImage?: boolean;
+  lastMessageSenderRole: 'staff' | 'admin';
+  lastMessageAt: string;
+  unreadByAdminCount: number;
+  unreadByStaffCount: number;
+  updatedAt: string;
+}
+
+export interface AdminStaffChatMessage {
+  id: string;
+  threadStaffId: string;
+  senderRole: 'staff' | 'admin';
+  senderId: string;
+  senderName: string;
+  text: string;
+  imageUrl?: string;
+  imageSizeBytes?: number;
+  createdAt: string;
+  readByAdminAt?: string;
+  readByStaffAt?: string;
 }
 
 
