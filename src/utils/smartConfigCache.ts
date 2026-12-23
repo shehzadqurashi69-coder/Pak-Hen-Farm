@@ -21,6 +21,7 @@ import {
   PaymentSettings,
   SupportTicket,
 } from '../types/farm';
+import { sanitizeTicketForPrivacy } from './vipSupportRules';
 import {
   DEFAULT_BANNERS,
   DEFAULT_FARM_PROFILE,
@@ -449,8 +450,10 @@ export function writeCachedHelpTickets(
 ): void {
   if (!userId || !storage) return;
   try {
-    // Keep only most recent 30 tickets in localStorage
-    const trimmed = Array.isArray(tickets) ? tickets.slice(0, 30) : [];
+    // Keep only most recent 30 tickets in localStorage and strip staff PII
+    const trimmed = Array.isArray(tickets)
+      ? tickets.slice(0, 30).map((t) => sanitizeTicketForPrivacy(t))
+      : [];
     storage.setItem(`${HELP_TICKETS_STORAGE_PREFIX}${userId}`, JSON.stringify(trimmed));
   } catch {
     // ignore storage quota errors

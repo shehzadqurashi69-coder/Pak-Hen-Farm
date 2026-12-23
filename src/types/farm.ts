@@ -323,6 +323,19 @@ export interface SupportTicket {
   evalFollowUpSentAt?: string;
 }
 
+/**
+ * Narrow public support officer card shown inside SOS Chat ONLY when the ticket
+ * creator has strictly more than 500 active hens and a staff member has replied.
+ * NEVER includes `liveCaptureUrl` (admin-only verification selfie).
+ */
+export interface AssignedSupportOfficerPublicCard {
+  staffId: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  profilePhotoUrl?: string;
+}
+
 export interface SosEvalDayScheduleConfig {
   dayIndex: number; // 1..7
   date: string; // YYYY-MM-DD in PKT (UTC+5)

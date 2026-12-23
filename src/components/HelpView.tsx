@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { UserAccount, SupportTicket } from '../types/farm';
+import { UserAccount, SupportTicket, AssignedSupportOfficerPublicCard } from '../types/farm';
 import {
   ensureStaticBundlesInLocalStorage,
   readCachedHelpTickets,
@@ -7,7 +7,7 @@ import {
 } from '../utils/smartConfigCache';
 import {
   apiCreateTicket,
-  apiGetUserTickets,
+  apiGetUserTicketsWithVipContext,
   apiSendUserTicketMessage,
   getFriendlyErrorMessage,
 } from '../services/api';
@@ -15,6 +15,12 @@ import {
   normalizeTicketMessages,
   getUserMessageDeliveryStatus,
 } from '../utils/staffRules';
+import {
+  resolveUserHenCountForVip,
+  resolveTicketSupportDisplay,
+  getDisplaySenderLabelForUserTicket,
+  sanitizeTicketForPrivacy,
+} from '../utils/vipSupportRules';
 import { t } from '../utils/translations';
 import {
   MessageSquare,
@@ -29,6 +35,9 @@ import {
   Plus,
   Loader2,
   ShieldCheck,
+  Mail,
+  Phone,
+  Crown,
 } from 'lucide-react';
 
 interface HelpViewProps {
@@ -63,7 +72,15 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
   const [message, setMessage] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
-  const [tickets, setTickets] = useState<SupportTicket[]>(() => readCachedHelpTickets(user.id));
+  const [tickets, setTickets] = useState<SupportTicket[]>(() =>
+    readCachedHelpTickets(user.id).map((item) => sanitizeTicketForPrivacy(item))
+  );
+  const [liveUserHenCount, setLiveUserHenCount] = useState<number>(() =>
+    resolveUserHenCountForVip(user)
+  );
+  const [officerCardsByStaffId, setOfficerCardsByStaffId] = useState<
+    Record<string, AssignedSupportOfficerPublicCard>
+  >({});
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(
     () => readCachedHelpTickets(user.id)[0]?.id || null
   );
@@ -77,12 +94,14 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
     async (forceRefresh: boolean = false) => {
       setIsRefreshing(true);
       try {
-        const list = await apiGetUserTickets(user.id, forceRefresh);
-        const sorted = [...list].sort(
+        const ctx = await apiGetUserTicketsWithVipContext(user.id, 50);
+        const sorted = [...ctx.tickets].sort(
           (a, b) =>
             new Date(b.lastActivityAt || b.createdAt || 0).getTime() -
             new Date(a.lastActivityAt || a.createdAt || 0).getTime()
         );
+        setLiveUserHenCount(ctx.userHenCount);
+        setOfficerCardsByStaffId(ctx.isVipSupport ? ctx.officerCardsByStaffId : {});
         setTickets(sorted);
         writeCachedHelpTickets(user.id, sorted);
         setSelectedTicketId((prev) => {
@@ -98,10 +117,12 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
     [user.id, lang]
   );
 
-  // Fetch live SOS threads on mount so user immediately sees "Seen" status & live staff replies
+  // Fetch live SOS threads + authoritative user hen count on mount
   useEffect(() => {
-    const cached = readCachedHelpTickets(user.id);
+    const cached = readCachedHelpTickets(user.id).map((item) => sanitizeTicketForPrivacy(item));
     setTickets(cached);
+    setLiveUserHenCount(resolveUserHenCountForVip(user));
+    setOfficerCardsByStaffId({});
     setSelectedTicketId(cached[0]?.id || null);
     loadTickets(true);
   }, [user.id, loadTickets]);
@@ -114,6 +135,16 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
   const selectedMessages = useMemo(
     () => (selectedTicket ? normalizeTicketMessages(selectedTicket) : []),
     [selectedTicket]
+  );
+
+  const selectedSupportDisplay = useMemo(
+    () =>
+      resolveTicketSupportDisplay({
+        ticket: selectedTicket,
+        userHenCount: liveUserHenCount,
+        officerByStaffId: officerCardsByStaffId,
+      }),
+    [selectedTicket, liveUserHenCount, officerCardsByStaffId]
   );
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -162,8 +193,11 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
     try {
       setIsSendingFollowUp(true);
       const updated = await apiSendUserTicketMessage(user, selectedTicket.id, followUpText.trim());
+      const safeUpdated = selectedSupportDisplay.isVipEligible
+        ? updated
+        : sanitizeTicketForPrivacy(updated);
       setTickets((prev) => {
-        const next = prev.map((item) => (item.id === updated.id ? updated : item));
+        const next = prev.map((item) => (item.id === safeUpdated.id ? safeUpdated : item));
         writeCachedHelpTickets(user.id, next);
         return next;
       });
@@ -538,41 +572,100 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
               {selectedTicket ? (
                 <>
                   {/* Chat Header */}
-                  <div className="border-b border-[#d4af37]/20 bg-[#0a2618]/80 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h4 className="text-sm font-black text-[#f3df88]">
-                        {selectedTicket.subject}
-                      </h4>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#f4efe6]/65 mt-0.5">
-                        <span className="font-mono">#{selectedTicket.id}</span>
-                        {selectedTicket.assignedStaffName && (
-                          <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
-                            <ShieldCheck className="h-3 w-3" />
-                            <span>
-                              {isUr
-                                ? `اسٹاف: ${selectedTicket.assignedStaffName}`
-                                : `Staff: ${selectedTicket.assignedStaffName}`}
+                  <div className="border-b border-[#d4af37]/20 bg-[#0a2618]/80 px-4 py-3 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-black text-[#f3df88]">
+                          {selectedTicket.subject}
+                        </h4>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#f4efe6]/65 mt-0.5">
+                          <span className="font-mono">#{selectedTicket.id}</span>
+                          {!selectedSupportDisplay.showVipCard && selectedTicket.assignedStaffId && (
+                            <span
+                              data-testid="sos-generic-support-label"
+                              className="inline-flex items-center gap-1 text-emerald-300 font-semibold"
+                            >
+                              <ShieldCheck className="h-3 w-3" />
+                              <span>
+                                {isUr
+                                  ? selectedSupportDisplay.genericLabelUr
+                                  : selectedSupportDisplay.genericLabelEn}
+                              </span>
                             </span>
-                          </span>
-                        )}
+                          )}
+                        </div>
                       </div>
+
+                      <span
+                        className={`rounded-full border px-2.5 py-1 text-[10px] font-black ${
+                          selectedTicket.status === 'resolved'
+                            ? 'border-emerald-500/45 bg-emerald-950/60 text-emerald-300'
+                            : 'border-amber-500/45 bg-amber-950/50 text-amber-300'
+                        }`}
+                      >
+                        {selectedTicket.status === 'resolved'
+                          ? isUr
+                            ? 'حل شدہ (Solved)'
+                            : 'Solved'
+                          : isUr
+                          ? 'اسٹاف سپورٹ فعال'
+                          : 'Active Support Chat'}
+                      </span>
                     </div>
 
-                    <span
-                      className={`rounded-full border px-2.5 py-1 text-[10px] font-black ${
-                        selectedTicket.status === 'resolved'
-                          ? 'border-emerald-500/45 bg-emerald-950/60 text-emerald-300'
-                          : 'border-amber-500/45 bg-amber-950/50 text-amber-300'
-                      }`}
-                    >
-                      {selectedTicket.status === 'resolved'
-                        ? isUr
-                          ? 'حل شدہ (Solved)'
-                          : 'Solved'
-                        : isUr
-                        ? 'اسٹاف سپورٹ فعال'
-                        : 'Active Support Chat'}
-                    </span>
+                    {/* Conditional VIP Assigned Support Officer Card (ONLY hens > 500 & after staff reply; NEVER liveCaptureUrl) */}
+                    {selectedSupportDisplay.showVipCard && selectedSupportDisplay.officer && (
+                      <div
+                        data-testid="vip-assigned-support-officer-card"
+                        className="rounded-2xl border border-[#d4af37]/50 bg-gradient-to-r from-[#0d3320] via-[#072114] to-[#051a10] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-md"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          {selectedSupportDisplay.officer.profilePhotoUrl ? (
+                            <img
+                              src={selectedSupportDisplay.officer.profilePhotoUrl}
+                              alt={selectedSupportDisplay.officer.fullName}
+                              className="h-12 w-12 rounded-xl object-cover border-2 border-[#d4af37]/65 shrink-0"
+                            />
+                          ) : (
+                            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#f3df88] to-[#d4af37] text-base font-black text-[#051a10]">
+                              {(selectedSupportDisplay.officer.fullName || 'S').charAt(0).toUpperCase()}
+                            </div>
+                          )}
+
+                          <div className="min-w-0 space-y-0.5">
+                            <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-wider text-[#f3df88]">
+                              <Crown className="h-3 w-3 text-[#d4af37]" />
+                              {isUr ? 'مقررہ سپورٹ آفیسر' : 'Assigned Support Officer'}
+                            </span>
+                            <p className="text-sm font-black text-white truncate">
+                              {selectedSupportDisplay.officer.fullName}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                          {selectedSupportDisplay.officer.email && (
+                            <a
+                              href={`mailto:${selectedSupportDisplay.officer.email}`}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/35 bg-[#051a10] px-2.5 py-1.5 text-[#f3df88] hover:border-[#d4af37] transition-colors max-w-full"
+                            >
+                              <Mail className="h-3.5 w-3.5 text-[#d4af37] shrink-0" />
+                              <span className="truncate">{selectedSupportDisplay.officer.email}</span>
+                            </a>
+                          )}
+                          {selectedSupportDisplay.officer.phone && (
+                            <a
+                              href={`tel:${selectedSupportDisplay.officer.phone}`}
+                              dir="ltr"
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-[#051a10] px-2.5 py-1.5 text-emerald-200 hover:border-emerald-400 transition-colors"
+                            >
+                              <Phone className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                              <span>{selectedSupportDisplay.officer.phone}</span>
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Chat Bubbles */}
@@ -582,6 +675,13 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
                       const delivery = isMine
                         ? getUserMessageDeliveryStatus(selectedTicket, msg)
                         : null;
+                      const senderLabel = getDisplaySenderLabelForUserTicket(
+                        msg,
+                        selectedTicket,
+                        liveUserHenCount,
+                        lang,
+                        officerCardsByStaffId
+                      );
 
                       return (
                         <div
@@ -597,11 +697,7 @@ export const HelpView: React.FC<HelpViewProps> = ({ user, lang }) => {
                           >
                             <div className="flex items-center justify-between gap-3 text-[10px] font-bold">
                               <span className={isMine ? 'text-[#f3df88]' : 'text-emerald-300'}>
-                                {isMine
-                                  ? isUr
-                                    ? 'آپ'
-                                    : 'You'
-                                  : msg.senderName || strings.staffReplyHeader}
+                                {senderLabel}
                               </span>
                               <span className="font-mono text-[#f4efe6]/45">
                                 {new Date(msg.createdAt).toLocaleTimeString(

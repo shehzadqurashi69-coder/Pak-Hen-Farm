@@ -34,6 +34,7 @@ import {
   StaffVerificationRecord,
   AdminStaffChatThread,
   AdminStaffChatMessage,
+  AssignedSupportOfficerPublicCard,
 } from '../types/farm';
 import {
   cloudSignIn,
@@ -143,6 +144,7 @@ import {
   subscribeToAdminStaffChatThread,
   subscribeToAdminStaffChatMessages,
   cloudMarkAdminStaffChatRead,
+  cloudGetUserTicketsWithVipContext,
 } from './firebase';
 import { validateMediaUploadFile } from '../utils/farmRules';
 import {
@@ -1640,6 +1642,20 @@ export async function apiMarkAdminStaffChatRead(
 ): Promise<void> {
   await cloudMarkAdminStaffChatRead(staffId, readerRole);
 }
+
+export async function apiGetUserTicketsWithVipContext(
+  userId: string,
+  limitCount: number = 50
+): Promise<{
+  tickets: SupportTicket[];
+  userHenCount: number;
+  isVipSupport: boolean;
+  officerCardsByStaffId: Record<string, AssignedSupportOfficerPublicCard>;
+}> {
+  // Always live (persist: false, no stale localStorage) so user hen count > 500 & officer photo stay accurate
+  return await cloudGetUserTicketsWithVipContext(userId, limitCount);
+}
+
 
 
 

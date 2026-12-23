@@ -61,6 +61,7 @@ import {
   StaffVerificationStatus,
   AdminStaffChatThread,
   AdminStaffChatMessage,
+  AssignedSupportOfficerPublicCard,
 } from '../types/farm';
 import {
   isStaffVerified,
@@ -69,6 +70,13 @@ import {
   validateDirectChatMessageInput,
   buildChatThreadPreview,
 } from '../utils/staffVerificationRules';
+import {
+  resolveUserHenCountForVip,
+  isVipSupportEligible,
+  hasStaffRepliedToTicket,
+  buildSafePublicOfficerCard,
+  sanitizeTicketForPrivacy,
+} from '../utils/vipSupportRules';
 import {
   AppConfigVersionDoc,
   DEFAULT_APP_CONFIG_VERSION,
@@ -5904,6 +5912,88 @@ export async function cloudMarkAdminStaffChatRead(
     console.warn('Could not mark admin-staff chat read:', err);
   }
 }
+
+/**
+ * Fetches a user's SOS tickets together with their LIVE Firestore hen count.
+ * - If userHenCount <= 500: strips all staff PII (name, email, phone, photo) before returning. Zero extra staff reads.
+ * - If userHenCount > 500: resolves the assigned staff's public support card ({ staffId, fullName, email, phone, profilePhotoUrl })
+ *   strictly EXCLUDING `liveCaptureUrl` (which remains Admin-only inside Staff Verification).
+ */
+export async function cloudGetUserTicketsWithVipContext(
+  userId: string,
+  limitCount: number = 50
+): Promise<{
+  tickets: SupportTicket[];
+  userHenCount: number;
+  isVipSupport: boolean;
+  officerCardsByStaffId: Record<string, AssignedSupportOfficerPublicCard>;
+}> {
+  const [userSnap, rawTickets] = await Promise.all([
+    getDoc(doc(db, 'users', userId)),
+    cloudGetUserTickets(userId, limitCount),
+  ]);
+
+  const liveUser = userSnap.exists() ? (userSnap.data() as UserAccount) : null;
+  const userHenCount = resolveUserHenCountForVip(liveUser);
+  const isVipSupport = isVipSupportEligible(userHenCount);
+
+  if (!isVipSupport) {
+    return {
+      tickets: rawTickets.map((t) => sanitizeTicketForPrivacy(t)),
+      userHenCount,
+      isVipSupport: false,
+      officerCardsByStaffId: {},
+    };
+  }
+
+  // Deduplicate unique assigned staff IDs for tickets that have received a staff reply
+  const staffFallbackById = new Map<string, SupportTicket>();
+  for (const t of rawTickets) {
+    const staffId = (t.assignedStaffId || '').trim();
+    if (staffId && hasStaffRepliedToTicket(t) && !staffFallbackById.has(staffId)) {
+      staffFallbackById.set(staffId, t);
+    }
+  }
+
+  const officerCardsByStaffId: Record<string, AssignedSupportOfficerPublicCard> = {};
+  await Promise.all(
+    Array.from(staffFallbackById.entries()).map(async ([staffId, fallbackTicket]) => {
+      try {
+        const staffSnap = await getDoc(doc(db, 'users', staffId));
+        if (staffSnap.exists()) {
+          const staffData = staffSnap.data() as UserAccount;
+          // Strict allowlist projection — NEVER reads/returns liveCaptureUrl, password, or wallets
+          const card = buildSafePublicOfficerCard(
+            staffId,
+            {
+              id: staffData.id,
+              fullName: staffData.fullName,
+              email: staffData.email,
+              phone: staffData.phone,
+              profilePhotoUrl: staffData.profilePhotoUrl,
+            },
+            fallbackTicket
+          );
+          if (card) officerCardsByStaffId[staffId] = card;
+        } else {
+          const fallbackCard = buildSafePublicOfficerCard(staffId, null, fallbackTicket);
+          if (fallbackCard) officerCardsByStaffId[staffId] = fallbackCard;
+        }
+      } catch {
+        const fallbackCard = buildSafePublicOfficerCard(staffId, null, fallbackTicket);
+        if (fallbackCard) officerCardsByStaffId[staffId] = fallbackCard;
+      }
+    })
+  );
+
+  return {
+    tickets: rawTickets,
+    userHenCount,
+    isVipSupport: true,
+    officerCardsByStaffId,
+  };
+}
+
 
 
 
