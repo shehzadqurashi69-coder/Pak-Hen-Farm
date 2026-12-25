@@ -313,7 +313,7 @@ test('5. Admin Leaderboard sorts highest solved count to lowest and per-day summ
   assert.equal(leaderboard[0].fullName, 'Faiza');
   assert.equal(leaderboard[0].rank, 1);
   assert.equal(leaderboard[0].totalSosSolvedCount, 15);
-  assert.equal(leaderboard[0].totalSosBonusEarnedPkr, 375);
+  assert.equal(leaderboard[0].totalSosBonusEarnedPkr, 750);
   assert.equal(leaderboard[0].evalBatchSolvedCount, 2);
   assert.equal(leaderboard[1].rank, 2);
   assert.equal(leaderboard[2].rank, 3);

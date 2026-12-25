@@ -137,8 +137,8 @@ test('4. Immediate Lock-on-Open blocks other staff from opening, replying, or ta
   assert.equal(accessBAfter.lockedByLabelEn, 'Locked by Ayesha Staff');
 });
 
-test('5. Rs. 25 SOS Bonus Wallet credit is strictly assigned-staff-only and strictly idempotent (never double-credited)', () => {
-  assert.equal(STAFF_SOS_SOLVED_BONUS_PKR, 25);
+test('5. Rs. 50 SOS Bonus Wallet credit is strictly assigned-staff-only and strictly idempotent (never double-credited)', () => {
+  assert.equal(STAFF_SOS_SOLVED_BONUS_PKR, 50);
 
   const lockedTicket: SupportTicket = {
     id: 'SOS-BONUS-1',
@@ -155,22 +155,22 @@ test('5. Rs. 25 SOS Bonus Wallet credit is strictly assigned-staff-only and stri
     sosBonusPaid: false,
   };
 
-  // Unassigned staff B cannot claim Rs. 25
+  // Unassigned staff B cannot claim Rs. 50
   const byOther = evaluateSosSolvedBonusEligibility(lockedTicket, 'STF-B');
   assert.equal(byOther.eligible, false);
   assert.equal(byOther.bonusPkr, 0);
 
-  // Assigned staff A IS eligible for exact Rs. 25 on first Solved action
+  // Assigned staff A IS eligible for exact Rs. 50 on first Solved action
   const byOwner = evaluateSosSolvedBonusEligibility(lockedTicket, 'STF-A');
   assert.equal(byOwner.eligible, true);
-  assert.equal(byOwner.bonusPkr, 25);
+  assert.equal(byOwner.bonusPkr, 50);
 
   // Duplicate attempt after already Solved / sosBonusPaid=true MUST be blocked!
   const alreadySolved: SupportTicket = {
     ...lockedTicket,
     status: 'resolved',
     sosBonusPaid: true,
-    sosBonusAmountPkr: 25,
+    sosBonusAmountPkr: 50,
     sosBonusCreditedToStaffId: 'STF-A',
   };
   const duplicateAttempt = evaluateSosSolvedBonusEligibility(alreadySolved, 'STF-A');

@@ -126,7 +126,7 @@ export interface UserAccount {
   // Staff System Additive Fields (never alters existing investor balances or packages)
   staffActive?: boolean; // true = active staff can log in; false = deactivated by Admin
   staffInviteWalletBalance?: number; // Separate Wallet 1: 30% Invite Commission Wallet (PKR)
-  staffSosWalletBalance?: number; // Separate Wallet 2: Rs. 25 per Solved SOS Bonus Wallet (PKR)
+  staffSosWalletBalance?: number; // Separate Wallet 2: Rs. 50 per Solved SOS Bonus Wallet (PKR)
   staffCommissionRatePct?: number; // Default 30% of qualifying invited purchases
   staffSolvedTicketsCount?: number; // Total SOS tickets marked Solved by this staff member
   staffRegisteredBy?: string;
@@ -295,7 +295,7 @@ export interface SupportTicket {
   createdAt: string;
   staffReply?: string;
   repliedAt?: string;
-  // Messenger SOS Chat, Seen Status, First-Reply Lock & Rs. 25 Solved Bonus Fields (strictly additive)
+  // Messenger SOS Chat, Seen Status, First-Reply Lock & Rs. 50 Solved Bonus Fields (strictly additive)
   messages?: SupportTicketMessage[];
   seenByStaff?: boolean;
   seenByStaffAt?: string;

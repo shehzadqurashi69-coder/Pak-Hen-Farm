@@ -6,13 +6,13 @@
  * - 30% Staff Invite Commission calculation for the separate Invite Commission Wallet
  * - Messenger SOS chat thread synthesis (backward-compatible with legacy tickets) & Sent/Seen status
  * - First-reply Staff ticket lock (prevents other staff from replying/taking over)
- * - Strict idempotent Rs. 25 SOS Solved Bonus eligibility (credited ONLY once to SOS Bonus Wallet)
+ * - Strict idempotent Rs. 50 SOS Solved Bonus eligibility (credited ONLY once to SOS Bonus Wallet)
  */
 
 import { SupportTicket, SupportTicketMessage, UserAccount } from '../types/farm';
 
 export const STAFF_INVITE_COMMISSION_RATE_PCT = 30;
-export const STAFF_SOS_SOLVED_BONUS_PKR = 25;
+export const STAFF_SOS_SOLVED_BONUS_PKR = 50;
 
 /**
  * Normalizes Pakistani & international phone inputs (e.g. "+92 300-1234567", "0300 123 4567")
@@ -222,7 +222,7 @@ export interface StaffTicketAccessEvaluation {
  * - Unassigned open ticket: any active staff member can click "Open", which IMMEDIATELY locks
  *   the ticket to that staff member's ID/name and moves it under "My Locked".
  * - Locked ticket: ONLY the locking staff member can open the isolated chat, mark seen,
- *   send replies, and click "Mark as Solved" (+Rs. 25 once).
+ *   send replies, and click "Mark as Solved" (+Rs. 50 once).
  * - Other staff members see "Locked by [Staff Name]" and are STRICTLY blocked from opening,
  *   replying to, or taking over the ticket.
  * - Admin retains full oversight to unlock or reassign any non-resolved ticket if needed.
@@ -355,7 +355,7 @@ export function evaluateAdminTicketUnlockOrReassign(
 }
 
 /**
- * Evaluates strict single-credit eligibility for the Rs. 25 SOS Solved Bonus:
+ * Evaluates strict single-credit eligibility for the Rs. 50 SOS Solved Bonus:
  * - Credited ONLY to the assigned locking staff member
  * - Credited ONLY once (blocked forever once sosBonusPaid === true or status === 'resolved')
  */
@@ -392,8 +392,8 @@ export function evaluateSosSolvedBonusEligibility(
     return {
       eligible: false,
       bonusPkr: 0,
-      errorEn: 'This ticket is already Solved and the Rs. 25 SOS bonus has already been credited once.',
-      errorUr: 'یہ ٹکٹ پہلے ہی حل شدہ ہے اور 25 روپے SOS بونس ایک بار دیا جا چکا ہے۔',
+      errorEn: `This ticket is already Solved and the Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} SOS bonus has already been credited once.`,
+      errorUr: `یہ ٹکٹ پہلے ہی حل شدہ ہے اور ${STAFF_SOS_SOLVED_BONUS_PKR} روپے SOS بونس ایک بار دیا جا چکا ہے۔`,
     };
   }
 

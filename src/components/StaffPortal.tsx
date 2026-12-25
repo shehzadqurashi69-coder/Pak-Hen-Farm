@@ -427,8 +427,8 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       setFeedbackBanner({
         type: 'success',
         text: isUr
-          ? 'یہ SOS ٹکٹ فوراً آپ کے نام لاک کر کے "میری لاک چیٹس" میں منتقل کر دیا گیا ہے۔ اب آپ جواب دے سکتے ہیں اور حل ہونے پر "Mark as Solved (+Rs. 25)" دبا سکتے ہیں۔'
-          : 'SOS ticket locked to you and moved to "My Locked". You can now reply and click "Mark as Solved (+Rs. 25)" once resolved.',
+          ? `یہ SOS ٹکٹ فوراً آپ کے نام لاک کر کے "میری لاک چیٹس" میں منتقل کر دیا گیا ہے۔ اب آپ جواب دے سکتے ہیں اور حل ہونے پر "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" دبا سکتے ہیں۔`
+          : `SOS ticket locked to you and moved to "My Locked". You can now reply and click "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" once resolved.`,
       });
     } catch (err: any) {
       setFeedbackBanner({
@@ -814,7 +814,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
             </p>
           </div>
 
-          {/* Wallet 2: SOS Bonus Wallet (Rs. 25 per Solved SOS) */}
+          {/* Wallet 2: SOS Bonus Wallet (Rs. 50 per Solved SOS) */}
           <div
             data-testid="staff-sos-wallet-card"
             className="rounded-2xl border-2 border-emerald-500/45 bg-[#051a10]/85 p-5 shadow-lg space-y-2.5 relative overflow-hidden"
@@ -1099,7 +1099,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                     <span>{isUr ? 'قطار پر واپس جائیں' : 'Back to SOS Queue'}</span>
                   </button>
 
-                  {/* Mark as Solved (+Rs. 25) Button */}
+                  {/* Mark as Solved (+Rs. 50) Button */}
                   {selectedTicket.status === 'resolved' ? (
                     <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/45 bg-emerald-950/60 px-3 py-1.5 text-[11px] font-black text-emerald-300">
                       <CheckCircle2 className="h-3.5 w-3.5" />
@@ -1174,8 +1174,8 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                         ? `یہ SOS چیٹ ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'اسٹاف'} نے حل کر دی ہے۔`
                         : `Solved by ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'Staff'}.`
                       : isUr
-                      ? 'یہ نجی SOS چیٹ صرف آپ کے نام لاک ہے۔ مکمل حل پر "Mark as Solved (+Rs. 25)" دبائیں۔'
-                      : 'Isolated Chat Locked to You — other staff cannot open or reply. Tap "Mark as Solved (+Rs. 25)" once resolved.'}
+                      ? `یہ نجی SOS چیٹ صرف آپ کے نام لاک ہے۔ مکمل حل پر "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" دبائیں۔`
+                      : `Isolated Chat Locked to You — other staff cannot open or reply. Tap "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" once resolved.`}
                   </span>
                 </div>
               </div>

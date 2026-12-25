@@ -4327,7 +4327,7 @@ export async function cloudBumpAppConfigVersion(options?: {
 }
 
 // ======================================================================================
-// STAFF MANAGEMENT (ADMIN REGISTRATION, STATUS TOGGLE) & MESSENGER SOS (SEEN + LOCK + RS. 25 BONUS)
+// STAFF MANAGEMENT (ADMIN REGISTRATION, STATUS TOGGLE) & MESSENGER SOS (SEEN + LOCK + RS. 50 BONUS)
 // ======================================================================================
 
 export async function cloudRegisterStaffMember(
@@ -4816,7 +4816,7 @@ export async function cloudStaffReplyTicket(
 
 /**
  * Assigned staff marks their locked SOS inquiry as "Solved" inside a single atomic Firestore
- * transaction, crediting Rs. 25 to their separate SOS Bonus Wallet STRICTLY ONCE.
+ * transaction, crediting Rs. 50 to their separate SOS Bonus Wallet STRICTLY ONCE.
  */
 export async function cloudStaffMarkTicketSolved(
   staffUser: UserAccount,

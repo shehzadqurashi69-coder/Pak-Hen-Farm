@@ -14,6 +14,7 @@ import {
   buildStaffSosLeaderboard,
   summarizeEvalBatchProgress,
 } from '../utils/sosEvalQueue';
+import { STAFF_SOS_SOLVED_BONUS_PKR } from '../utils/staffRules';
 import {
   Trophy,
   RotateCcw,
@@ -203,8 +204,8 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
             </div>
             <p className="text-xs text-[#f4efe6]/70 mt-0.5">
               {isUr
-                ? '18 تا 24 دسمبر 2026 (روزانہ 32–50 منفرد SOS ٹکٹس، 12 PM–11 PM PKT قدرتی وقفوں کے ساتھ)، خودکار صارف جواب اور Rs. 25 فی حل بونس۔'
-                : 'Dec 18–24, 2026 staggered schedule (32–50 daily caps, natural randomized pacing 12 PM–11 PM PKT), one-time user follow-ups, and Rs. 25 solved bonus tracking.'}
+                ? `18 تا 24 دسمبر 2026 (روزانہ 32–50 منفرد SOS ٹکٹس، 12 PM–11 PM PKT قدرتی وقفوں کے ساتھ)، خودکار صارف جواب اور Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} فی حل بونس۔`
+                : `Dec 18–24, 2026 staggered schedule (32–50 daily caps, natural randomized pacing 12 PM–11 PM PKT), one-time user follow-ups, and Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} solved bonus tracking.`}
             </p>
           </div>
         </div>
