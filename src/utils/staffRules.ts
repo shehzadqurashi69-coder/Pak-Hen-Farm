@@ -233,10 +233,12 @@ export function evaluateStaffTicketAccess(
 ): StaffTicketAccessEvaluation {
   const isSolved = ticket.status === 'resolved';
   const assignedId = (ticket.assignedStaffId || '').trim();
+  const assignedKey = assignedId.toLowerCase();
+  const actorKey = (actor.id || '').trim().toLowerCase();
   const ownerName = (ticket.assignedStaffName || ticket.assignedStaffEmail || 'another staff member').trim();
-  const isUnassigned = !assignedId;
-  const isOwnedByMe = Boolean(assignedId && assignedId === actor.id);
-  const isLockedToOther = Boolean(assignedId && assignedId !== actor.id && actor.role === 'staff');
+  const isUnassigned = !assignedKey;
+  const isOwnedByMe = Boolean(assignedKey && actorKey && assignedKey === actorKey);
+  const isLockedToOther = Boolean(assignedKey && assignedKey !== actorKey && actor.role === 'staff');
 
   if (isLockedToOther) {
     return {
@@ -369,8 +371,10 @@ export function evaluateSosSolvedBonusEligibility(
   errorUr?: string;
 } {
   const assignedId = (ticket.assignedStaffId || '').trim();
+  const assignedKey = assignedId.toLowerCase();
+  const staffKey = (staffUserId || '').trim().toLowerCase();
 
-  if (!assignedId) {
+  if (!assignedKey) {
     return {
       eligible: false,
       bonusPkr: 0,
@@ -379,7 +383,7 @@ export function evaluateSosSolvedBonusEligibility(
     };
   }
 
-  if (assignedId !== staffUserId) {
+  if (assignedKey !== staffKey) {
     return {
       eligible: false,
       bonusPkr: 0,

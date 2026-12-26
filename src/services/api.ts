@@ -91,6 +91,7 @@ import {
   cloudGetAdminUsers,
   cloudGetUserTickets,
   cloudGetAdminTickets,
+  subscribeToTickets,
   cloudGetAdminMedicalPayments,
   INITIAL_PAYMENT_METHODS,
   cloudAdminUnlockPayoutAccount,
@@ -140,9 +141,11 @@ import {
   cloudSubmitStaffVerification,
   cloudReviewStaffVerification,
   cloudSendAdminStaffChatMessage,
+  cloudGetAdminStaffChats,
   subscribeToAdminStaffChats,
   subscribeToAdminStaffChatThread,
   subscribeToAdminStaffChatMessages,
+  subscribeToAdminStaffChatMessagesMulti,
   cloudMarkAdminStaffChatRead,
   cloudGetUserTicketsWithVipContext,
 } from './firebase';
@@ -850,6 +853,15 @@ export async function apiGetAdminTickets(
     () => cloudGetAdminTickets(limitCount),
     { ttlMs: 15 * 1000, forceRefresh, persist: false }
   );
+}
+
+export function apiSubscribeTickets(
+  role: 'admin' | 'staff' | 'user',
+  userId: string,
+  callback: (tickets: SupportTicket[]) => void,
+  onError?: (err: unknown) => void
+) {
+  return subscribeToTickets(role, userId, callback, onError);
 }
 
 export async function apiGetTickets(
@@ -1614,26 +1626,44 @@ export async function apiSendAdminStaffChatMessage(input: {
   return await cloudSendAdminStaffChatMessage(input);
 }
 
+export async function apiGetAdminStaffChats(
+  limitCount: number = 250
+): Promise<AdminStaffChatThread[]> {
+  return await cloudGetAdminStaffChats(limitCount);
+}
+
 export function apiSubscribeAdminStaffChats(
   callback: (threads: AdminStaffChatThread[]) => void,
-  limitCount: number = 100
+  limitCount: number = 250,
+  onError?: (err: unknown) => void
 ) {
-  return subscribeToAdminStaffChats(callback, limitCount);
+  return subscribeToAdminStaffChats(callback, limitCount, onError);
 }
 
 export function apiSubscribeAdminStaffChatThread(
   staffId: string,
-  callback: (thread: AdminStaffChatThread | null) => void
+  callback: (thread: AdminStaffChatThread | null) => void,
+  onError?: (err: unknown) => void
 ) {
-  return subscribeToAdminStaffChatThread(staffId, callback);
+  return subscribeToAdminStaffChatThread(staffId, callback, onError);
 }
 
 export function apiSubscribeAdminStaffChatMessages(
   staffId: string,
   callback: (messages: AdminStaffChatMessage[]) => void,
-  limitCount: number = 150
+  limitCount: number = 300,
+  onError?: (err: unknown) => void
 ) {
-  return subscribeToAdminStaffChatMessages(staffId, callback, limitCount);
+  return subscribeToAdminStaffChatMessages(staffId, callback, limitCount, onError);
+}
+
+export function apiSubscribeAdminStaffChatMessagesMulti(
+  threadDocIds: string[],
+  callback: (messages: AdminStaffChatMessage[]) => void,
+  limitCount: number = 300,
+  onError?: (err: unknown) => void
+) {
+  return subscribeToAdminStaffChatMessagesMulti(threadDocIds, callback, limitCount, onError);
 }
 
 export async function apiMarkAdminStaffChatRead(

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   SosEvaluationBatchState,
   SupportTicket,
@@ -12,6 +12,7 @@ import {
 import {
   PKT_OFFSET_MS,
   buildStaffSosLeaderboard,
+  formatNextReleaseCountdown,
   summarizeEvalBatchProgress,
 } from '../utils/sosEvalQueue';
 import { STAFF_SOS_SOLVED_BONUS_PKR } from '../utils/staffRules';
@@ -70,6 +71,15 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
   const [isSyncingNow, setIsSyncingNow] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  // Purely local 1-second UI tick for live countdown display (zero Firestore reads/writes)
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const summary = useMemo(
     () =>
@@ -77,8 +87,9 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
         batchState,
         tickets,
         staffMembers,
+        nowMs,
       }),
-    [batchState, tickets, staffMembers]
+    [batchState, tickets, staffMembers, nowMs]
   );
 
   const leaderboard = useMemo(
@@ -89,6 +100,10 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
   const nextArrivalLabel = useMemo(
     () => formatPktClockTime(summary.nextScheduledAtMs),
     [summary.nextScheduledAtMs]
+  );
+  const liveCountdown = useMemo(
+    () => formatNextReleaseCountdown(summary.nextScheduledAtMs, nowMs),
+    [summary.nextScheduledAtMs, nowMs]
   );
 
   const handleSyncNow = async () => {
@@ -110,8 +125,8 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
             ? `شیڈول کے مطابق ${res.newlyReleasedCount} نیا SOS ٹکٹ اسٹاف قطار میں جاری ہو گیا۔`
             : `Released ${res.newlyReleasedCount} due SOS ticket into the Staff Queue.`
           : isUr
-          ? '7-روزہ SOS شیڈول فعال ہے اور تمام اوقات PKT (12 PM–11 PM) کے مطابق اپ ٹو ڈیٹ ہیں۔'
-          : '7-day staggered SOS schedule is active and synchronized (12:00 PM–11:00 PM PKT).'
+          ? `7 روزہ رولنگ SOS شیڈول (${summary.batchRunKey}) فعال اور اپ ٹو ڈیٹ ہے۔`
+          : `7-day rolling SOS Auto-Queue (${summary.batchRunKey}) is active and synchronized (430 total).`
       );
     } catch (err: any) {
       setActionError(getFriendlyErrorMessage(err, lang));
@@ -132,8 +147,8 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
       if (onTicketsChanged) onTicketsChanged();
       setActionSuccess(
         isUr
-          ? '7-روزہ SOS ایویلیوایشن بیچ ری سیٹ ہو گیا! تمام ایویلیوایشن ٹکٹس صاف ہو گئے ہیں (حقیقی اسٹاف اور صارفین کے والٹس مکمل محفوظ ہیں)۔'
-          : '7-day evaluation batch reset cleanly! Evaluation tickets were cleared while all real staff and user wallets remain intact.'
+          ? `بیچ ${summary.batchRunKey} ری سیٹ ہو گیا! تمام حل شدہ ٹکٹس اور حقیقی والٹس مکمل محفوظ ہیں۔`
+          : `Batch ${summary.batchRunKey} reset cleanly! Unsolved batch tickets & stale caches were cleared while solved tickets and real wallets remain intact.`
       );
     } catch (err: any) {
       setActionError(getFriendlyErrorMessage(err, lang));
@@ -146,22 +161,22 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
     switch (summary.windowStatusKind) {
       case 'active_window':
         return isUr
-          ? 'لائیو ونڈو: 12 PM – 11 PM PKT'
-          : 'Active Window: 12 PM–11 PM PKT';
+          ? `فعال • ${liveCountdown || 'لائیو'}`
+          : `ACTIVE${liveCountdown ? ` • Next ${liveCountdown}` : ''}`;
       case 'upcoming_today':
         return isUr
-          ? 'آج دوپہر 12:00 PM PKT سے شروع'
-          : 'Opens Today 12:00 PM PKT';
+          ? `آج شروع ہوگا${liveCountdown ? ` • ${liveCountdown}` : ''}`
+          : `Opens Today${liveCountdown ? ` • ${liveCountdown}` : ''}`;
       case 'after_window':
         return isUr
-          ? 'آج کی ونڈو مکمل • کل 12 PM PKT'
-          : 'Window Closed • Next 12 PM PKT';
+          ? 'آج کی ونڈو مکمل (11:00 PM PKT)'
+          : 'Today Window Closed (11:00 PM PKT)';
       case 'completed':
-        return isUr ? '7-روزہ شیڈول مکمل' : '7-Day Schedule Complete';
+        return isUr ? '7 روزہ شیڈول مکمل' : '7-Day Schedule Complete';
       default:
         return isUr
-          ? 'شیڈول: 18–24 دسمبر (12 PM–11 PM PKT)'
-          : 'Window: Dec 18–24 (12 PM–11 PM PKT)';
+          ? 'شروع: 26 دسمبر (2:35 PM PKT)'
+          : 'Starts Dec 26 (14:35 PKT)';
     }
   })();
 
@@ -175,7 +190,7 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
       data-testid="admin-sos-eval-panel"
       className="rounded-3xl border border-[#d4af37]/40 bg-gradient-to-br from-[#0b2a1a] via-[#082014] to-[#051a10] p-5 sm:p-6 shadow-2xl space-y-5"
     >
-      {/* Header + Window Status + Controls */}
+      {/* Header + Live ACTIVE Badge + Controls */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#d4af37]/20 pb-4">
         <div className="flex items-start gap-3">
           <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#f3df88] to-[#d4af37] text-[#051a10] shadow-lg shadow-[#d4af37]/25">
@@ -185,27 +200,27 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-base sm:text-lg font-black text-[#f3df88] font-serif">
                 {isUr
-                  ? '7-روزہ SOS ایویلیوایشن کیو اور اسٹاف لیڈر بورڈ'
-                  : '7-Day Staggered SOS Queue & Staff Leaderboard'}
+                  ? '7 روزہ SOS آٹو کیو (26 دسمبر تا 1 جنوری) اور لیڈر بورڈ'
+                  : '7-Day Rolling SOS Auto-Queue (Dec 26–Jan 1) & Leaderboard'}
               </h3>
               <span
                 data-testid="eval-window-status-badge"
                 className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-black uppercase ${
                   summary.windowStatusKind === 'active_window'
-                    ? 'border-emerald-400/50 bg-emerald-950/60 text-emerald-300'
+                    ? 'border-emerald-400/60 bg-emerald-950/70 text-emerald-300'
                     : summary.windowStatusKind === 'upcoming_today'
                     ? 'border-[#d4af37]/50 bg-[#d4af37]/15 text-[#f3df88]'
                     : 'border-[#d4af37]/30 bg-[#051a10] text-[#f3df88]/80'
                 }`}
               >
-                <Clock className="h-3 w-3" />
-                <span>{windowBadgeText}</span>
+                <Clock className={`h-3 w-3 ${summary.windowStatusKind === 'active_window' ? 'animate-pulse' : ''}`} />
+                <span className="font-mono">{windowBadgeText}</span>
               </span>
             </div>
             <p className="text-xs text-[#f4efe6]/70 mt-0.5">
               {isUr
-                ? `18 تا 24 دسمبر 2026 (روزانہ 32–50 منفرد SOS ٹکٹس، 12 PM–11 PM PKT قدرتی وقفوں کے ساتھ)، خودکار صارف جواب اور Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} فی حل بونس۔`
-                : `Dec 18–24, 2026 staggered schedule (32–50 daily caps, natural randomized pacing 12 PM–11 PM PKT), one-time user follow-ups, and Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} solved bonus tracking.`}
+                ? `26 دسمبر 2026 تا 1 جنوری 2027 PKT (70 / 50 / 60 / 70 / 50 / 60 / 70 = 430)، بیچ ${summary.batchRunKey}، اور Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} فی حل بونس۔`
+                : `Dec 26, 2026 – Jan 1, 2027 PKT (70 / 50 / 60 / 70 / 50 / 60 / 70 = 430 total), batch ${summary.batchRunKey}, and Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} solved bonus tracking.`}
             </p>
           </div>
         </div>
@@ -246,13 +261,13 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
           <div className="space-y-0.5">
             <p className="font-black text-rose-200">
               {isUr
-                ? 'کیا آپ واقعی تمام 7-روزہ ایویلیوایشن SOS ٹکٹس صاف کرنا چاہتے ہیں؟'
-                : 'Clear the 7-day evaluation SOS queue and reset daily counts?'}
+                ? `کیا آپ واقعی بیچ (${summary.batchRunKey}) ری سیٹ کرنا چاہتے ہیں؟`
+                : `Clear unsolved tickets & stale cache for ${summary.batchRunKey}?`}
             </p>
             <p className="text-[11px] text-rose-100/80">
               {isUr
-                ? 'یہ صرف 7-روزہ ایویلیوایشن ٹکٹس کو 0 پر ری سیٹ کرے گا۔ صارفین اور اسٹاف کے حقیقی والٹ بیلنس مکمل محفوظ رہیں گے۔'
-                : 'Resets the 7-day evaluation queue (0 / 285) cleanly without reducing any real staff or investor wallet balances.'}
+                ? 'صرف حل نہ ہونے والے بیچ ٹکٹس اور پرانا لوکل کیش صاف ہوگا۔ پہلے سے حل شدہ ٹکٹس اور حقیقی والٹس مکمل محفوظ رہیں گے۔'
+                : 'Deletes only unsolved batch tickets and clears stale local/Firestore batch state. Already solved tickets and real staff/investor wallet balances remain untouched.'}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -306,10 +321,10 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
             <span>
               {summary.activeDay
                 ? isUr
-                  ? `آج کا کوٹہ (${summary.activeDay.labelUr})`
-                  : `Today (${summary.activeDay.labelEn})`
+                  ? `فعال دن کا کوٹہ (${summary.activeDay.labelUr})`
+                  : `Active Day Quota (${summary.activeDay.labelEn})`
                 : isUr
-                ? 'آج کا PKT شیڈول'
+                ? 'فعال دن کا کوٹہ'
                 : 'Active Day Quota'}
             </span>
             <Sparkles className="h-3.5 w-3.5 text-[#d4af37]" />
@@ -322,7 +337,11 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
           <p className="text-[11px] text-[#f4efe6]/60">
             {summary.activeDay
               ? `${isUr ? 'حل شدہ' : 'Solved'}: ${summary.activeDay.solvedCount} / ${summary.activeDay.cap}${
-                  nextArrivalLabel ? ` • ${isUr ? 'اگلا' : 'Next'}: ${nextArrivalLabel}` : ''
+                  liveCountdown
+                    ? ` • ${isUr ? 'اگلا' : 'Next'}: ${liveCountdown}`
+                    : nextArrivalLabel
+                    ? ` • ${nextArrivalLabel}`
+                    : ''
                 }`
               : `${isUr ? 'PKT تاریخ' : 'PKT Date'}: ${summary.pktDateNow}`}
           </p>
@@ -333,7 +352,7 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
           className="rounded-2xl border border-sky-500/35 bg-[#051a10]/90 p-4 space-y-1"
         >
           <div className="flex items-center justify-between text-[11px] font-bold text-sky-300">
-            <span>{isUr ? '7-روزہ کل پیشرفت' : '7-Day Total Released'}</span>
+            <span>{isUr ? '7 روزہ کل جاری کردہ' : '7-Day Total Released'}</span>
             <CalendarDays className="h-3.5 w-3.5 text-sky-400" />
           </div>
           <p className="text-2xl font-black font-mono text-sky-300">
@@ -365,26 +384,30 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
         </div>
       </div>
 
-      {/* Per-Day Released vs Solved Breakdown (Days 1..7) */}
+      {/* PER-DAY STAGGERED QUOTA Cards (Days 1..7 = 430 total) */}
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-black uppercase tracking-wider text-[#f3df88] flex items-center gap-1.5">
             <CalendarDays className="h-3.5 w-3.5 text-[#d4af37]" />
             <span>
               {isUr
-                ? 'روزانہ شیڈول کیپ اور کارکردگی (12:00 PM – 11:00 PM PKT)'
-                : 'Per-Day Staggered Quota (Released vs. Solved)'}
+                ? 'روزانہ کی بنیاد پر شیڈول کوٹہ (430 کل)'
+                : 'PER-DAY STAGGERED QUOTA (430 TOTAL)'}
             </span>
           </span>
           <span className="text-[11px] text-[#f4efe6]/55">
-            {isUr ? 'موجودہ PKT تاریخ: ' : 'PKT Date: '}
+            {isUr ? 'بیچ کی: ' : 'Batch Key: '}
+            <strong className="font-mono text-[#f3df88]">{summary.batchRunKey}</strong>
+            {' • '}
+            {isUr ? 'PKT: ' : 'PKT: '}
             <strong className="font-mono text-[#f3df88]">{summary.pktDateNow}</strong>
+            {nextArrivalLabel ? ` • ${isUr ? 'اگلا:' : 'Next:'} ${nextArrivalLabel}` : ''}
           </span>
         </div>
 
         <div
-          data-testid="eval-7day-grid"
-          className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5"
+          data-testid="eval-day-grid"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2.5"
         >
           {summary.days.map((day) => {
             const isToday = day.date === summary.pktDateNow;
@@ -396,8 +419,8 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
                 key={day.date}
                 data-testid={`eval-day-card-${day.dayIndex}`}
                 className={`rounded-2xl border p-3 space-y-2 transition-all ${
-                  isToday
-                    ? 'border-[#d4af37] bg-[#0d3320]/90 shadow-lg shadow-[#d4af37]/10'
+                  day.status === 'active_window' || isToday
+                    ? 'border-[#d4af37] bg-[#0d3320]/90 shadow-lg shadow-[#d4af37]/15'
                     : day.status === 'completed'
                     ? 'border-emerald-500/40 bg-[#051a10]/90'
                     : 'border-[#d4af37]/25 bg-[#051a10]/85'
@@ -410,8 +433,8 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
                   <span
                     className={`rounded-full px-1.5 py-0.5 text-[9px] font-black uppercase ${
                       day.status === 'active_window'
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
-                        : isToday
+                        ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/50'
+                        : day.status === 'upcoming_today'
                         ? 'bg-[#d4af37]/20 text-[#f3df88] border border-[#d4af37]/40'
                         : day.status === 'completed'
                         ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-500/30'
@@ -420,27 +443,45 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
                   >
                     {day.status === 'active_window'
                       ? isUr
-                        ? 'لائیو'
-                        : 'Live'
-                      : isToday
+                        ? 'فعال'
+                        : 'ACTIVE'
+                      : day.status === 'upcoming_today'
                       ? isUr
                         ? 'آج'
-                        : 'Today'
+                        : 'TODAY'
                       : day.status === 'completed'
                       ? isUr
                         ? 'مکمل'
-                        : 'Done'
+                        : 'DONE'
+                      : day.status === 'after_window'
+                      ? isUr
+                        ? 'بند'
+                        : 'CLOSED'
+                      : day.status === 'past'
+                      ? isUr
+                        ? 'گزرا'
+                        : 'PAST'
                       : isUr
                       ? 'آئندہ'
-                      : 'Wait'}
+                      : 'WAIT'}
                   </span>
                 </div>
 
-                <p className="text-[10px] font-mono text-[#f4efe6]/60">{day.date}</p>
+                <div>
+                  <p className="text-xs font-black text-[#f4efe6]">
+                    {isUr ? day.labelUr : day.labelEn}
+                  </p>
+                  <p className="text-[10px] font-mono text-[#f4efe6]/55">
+                    {day.date}
+                  </p>
+                  <p className="text-[9px] font-mono text-[#f3df88]/70 mt-0.5">
+                    {day.timeRangePkt} PKT
+                  </p>
+                </div>
 
-                <div className="space-y-1 text-[11px]">
+                <div className="space-y-1 text-[10px]">
                   <div className="flex items-center justify-between">
-                    <span className="text-[#f4efe6]/65">{isUr ? 'جاری:' : 'Rel:'}</span>
+                    <span className="text-[#f4efe6]/65">{isUr ? 'جاری:' : 'Released:'}</span>
                     <span className="font-mono font-black text-sky-300">
                       {day.releasedCount} / {day.cap}
                     </span>
@@ -565,7 +606,7 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
                       </span>
                       {row.evalBatchSolvedCount > 0 && (
                         <span className="block text-[10px] text-emerald-300/80 font-mono">
-                          ({row.evalBatchSolvedCount} {isUr ? 'بیچ میں' : 'in 7d batch'})
+                          ({row.evalBatchSolvedCount} {isUr ? 'موجودہ بیچ میں' : 'in 7-day batch'})
                         </span>
                       )}
                     </td>

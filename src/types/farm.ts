@@ -315,9 +315,9 @@ export interface SupportTicket {
   lastActivityAt?: string;
   // Automated SOS Evaluation & Training Queue metadata (internal only; never shown to staff)
   evalSlot?: number;
-  evalDayKey?: string; // e.g. '2026-12-18' .. '2026-12-24'
-  evalDayIndex?: number; // 1..7
-  evalKind?: 'immediate' | 'scheduled' | 'staggered_7day';
+  evalDayKey?: string; // e.g. '2026-12-26'
+  evalDayIndex?: number; // 1..4 (window index) or legacy 1..7
+  evalKind?: 'immediate' | 'scheduled' | 'staggered_7day' | 'single_day_2026_12_26' | 'rolling_7day_2026_12_26';
   evalFollowUpText?: string;
   evalFollowUpSent?: boolean;
   evalFollowUpSentAt?: string;
@@ -339,26 +339,45 @@ export interface AssignedSupportOfficerPublicCard {
 export interface SosEvalDayScheduleConfig {
   dayIndex: number; // 1..7
   date: string; // YYYY-MM-DD in PKT (UTC+5)
+  startTimePkt: string; // e.g. '14:35' on Day 1, '11:00' on Days 2..7
+  endTimePkt: string; // '23:00'
   labelEn: string;
   labelUr: string;
-  cap: number; // Strict daily cap (32..50)
+  cap: number; // Daily varying cap (50, 60, or 70 -> 430 total)
   startSlot: number; // 1-indexed inclusive global slot
   endSlot: number; // 1-indexed inclusive global slot
 }
 
+export interface SosEvalWindowConfig {
+  windowIndex: number; // 1..4
+  key: string; // e.g. 'w1_1430_1630'
+  date: string; // '2026-12-26'
+  startTimePkt: string; // '14:30'
+  endTimePkt: string; // '16:30'
+  labelEn: string;
+  labelUr: string;
+  cap: number;
+  startSlot: number;
+  endSlot: number;
+}
+
 export interface SosEvaluationBatchState {
-  id: 'sosEvaluationBatch';
+  id: 'sosEvaluationBatch' | string;
   enabled: boolean;
-  scheduleMode?: '7day_staggered';
-  scheduleActivatedAt?: string; // ISO timestamp when 7-day schedule was activated
+  scheduleMode?: '7day_staggered' | 'single_day_2026_12_26' | '7day_rolling_2026_12_26';
+  batchRunKey?: string; // Deterministic run key e.g. 'batch_2026_12_26_7d'
+  activeDate?: string; // e.g. '2026-12-26'
+  totalCap?: number; // e.g. 430
+  scheduleActivatedAt?: string; // ISO timestamp when schedule was activated
   scheduleSeed?: string; // Deterministic seed for randomized natural pacing
   immediateClearedAfterReset?: boolean;
-  releasedSlots: number[]; // Unique 1..285 slots already released
-  releasedByDay?: Record<string, number>; // e.g. { '2026-12-18': 12, ... }
+  releasedSlots: number[]; // Unique 1..430 slots already released
+  releasedByDay?: Record<string, number>; // e.g. { '2026-12-26': 12, ... }
+  releasedByWindow?: Record<string, number>; // legacy optional
   lastTicketReleasedAt?: string; // ISO timestamp of the latest released eval ticket (anti-dump drip)
   lastTicketReleasedDate?: string; // PKT YYYY-MM-DD of latest released eval ticket
   immediateReleasedCount?: number; // legacy optional
-  scheduledReleasedCount: number; // Total 7-day scheduled slots released (0..285)
+  scheduledReleasedCount: number; // Total scheduled slots released (0..430)
   resetCount: number;
   createdAt: string;
   lastSyncedAt?: string;
@@ -370,6 +389,7 @@ export interface SosEvalDaySummaryRow {
   date: string;
   labelEn: string;
   labelUr: string;
+  timeRangePkt?: string;
   cap: number;
   releasedCount: number;
   solvedCount: number;
@@ -765,7 +785,12 @@ export interface StaffVerificationRecord {
 }
 
 export interface AdminStaffChatThread {
+  docId?: string; // Exact Firestore document ID under adminStaffChats/{docId}
   staffId: string;
+  staffIdLower?: string;
+  staffEmailLower?: string;
+  participantKeys?: string[];
+  uid?: string; // Optional legacy uid participant alias
   staffName: string;
   staffEmail: string;
   staffPhone: string;
@@ -782,8 +807,10 @@ export interface AdminStaffChatThread {
 export interface AdminStaffChatMessage {
   id: string;
   threadStaffId: string;
+  threadStaffIdLower?: string;
   senderRole: 'staff' | 'admin';
   senderId: string;
+  senderIdLower?: string;
   senderName: string;
   text: string;
   imageUrl?: string;
@@ -791,6 +818,7 @@ export interface AdminStaffChatMessage {
   createdAt: string;
   readByAdminAt?: string;
   readByStaffAt?: string;
+  deliveryStatus?: 'sending' | 'sent' | 'failed'; // Client-only optimistic UI status
 }
 
 

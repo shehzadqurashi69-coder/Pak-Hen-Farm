@@ -9,6 +9,7 @@ import {
 } from '../types/farm';
 import {
   apiGetAdminTickets,
+  apiSubscribeTickets,
   apiMarkTicketSeenByStaff,
   apiStaffOpenAndLockTicket,
   apiStaffReplyTicket,
@@ -20,9 +21,16 @@ import {
   apiTriggerEvalUserFollowUp,
   apiSubscribeStaffVerification,
   apiSubscribeAdminStaffChatThread,
+  apiGetAdminStaffChats,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
+import {
+  doesThreadMatchStaffUser,
+  normalizeParticipantKey,
+  parseFlexibleTimestampMs,
+  uniqueNonEmptyExactIds,
+} from '../utils/staffInboxUtils';
 import {
   canStaffAccessSosQueue,
   getVerificationStatusLabel,
@@ -266,6 +274,11 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   );
 
   const [evalBatchState, setEvalBatchState] = useState<SosEvaluationBatchState | null>(null);
+  const [discoveredChatDocIds, setDiscoveredChatDocIds] = useState<string[]>([]);
+  const staffUserRef = useRef(staffUser);
+  useEffect(() => {
+    staffUserRef.current = staffUser;
+  }, [staffUser]);
 
   // Live Firestore subscriptions for Verification Gate & Direct Admin Chat unread count
   useEffect(() => {
@@ -274,16 +287,48 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       setVerificationRecord(rec);
       setVerificationLoaded(true);
     });
-    const unsubChatThread = apiSubscribeAdminStaffChatThread(staffUser.id, (thread) => {
-      setAdminChatThread(thread);
-    });
+    const unsubChatThread = apiSubscribeAdminStaffChatThread(
+      staffUser.id,
+      (thread) => {
+        setAdminChatThread(thread);
+      },
+      (err) => {
+        setFeedbackBanner({
+          type: 'error',
+          text: getFriendlyErrorMessage(err as any, lang),
+        });
+      }
+    );
+    // One-time normalized lookup so legacy/case-variant/email-keyed chat threads are never missed
+    let cancelled = false;
+    apiGetAdminStaffChats(250)
+      .then((allThreads) => {
+        if (cancelled) return;
+        const matched = allThreads.filter((t) => doesThreadMatchStaffUser(t, staffUserRef.current));
+        const ids = uniqueNonEmptyExactIds([
+          staffUser.id,
+          ...matched.map((t) => t.docId || t.staffId),
+        ]);
+        setDiscoveredChatDocIds(ids);
+        if (matched.length > 0) {
+          setAdminChatThread((prev) => prev || matched[0]);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setFeedbackBanner({
+          type: 'error',
+          text: getFriendlyErrorMessage(err as any, lang),
+        });
+      });
     return () => {
+      cancelled = true;
       unsubVerif();
       unsubChatThread();
     };
-  }, [staffUser?.id]);
+  }, [staffUser?.id, staffUser?.email, lang]);
 
-  // Only load/sync SOS Queue once staff is explicitly verified by Admin
+  // Only load/sync SOS Queue & live onSnapshot listener once staff is explicitly verified by Admin
   useEffect(() => {
     loadWithdrawals(false);
     if (!isVerifiedForSos) {
@@ -293,20 +338,56 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     }
 
     let cancelled = false;
+    setLoadingTickets(true);
+    const unsubTickets = apiSubscribeTickets(
+      'staff',
+      staffUser.id,
+      (liveList) => {
+        if (cancelled) return;
+        const sorted = [...liveList].sort(
+          (a, b) =>
+            parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
+            parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
+        );
+        setTickets(sorted);
+        setLoadingTickets(false);
+        setSelectedTicketId((prev) => {
+          if (!prev) return null;
+          const found = sorted.find((t) => t.id === prev);
+          if (!found) return null;
+          const acc = evaluateStaffTicketAccess(found, staffUserRef.current);
+          if (!acc.canOpen || (acc.isUnassigned && !acc.isSolved)) return null;
+          return prev;
+        });
+      },
+      (err) => {
+        if (cancelled) return;
+        setLoadingTickets(false);
+        setFeedbackBanner({
+          type: 'error',
+          text: getFriendlyErrorMessage(err as any, lang),
+        });
+      }
+    );
+
     apiSyncSosEvaluationQueue()
       .then((res) => {
         if (cancelled) return;
         setEvalBatchState(res.batchState);
-        loadTickets(res.newlyReleasedCount > 0);
       })
-      .catch(() => {
-        if (!cancelled) loadTickets(false);
+      .catch((err) => {
+        if (cancelled) return;
+        setFeedbackBanner({
+          type: 'error',
+          text: getFriendlyErrorMessage(err as any, lang),
+        });
       });
 
     return () => {
       cancelled = true;
+      unsubTickets();
     };
-  }, [isVerifiedForSos, loadTickets, loadWithdrawals]);
+  }, [isVerifiedForSos, staffUser.id, loadWithdrawals, lang]);
 
   // Smart next-slot release timer for 7-day staggered evaluation queue (12:00 PM - 11:00 PM PKT)
   useEffect(() => {
@@ -366,7 +447,11 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   // Auto-mark user messages as "Seen" ONLY when this staff owns the opened isolated chat
   useEffect(() => {
     if (!selectedTicket) return;
-    if (selectedTicket.assignedStaffId !== staffUser.id) return;
+    if (
+      normalizeParticipantKey(selectedTicket.assignedStaffId) !==
+      normalizeParticipantKey(staffUser.id)
+    )
+      return;
     const msgs = normalizeTicketMessages(selectedTicket);
     const hasUnseenUserMsg = msgs.some((m) => m.senderRole === 'user' && !m.seenByStaffAt);
     if (!hasUnseenUserMsg && selectedTicket.seenByStaff) return;
@@ -607,18 +692,22 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   };
 
   // Filtered tickets for Staff SOS Queue
+  const staffIdKey = normalizeParticipantKey(staffUser.id);
   const filteredTickets = useMemo(() => {
     return tickets.filter((t) => {
-      if (sosFilter === 'unassigned') return t.status !== 'resolved' && !t.assignedStaffId;
-      if (sosFilter === 'mine') return t.assignedStaffId === staffUser.id && t.status !== 'resolved';
+      const assignedKey = normalizeParticipantKey(t.assignedStaffId);
+      if (sosFilter === 'unassigned') return t.status !== 'resolved' && !assignedKey;
+      if (sosFilter === 'mine') return assignedKey === staffIdKey && t.status !== 'resolved';
       if (sosFilter === 'solved') return t.status === 'resolved';
       return true;
     });
-  }, [tickets, sosFilter, staffUser.id]);
+  }, [tickets, sosFilter, staffIdKey]);
 
-  const unassignedCount = tickets.filter((t) => t.status !== 'resolved' && !t.assignedStaffId).length;
+  const unassignedCount = tickets.filter(
+    (t) => t.status !== 'resolved' && !normalizeParticipantKey(t.assignedStaffId)
+  ).length;
   const myLockedOpenCount = tickets.filter(
-    (t) => t.assignedStaffId === staffUser.id && t.status !== 'resolved'
+    (t) => normalizeParticipantKey(t.assignedStaffId) === staffIdKey && t.status !== 'resolved'
   ).length;
   const totalSolvedInQueue = tickets.filter((t) => t.status === 'resolved').length;
 
@@ -1628,7 +1717,12 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       {/* TAB 3: STAFF-TO-ADMIN DIRECT MESSAGING ("CONTACT ADMIN" WITH PHOTOS) */}
       {activeTab === 'contact_admin' && (
         <StaffAdminChatPanel
-          threadStaffId={staffUser.id}
+          threadStaffId={adminChatThread?.docId || discoveredChatDocIds[0] || staffUser.id}
+          candidateThreadDocIds={uniqueNonEmptyExactIds([
+            adminChatThread?.docId,
+            ...discoveredChatDocIds,
+            staffUser.id,
+          ])}
           staffName={staffUser.fullName || staffUser.email}
           staffEmail={staffUser.email}
           staffPhone={staffUser.phone || ''}
@@ -1637,6 +1731,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
           senderId={staffUser.id}
           senderName={staffUser.fullName || staffUser.email}
           lang={lang}
+          onMessageSent={(res) => setAdminChatThread(res.thread)}
         />
       )}
 

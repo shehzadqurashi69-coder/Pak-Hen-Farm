@@ -27,6 +27,7 @@ import {
   runTransaction,
   writeBatch,
   increment,
+  serverTimestamp,
 } from 'firebase/firestore';
 import {
   UserAccount,
@@ -186,16 +187,30 @@ import {
   computeStaffWithdrawalRefundBalances,
 } from '../utils/staffRules';
 import {
+  SOS_EVAL_ACTIVE_DATE,
+  SOS_EVAL_BATCH_RUN_KEY,
+  SOS_EVAL_SCHEDULE_MODE,
   SOS_EVAL_7DAY_SCHEDULE,
   SOS_EVAL_PERSONAS,
+  SOS_EVAL_TICKET_ID_SET,
   SOS_EVAL_TOTAL_CAP,
   DEFAULT_SCHEDULE_SEED,
   getPktDateString,
+  isLegacyOrDifferentBatchState,
   planDueEvaluationReleases,
   computePersonaCreatedAtIso,
   buildSupportTicketFromEvalPersona,
   buildFollowUpUserMessageForTicket,
 } from '../utils/sosEvalQueue';
+import {
+  normalizeAdminStaffChatMessage,
+  normalizeAdminStaffChatThread,
+  normalizeAndSortChatMessages,
+  parseFlexibleTimestampMs,
+  uniqueNonEmptyExactIds,
+  uniqueNormalizedParticipantKeys,
+  normalizeParticipantKey,
+} from '../utils/staffInboxUtils';
 
 // --------------------------------------------------------------------------------------
 // FIREBASE CONFIG PLACEHOLDER (PASTE YOUR KEYS HERE IF USING YOUR OWN PROJECT)
@@ -762,31 +777,49 @@ export function subscribeToGlobalStats(callback: (stats: GlobalFarmStats) => voi
 export function subscribeToTickets(
   role: 'admin' | 'staff' | 'user',
   userId: string,
-  callback: (tickets: SupportTicket[]) => void
+  callback: (tickets: SupportTicket[]) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const ticketsRef = collection(db, 'tickets');
   const q =
     role === 'admin' || role === 'staff'
-      ? query(ticketsRef)
-      : query(ticketsRef, where('userId', '==', userId));
+      ? query(ticketsRef, limit(500))
+      : query(ticketsRef, where('userId', '==', userId), limit(100));
 
-  return onSnapshot(q, (snapshot) => {
-    let localSOS: any[] = [];
-    try {
-      const raw = localStorage.getItem('adminSOSInbox');
-      if (raw) localSOS = JSON.parse(raw);
-    } catch (e) {}
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      let localSOS: any[] = [];
+      try {
+        const raw = localStorage.getItem('adminSOSInbox');
+        if (raw) localSOS = JSON.parse(raw);
+      } catch (e) {}
 
-    const list: SupportTicket[] = [];
-    snapshot.forEach((d) => {
-      const t = d.data() as SupportTicket;
-      const localMatch = localSOS.find((item) => item.id === t.id);
-      const isRead = typeof t.read === 'boolean' ? t.read : (localMatch ? !!localMatch.read : t.status === 'resolved');
-      list.push({ ...t, read: isRead });
-    });
-    list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    callback(list);
-  });
+      const list: SupportTicket[] = [];
+      snapshot.forEach((d) => {
+        const t = d.data() as SupportTicket;
+        const ticketId = t.id || d.id;
+        const localMatch = localSOS.find((item) => item.id === ticketId);
+        const isRead =
+          typeof t.read === 'boolean'
+            ? t.read
+            : localMatch
+            ? !!localMatch.read
+            : t.status === 'resolved';
+        list.push({ ...t, id: ticketId, read: isRead });
+      });
+      list.sort(
+        (a, b) =>
+          parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
+          parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
+      );
+      callback(list);
+    },
+    (err) => {
+      console.warn('Tickets listener error:', err);
+      onError?.(err);
+    }
+  );
 }
 
 /**
@@ -3772,12 +3805,9 @@ export async function cloudGetUserTickets(userId: string, limitCount = 50): Prom
 
 export async function cloudGetAdminTickets(limitCount = 450): Promise<SupportTicket[]> {
   const ticketsRef = collection(db, 'tickets');
-  let snap;
-  try {
-    snap = await getDocs(query(ticketsRef, orderBy('createdAt', 'desc'), limit(limitCount)));
-  } catch {
-    snap = await getDocs(query(ticketsRef, limit(limitCount)));
-  }
+  // Intentionally omit Firestore `orderBy('createdAt')` so tickets with missing or
+  // mismatched timestamps are NEVER silently excluded from Admin or Staff SOS queues.
+  const snap = await getDocs(query(ticketsRef, limit(limitCount)));
   let localSOS: any[] = [];
   try {
     const raw = localStorage.getItem('adminSOSInbox');
@@ -3788,16 +3818,21 @@ export async function cloudGetAdminTickets(limitCount = 450): Promise<SupportTic
   const list: SupportTicket[] = [];
   snap.forEach((d) => {
     const ticket = d.data() as SupportTicket;
-    const localMatch = localSOS.find((item) => item.id === ticket.id);
+    const ticketId = ticket.id || d.id;
+    const localMatch = localSOS.find((item) => item.id === ticketId);
     const isRead =
       typeof ticket.read === 'boolean'
         ? ticket.read
         : localMatch
         ? !!localMatch.read
         : ticket.status === 'resolved';
-    list.push({ ...ticket, read: isRead });
+    list.push({ ...ticket, id: ticketId, read: isRead });
   });
-  list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  list.sort(
+    (a, b) =>
+      parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
+      parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
+  );
   return list;
 }
 
@@ -4534,7 +4569,7 @@ export async function cloudMarkTicketSeenByStaff(
     if (
       staffUser.role === 'staff' &&
       existing.assignedStaffId &&
-      existing.assignedStaffId !== staffUser.id
+      normalizeParticipantKey(existing.assignedStaffId) !== normalizeParticipantKey(staffUser.id)
     ) {
       return null;
     }
@@ -5336,19 +5371,58 @@ export async function cloudRejectAgencyRequest(
 
 // ---------------- AUTOMATED SOS EVALUATION & TRAINING QUEUE ----------------
 
-const SOS_EVAL_BATCH_DOC_REF = () => doc(db, 'settings', 'sosEvaluationBatch');
+const SOS_EVAL_BATCH_DOC_REF = () => doc(db, 'settings', SOS_EVAL_BATCH_RUN_KEY);
+const SOS_EVAL_LEGACY_POINTER_REF = () => doc(db, 'settings', 'sosEvaluationBatch');
+
+function clearStaleLocalSosEvalState(unsolvedTicketIds?: ReadonlySet<string>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && /sos.?eval/i.test(k)) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+    const rawInbox = localStorage.getItem('adminSOSInbox');
+    if (rawInbox) {
+      const parsed = JSON.parse(rawInbox);
+      if (Array.isArray(parsed)) {
+        const filtered = parsed.filter((item: any) => {
+          const id = String(item?.id || '');
+          if (unsolvedTicketIds && unsolvedTicketIds.has(id)) return false;
+          if (!unsolvedTicketIds && SOS_EVAL_TICKET_ID_SET.has(id) && item?.status !== 'resolved') {
+            return false;
+          }
+          return true;
+        });
+        localStorage.setItem('adminSOSInbox', JSON.stringify(filtered));
+      }
+    }
+  } catch {
+    // Ignore storage access errors in private/restricted browsers
+  }
+}
 
 export async function cloudGetSosEvalBatchState(): Promise<SosEvaluationBatchState | null> {
-  const snap = await getDoc(SOS_EVAL_BATCH_DOC_REF());
-  if (!snap.exists()) return null;
-  return snap.data() as SosEvaluationBatchState;
+  const newSnap = await getDoc(SOS_EVAL_BATCH_DOC_REF());
+  if (newSnap.exists()) {
+    return newSnap.data() as SosEvaluationBatchState;
+  }
+  const legacySnap = await getDoc(SOS_EVAL_LEGACY_POINTER_REF());
+  if (!legacySnap.exists()) return null;
+  return legacySnap.data() as SosEvaluationBatchState;
 }
 
 /**
- * Atomically initializes/upgrades & releases AT MOST 1 due 7-day staggered SOS Evaluation ticket:
- * - Days 1..7 (2026-12-18..2026-12-24) with strict daily caps (40, 50, 32, 44, 36, 48, 35)
- * - Active Window strictly 12:00 PM - 11:00 PM PKT (UTC+5)
- * - Enforces anti-bulk-dump cooldown (>= 4 mins) & deterministic doc IDs so concurrent clients never dump or duplicate
+ * Atomically initializes/overrides & releases AT MOST 1 due ticket from the rolling 7-day
+ * PKT schedule (`batch_2026_12_26_7d`: 2026-12-26 to 2027-01-01, 70/50/60/70/50/60/70 = 430):
+ * - Hard-overrides legacy Dec 18–24 (285) or single-day (78) batches via new batch key
+ * - Strict idempotency per deterministic ticket ID so refreshes/redeploys never duplicate or wipe solved tickets
+ * - Enforces anti-bulk-dump cooldown (>= 3 mins)
  */
 export async function cloudSyncSosEvaluationQueue(): Promise<{
   batchState: SosEvaluationBatchState;
@@ -5367,12 +5441,13 @@ export async function cloudSyncSosEvaluationQueue(): Promise<{
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const batchRef = SOS_EVAL_BATCH_DOC_REF();
+    const legacyRef = SOS_EVAL_LEGACY_POINTER_REF();
     const batchSnap = await tx.get(batchRef);
     const existingBatch = batchSnap.exists()
       ? (batchSnap.data() as SosEvaluationBatchState)
       : null;
 
-    const isLegacyBatch = Boolean(existingBatch && existingBatch.scheduleMode !== '7day_staggered');
+    const isLegacyBatch = isLegacyOrDifferentBatchState(existingBatch);
     const plan = planDueEvaluationReleases({ batchState: existingBatch, nowMs });
 
     if (!plan.shouldInitOrUpgradeBatchDoc && plan.allSlotsToRelease.length === 0 && existingBatch) {
@@ -5400,6 +5475,7 @@ export async function cloudSyncSosEvaluationQueue(): Promise<{
 
     if (targetPersona) {
       nextSlotsSet.add(targetPersona.slot);
+      // Strict per-ticket idempotency: never overwrite existing/solved ticket doc
       if (existingTicketSnap && !existingTicketSnap.exists()) {
         const createdAtIso = computePersonaCreatedAtIso(targetPersona, nowMs);
         const ticketDoc = buildSupportTicketFromEvalPersona(targetPersona, createdAtIso);
@@ -5421,12 +5497,16 @@ export async function cloudSyncSosEvaluationQueue(): Promise<{
     }
 
     const nextBatchState: SosEvaluationBatchState = {
-      id: 'sosEvaluationBatch',
-      enabled: existingBatch?.enabled ?? true,
-      scheduleMode: '7day_staggered',
+      id: SOS_EVAL_BATCH_RUN_KEY,
+      enabled: isLegacyBatch ? true : (existingBatch?.enabled ?? true),
+      scheduleMode: SOS_EVAL_SCHEDULE_MODE,
+      batchRunKey: SOS_EVAL_BATCH_RUN_KEY,
+      activeDate: getPktDateString(nowMs) >= SOS_EVAL_ACTIVE_DATE ? getPktDateString(nowMs) : SOS_EVAL_ACTIVE_DATE,
+      totalCap: SOS_EVAL_TOTAL_CAP,
       scheduleActivatedAt:
         (!isLegacyBatch && existingBatch?.scheduleActivatedAt) || nowIso,
-      scheduleSeed: existingBatch?.scheduleSeed || DEFAULT_SCHEDULE_SEED,
+      scheduleSeed:
+        (!isLegacyBatch && existingBatch?.scheduleSeed) || DEFAULT_SCHEDULE_SEED,
       releasedSlots: nextReleasedSlots,
       releasedByDay,
       scheduledReleasedCount: Math.min(SOS_EVAL_TOTAL_CAP, nextReleasedSlots.length),
@@ -5438,55 +5518,97 @@ export async function cloudSyncSosEvaluationQueue(): Promise<{
       ...(existingBatch?.lastResetAt ? { lastResetAt: existingBatch.lastResetAt } : {}),
     };
 
-    tx.set(batchRef, sanitizeFirestorePayload(nextBatchState));
+    const payload = sanitizeFirestorePayload(nextBatchState);
+    tx.set(batchRef, payload);
+    tx.set(legacyRef, payload);
     return { batchState: nextBatchState, newlyReleasedCount };
   });
 }
 
 /**
- * Admin-only "Reset 7-Day Evaluation Batch":
- * Deletes existing 7-day evaluation batch tickets (`SOS-PK7D...`) from `tickets` and resets
- * counters cleanly — without altering any real user or staff wallet balances or non-eval tickets.
+ * Admin-only "Reset Evaluation Batch":
+ * - Deletes ONLY unsolved tickets belonging to `batch_2026_12_26_7d` (`SOS-PK26R...`) so
+ *   already solved tickets and staff wallets are NEVER wiped.
+ * - Clears stale localStorage batch cache and resets both `settings/batch_2026_12_26_7d`
+ *   and `settings/sosEvaluationBatch` cleanly to 0 / 430.
  */
 export async function cloudResetSosEvaluationBatch(
   adminUser: UserAccount
 ): Promise<SosEvaluationBatchState> {
   if (!adminUser || adminUser.role !== 'admin') {
-    throw new Error('Only the Farm Admin can reset the SOS Evaluation Batch.');
+    throw new Error('Only the Farm Admin can reset the SOS Auto-Queue.');
   }
 
   const nowIso = new Date().toISOString();
   const prevSnap = await getDoc(SOS_EVAL_BATCH_DOC_REF());
   const prevBatch = prevSnap.exists() ? (prevSnap.data() as SosEvaluationBatchState) : null;
 
-  const emptyByDay: Record<string, number> = {};
-  for (const d of SOS_EVAL_7DAY_SCHEDULE) {
-    emptyByDay[d.date] = 0;
+  // Read existing tickets once to preserve resolved tickets & delete only unsolved batch tickets
+  const ticketSnap = await getDocs(query(collection(db, 'tickets'), limit(600)));
+  const unsolvedIdsToDelete: string[] = [];
+  const preservedSolvedSlots: number[] = [];
+
+  for (const d of ticketSnap.docs) {
+    const data = d.data() as SupportTicket;
+    const tid = data.id || d.id;
+    const isCurrentBatch =
+      SOS_EVAL_TICKET_ID_SET.has(tid) || data.evalKind === 'rolling_7day_2026_12_26';
+    if (!isCurrentBatch) continue;
+    if (data.status === 'resolved') {
+      if (typeof data.evalSlot === 'number' && data.evalSlot >= 1 && data.evalSlot <= SOS_EVAL_TOTAL_CAP) {
+        preservedSolvedSlots.push(data.evalSlot);
+      }
+    } else {
+      unsolvedIdsToDelete.push(d.id);
+    }
   }
 
-  // Delete 285 persona doc IDs cleanly (Firestore writeBatch limit is 500 ops; 285 + 1 = 286)
-  const wb = writeBatch(db);
-  for (const persona of SOS_EVAL_PERSONAS) {
-    wb.delete(doc(db, 'tickets', persona.ticketId));
+  // Delete unsolved docs in safe Firestore batch chunks (<= 400 ops per commit)
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < unsolvedIdsToDelete.length; i += CHUNK_SIZE) {
+    const chunk = unsolvedIdsToDelete.slice(i, i + CHUNK_SIZE);
+    const wbDel = writeBatch(db);
+    for (const docId of chunk) {
+      wbDel.delete(doc(db, 'tickets', docId));
+    }
+    await wbDel.commit();
+  }
+
+  clearStaleLocalSosEvalState(new Set(unsolvedIdsToDelete));
+
+  const uniqueSolvedSlots = Array.from(new Set(preservedSolvedSlots)).sort((a, b) => a - b);
+  const releasedByDay: Record<string, number> = {};
+  for (const dayCfg of SOS_EVAL_7DAY_SCHEDULE) {
+    let c = 0;
+    for (const s of uniqueSolvedSlots) {
+      if (s >= dayCfg.startSlot && s <= dayCfg.endSlot) c += 1;
+    }
+    releasedByDay[dayCfg.date] = Math.min(dayCfg.cap, c);
   }
 
   const resetState: SosEvaluationBatchState = {
-    id: 'sosEvaluationBatch',
+    id: SOS_EVAL_BATCH_RUN_KEY,
     enabled: true,
-    scheduleMode: '7day_staggered',
+    scheduleMode: SOS_EVAL_SCHEDULE_MODE,
+    batchRunKey: SOS_EVAL_BATCH_RUN_KEY,
+    activeDate: SOS_EVAL_ACTIVE_DATE,
+    totalCap: SOS_EVAL_TOTAL_CAP,
     scheduleActivatedAt: nowIso,
-    scheduleSeed: prevBatch?.scheduleSeed || DEFAULT_SCHEDULE_SEED,
-    releasedSlots: [],
-    releasedByDay: emptyByDay,
-    scheduledReleasedCount: 0,
+    scheduleSeed: DEFAULT_SCHEDULE_SEED,
+    releasedSlots: uniqueSolvedSlots,
+    releasedByDay,
+    scheduledReleasedCount: uniqueSolvedSlots.length,
     resetCount: Number(prevBatch?.resetCount ?? 0) + 1,
     createdAt: prevBatch?.createdAt || nowIso,
     lastResetAt: nowIso,
     lastSyncedAt: nowIso,
   };
 
-  wb.set(SOS_EVAL_BATCH_DOC_REF(), sanitizeFirestorePayload(resetState));
-  await wb.commit();
+  const payload = sanitizeFirestorePayload(resetState);
+  const wbMeta = writeBatch(db);
+  wbMeta.set(SOS_EVAL_BATCH_DOC_REF(), payload);
+  wbMeta.set(SOS_EVAL_LEGACY_POINTER_REF(), payload);
+  await wbMeta.commit();
 
   return resetState;
 }
@@ -5515,7 +5637,7 @@ export async function cloudTriggerEvalUserFollowUp(
     if (
       staffUser.role === 'staff' &&
       existing.assignedStaffId &&
-      existing.assignedStaffId !== staffUser.id
+      existing.assignedStaffId.trim().toLowerCase() !== staffUser.id.trim().toLowerCase()
     ) {
       return null;
     }
@@ -5763,7 +5885,8 @@ export async function cloudSendAdminStaffChatMessage(input: {
   message: AdminStaffChatMessage;
   thread: AdminStaffChatThread;
 }> {
-  if (!input.threadStaffId) {
+  const exactThreadId = String(input.threadStaffId || '').trim();
+  if (!exactThreadId) {
     throw new Error('Missing staff thread ID.');
   }
 
@@ -5779,37 +5902,56 @@ export async function cloudSendAdminStaffChatMessage(input: {
   const messageId =
     'ADMMSG-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
 
-  const threadRef = doc(db, 'adminStaffChats', input.threadStaffId);
-  const msgRef = doc(db, 'adminStaffChats', input.threadStaffId, 'messages', messageId);
+  const threadRef = doc(db, 'adminStaffChats', exactThreadId);
+  const msgRef = doc(db, 'adminStaffChats', exactThreadId, 'messages', messageId);
 
   const message: AdminStaffChatMessage = {
     id: messageId,
-    threadStaffId: input.threadStaffId,
+    threadStaffId: exactThreadId,
+    threadStaffIdLower: normalizeParticipantKey(exactThreadId),
     senderRole: input.senderRole,
-    senderId: input.senderId,
-    senderName: input.senderName,
+    senderId: String(input.senderId || '').trim(),
+    senderIdLower: normalizeParticipantKey(input.senderId),
+    senderName: String(input.senderName || '').trim(),
     text: validated.cleanText,
     imageUrl: validated.cleanImageUrl,
     imageSizeBytes: input.imageSizeBytes,
     createdAt: nowIso,
     readByAdminAt: input.senderRole === 'admin' ? nowIso : undefined,
     readByStaffAt: input.senderRole === 'staff' ? nowIso : undefined,
+    deliveryStatus: 'sent',
   };
 
   return await runTransaction(db, async (tx) => {
     const threadSnap = await tx.get(threadRef);
-    const prev = threadSnap.exists() ? (threadSnap.data() as AdminStaffChatThread) : null;
+    const prev = threadSnap.exists()
+      ? normalizeAdminStaffChatThread(threadSnap.id, threadSnap.data() as Record<string, unknown>)
+      : null;
 
     const nextUnreadAdmin =
       input.senderRole === 'staff' ? Number(prev?.unreadByAdminCount ?? 0) + 1 : 0;
     const nextUnreadStaff =
       input.senderRole === 'admin' ? Number(prev?.unreadByStaffCount ?? 0) + 1 : 0;
 
+    const resolvedStaffId = prev?.staffId || exactThreadId;
+    const resolvedStaffEmail = String(input.staffEmail || prev?.staffEmail || '').trim();
+    const participantKeys = uniqueNormalizedParticipantKeys([
+      exactThreadId,
+      resolvedStaffId,
+      resolvedStaffEmail,
+      prev?.uid,
+      ...(Array.isArray(prev?.participantKeys) ? prev!.participantKeys! : []),
+    ]);
+
     const thread: AdminStaffChatThread = {
-      staffId: input.threadStaffId,
-      staffName: input.staffName || prev?.staffName || input.staffEmail,
-      staffEmail: input.staffEmail || prev?.staffEmail || '',
-      staffPhone: input.staffPhone || prev?.staffPhone || '',
+      docId: exactThreadId,
+      staffId: resolvedStaffId,
+      staffIdLower: normalizeParticipantKey(resolvedStaffId),
+      staffEmailLower: normalizeParticipantKey(resolvedStaffEmail),
+      participantKeys,
+      staffName: String(input.staffName || prev?.staffName || input.staffEmail || exactThreadId).trim(),
+      staffEmail: resolvedStaffEmail,
+      staffPhone: String(input.staffPhone || prev?.staffPhone || '').trim(),
       staffProfilePhotoUrl: input.staffProfilePhotoUrl || prev?.staffProfilePhotoUrl,
       lastMessageText: buildChatThreadPreview(validated.cleanText, Boolean(validated.cleanImageUrl)),
       lastMessageHasImage: Boolean(validated.cleanImageUrl),
@@ -5820,51 +5962,88 @@ export async function cloudSendAdminStaffChatMessage(input: {
       updatedAt: nowIso,
     };
 
-    tx.set(msgRef, sanitizeFirestorePayload(message));
-    tx.set(threadRef, sanitizeFirestorePayload(thread), { merge: true });
+    // IMPORTANT: Spread serverTimestamp() AFTER sanitizeFirestorePayload so FieldValue is never cloned/corrupted
+    tx.set(msgRef, {
+      ...sanitizeFirestorePayload(message),
+      createdAtServer: serverTimestamp(),
+    });
+    tx.set(
+      threadRef,
+      {
+        ...sanitizeFirestorePayload(thread),
+        lastMessageAtServer: serverTimestamp(),
+        updatedAtServer: serverTimestamp(),
+      },
+      { merge: true }
+    );
 
     return { message, thread };
   });
 }
 
+export async function cloudGetAdminStaffChats(
+  limitCount: number = 250
+): Promise<AdminStaffChatThread[]> {
+  // Intentionally omit Firestore `orderBy` so threads with empty/missing `updatedAt`/`lastMessageAt` are NEVER hidden.
+  const q = query(collection(db, 'adminStaffChats'), limit(limitCount));
+  const snap = await getDocs(q);
+  return snap.docs
+    .map((d) => normalizeAdminStaffChatThread(d.id, d.data() as Record<string, unknown>))
+    .sort(
+      (a, b) =>
+        parseFlexibleTimestampMs(b.lastMessageAt || b.updatedAt) -
+        parseFlexibleTimestampMs(a.lastMessageAt || a.updatedAt)
+    );
+}
+
 export function subscribeToAdminStaffChats(
   callback: (threads: AdminStaffChatThread[]) => void,
-  limitCount: number = 100
+  limitCount: number = 250,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
+  // Intentionally omit Firestore `orderBy` so threads with empty/missing `updatedAt`/`lastMessageAt` are NEVER hidden.
   const q = query(collection(db, 'adminStaffChats'), limit(limitCount));
   return onSnapshot(
     q,
     (snap) => {
       const threads = snap.docs
-        .map((d) => d.data() as AdminStaffChatThread)
+        .map((d) => normalizeAdminStaffChatThread(d.id, d.data() as Record<string, unknown>))
         .sort(
           (a, b) =>
-            new Date(b.lastMessageAt || b.updatedAt || 0).getTime() -
-            new Date(a.lastMessageAt || a.updatedAt || 0).getTime()
+            parseFlexibleTimestampMs(b.lastMessageAt || b.updatedAt) -
+            parseFlexibleTimestampMs(a.lastMessageAt || a.updatedAt)
         );
       callback(threads);
     },
     (err) => {
       console.warn('Admin-staff chats listener error:', err);
+      onError?.(err);
     }
   );
 }
 
 export function subscribeToAdminStaffChatThread(
   staffId: string,
-  callback: (thread: AdminStaffChatThread | null) => void
+  callback: (thread: AdminStaffChatThread | null) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
-  if (!staffId) {
+  const exactId = String(staffId || '').trim();
+  if (!exactId) {
     callback(null);
     return () => {};
   }
   return onSnapshot(
-    doc(db, 'adminStaffChats', staffId),
+    doc(db, 'adminStaffChats', exactId),
     (snap) => {
-      callback(snap.exists() ? (snap.data() as AdminStaffChatThread) : null);
+      callback(
+        snap.exists()
+          ? normalizeAdminStaffChatThread(snap.id, snap.data() as Record<string, unknown>)
+          : null
+      );
     },
     (err) => {
       console.warn('Staff chat thread listener error:', err);
+      onError?.(err);
     }
   );
 }
@@ -5872,41 +6051,112 @@ export function subscribeToAdminStaffChatThread(
 export function subscribeToAdminStaffChatMessages(
   staffId: string,
   callback: (messages: AdminStaffChatMessage[]) => void,
-  limitCount: number = 150
+  limitCount: number = 300,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
-  if (!staffId) {
+  const exactId = String(staffId || '').trim();
+  if (!exactId) {
     callback([]);
     return () => {};
   }
+  // Intentionally omit Firestore `orderBy('createdAt')` so documents with missing,
+  // null, or alternate timestamp fields (`timestamp`/`sentAt`) are NEVER silently dropped.
   const q = query(
-    collection(db, 'adminStaffChats', staffId, 'messages'),
-    orderBy('createdAt', 'asc'),
-    limit(limitCount)
+    collection(db, 'adminStaffChats', exactId, 'messages'),
+    limit(Math.max(1, limitCount))
   );
   return onSnapshot(
     q,
     (snap) => {
-      callback(snap.docs.map((d) => d.data() as AdminStaffChatMessage));
+      const normalized = snap.docs.map((d) =>
+        normalizeAdminStaffChatMessage(d.id, d.data() as Record<string, unknown>, exactId)
+      );
+      callback(normalizeAndSortChatMessages(normalized));
     },
     (err) => {
       console.warn('Admin-staff chat messages listener error:', err);
+      onError?.(err);
     }
   );
+}
+
+/**
+ * Attaches real-time `onSnapshot` listeners to one or more exact Firestore thread doc IDs
+ * matching a single staff member (e.g. primary docId + legacy email/case-variant docId) and
+ * emits a single deduplicated, chronologically sorted message stream.
+ */
+export function subscribeToAdminStaffChatMessagesMulti(
+  threadDocIds: string[],
+  callback: (messages: AdminStaffChatMessage[]) => void,
+  limitCount: number = 300,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const exactIds = uniqueNonEmptyExactIds(threadDocIds);
+  if (exactIds.length === 0) {
+    callback([]);
+    return () => {};
+  }
+  if (exactIds.length === 1) {
+    return subscribeToAdminStaffChatMessages(exactIds[0], callback, limitCount, onError);
+  }
+
+  const perThread = new Map<string, AdminStaffChatMessage[]>();
+  const resolved = new Set<string>();
+
+  const emitMerged = () => {
+    const combined: AdminStaffChatMessage[] = [];
+    for (const list of perThread.values()) {
+      combined.push(...list);
+    }
+    callback(normalizeAndSortChatMessages(combined));
+  };
+
+  const unsubs = exactIds.map((docId) =>
+    subscribeToAdminStaffChatMessages(
+      docId,
+      (msgs) => {
+        perThread.set(docId, msgs);
+        resolved.add(docId);
+        // Wait until at least one doc has messages or all docs have fired once to prevent blank flicker
+        if (msgs.length > 0 || resolved.size === exactIds.length) {
+          emitMerged();
+        }
+      },
+      limitCount,
+      (err) => {
+        resolved.add(docId);
+        if (resolved.size === exactIds.length) {
+          emitMerged();
+        }
+        onError?.(err);
+      }
+    )
+  );
+
+  return () => {
+    for (const u of unsubs) u();
+  };
 }
 
 export async function cloudMarkAdminStaffChatRead(
   staffId: string,
   readerRole: 'admin' | 'staff'
 ): Promise<void> {
-  if (!staffId) return;
-  const threadRef = doc(db, 'adminStaffChats', staffId);
+  const exactId = String(staffId || '').trim();
+  if (!exactId) return;
+  const threadRef = doc(db, 'adminStaffChats', exactId);
   try {
     const snap = await getDoc(threadRef);
     if (!snap.exists()) return;
+    const data = snap.data() as Record<string, unknown>;
     if (readerRole === 'admin') {
-      await updateDoc(threadRef, { unreadByAdminCount: 0 });
+      if (Number(data.unreadByAdminCount ?? 0) > 0) {
+        await updateDoc(threadRef, { unreadByAdminCount: 0 });
+      }
     } else {
-      await updateDoc(threadRef, { unreadByStaffCount: 0 });
+      if (Number(data.unreadByStaffCount ?? 0) > 0) {
+        await updateDoc(threadRef, { unreadByStaffCount: 0 });
+      }
     }
   } catch (err) {
     console.warn('Could not mark admin-staff chat read:', err);

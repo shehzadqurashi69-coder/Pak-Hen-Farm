@@ -1,7 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { AdminStaffChatThread, UserAccount } from '../types/farm';
 import { StaffAdminChatPanel } from './StaffAdminChatPanel';
-import { MessageSquare, Search, Image as ImageIcon, RefreshCw } from 'lucide-react';
+import {
+  buildUnifiedStaffInboxThreads,
+  normalizeParticipantKey,
+} from '../utils/staffInboxUtils';
+import { MessageSquare, Search, Image as ImageIcon, RefreshCw, AlertCircle, X } from 'lucide-react';
 
 interface AdminStaffInboxPanelProps {
   adminUser: UserAccount;
@@ -9,19 +13,10 @@ interface AdminStaffInboxPanelProps {
   threads: AdminStaffChatThread[];
   lang: 'en' | 'ur';
   isRefreshing: boolean;
+  errorMsg?: string | null;
+  onDismissError?: () => void;
   onRefresh: () => void;
-}
-
-interface UnifiedThreadItem {
-  staffId: string;
-  staffName: string;
-  staffEmail: string;
-  staffPhone: string;
-  staffProfilePhotoUrl?: string;
-  lastMessageText: string;
-  lastMessageHasImage?: boolean;
-  lastMessageAt?: string;
-  unreadByAdminCount: number;
+  onThreadUpdated?: (thread: AdminStaffChatThread) => void;
 }
 
 export const AdminStaffInboxPanel: React.FC<AdminStaffInboxPanelProps> = ({
@@ -30,77 +25,35 @@ export const AdminStaffInboxPanel: React.FC<AdminStaffInboxPanelProps> = ({
   threads,
   lang,
   isRefreshing,
+  errorMsg,
+  onDismissError,
   onRefresh,
+  onThreadUpdated,
 }) => {
   const isUr = lang === 'ur';
   const [search, setSearch] = useState('');
-  const [selectedStaffId, setSelectedStaffId] = useState<string | null>(null);
+  const [selectedCanonicalKey, setSelectedCanonicalKey] = useState<string | null>(null);
 
-  const unifiedThreads = useMemo<UnifiedThreadItem[]>(() => {
-    const map = new Map<string, UnifiedThreadItem>();
-
-    for (const t of threads) {
-      map.set(t.staffId, {
-        staffId: t.staffId,
-        staffName: t.staffName || t.staffEmail,
-        staffEmail: t.staffEmail,
-        staffPhone: t.staffPhone || '',
-        staffProfilePhotoUrl: t.staffProfilePhotoUrl,
-        lastMessageText: t.lastMessageText || '',
-        lastMessageHasImage: t.lastMessageHasImage,
-        lastMessageAt: t.lastMessageAt,
-        unreadByAdminCount: Number(t.unreadByAdminCount || 0),
-      });
-    }
-
-    for (const s of staffMembers) {
-      if (!s?.id || s.role !== 'staff') continue;
-      const existing = map.get(s.id);
-      if (existing) {
-        map.set(s.id, {
-          ...existing,
-          staffName: existing.staffName || s.fullName || s.email,
-          staffEmail: existing.staffEmail || s.email,
-          staffPhone: existing.staffPhone || s.phone || '',
-          staffProfilePhotoUrl: existing.staffProfilePhotoUrl || s.profilePhotoUrl,
-        });
-      } else {
-        map.set(s.id, {
-          staffId: s.id,
-          staffName: s.fullName || s.email,
-          staffEmail: s.email,
-          staffPhone: s.phone || '',
-          staffProfilePhotoUrl: s.profilePhotoUrl,
-          lastMessageText: '',
-          unreadByAdminCount: 0,
-        });
-      }
-    }
-
-    return Array.from(map.values()).sort((a, b) => {
-      if (b.unreadByAdminCount !== a.unreadByAdminCount) {
-        return b.unreadByAdminCount - a.unreadByAdminCount;
-      }
-      const timeA = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
-      const timeB = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
-      return timeB - timeA;
-    });
-  }, [threads, staffMembers]);
+  const unifiedThreads = useMemo(
+    () => buildUnifiedStaffInboxThreads(threads, staffMembers),
+    [threads, staffMembers]
+  );
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = normalizeParticipantKey(search);
     if (!q) return unifiedThreads;
     return unifiedThreads.filter(
       (t) =>
-        t.staffName.toLowerCase().includes(q) ||
-        t.staffEmail.toLowerCase().includes(q) ||
-        t.staffPhone.toLowerCase().includes(q) ||
-        t.staffId.toLowerCase().includes(q)
+        normalizeParticipantKey(t.staffName).includes(q) ||
+        normalizeParticipantKey(t.staffEmail).includes(q) ||
+        normalizeParticipantKey(t.staffPhone).includes(q) ||
+        normalizeParticipantKey(t.staffId).includes(q) ||
+        normalizeParticipantKey(t.threadDocId).includes(q)
     );
   }, [unifiedThreads, search]);
 
   const activeThread =
-    unifiedThreads.find((t) => t.staffId === selectedStaffId) || filtered[0] || null;
+    unifiedThreads.find((t) => t.canonicalKey === selectedCanonicalKey) || filtered[0] || null;
 
   return (
     <div data-testid="admin-staff-inbox-panel" className="space-y-4">
@@ -132,6 +85,27 @@ export const AdminStaffInboxPanel: React.FC<AdminStaffInboxPanelProps> = ({
         </button>
       </div>
 
+      {errorMsg && (
+        <div
+          role="alert"
+          data-testid="admin-staff-inbox-error"
+          className="flex items-start gap-2.5 rounded-2xl border border-rose-500/45 bg-rose-950/75 px-4 py-3 text-xs text-rose-100 shadow-lg"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+          <span className="flex-1 leading-relaxed font-medium">{errorMsg}</span>
+          {onDismissError && (
+            <button
+              type="button"
+              onClick={onDismissError}
+              className="text-rose-300 hover:text-white cursor-pointer"
+              aria-label="Dismiss error"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Left Thread List */}
         <div className="lg:col-span-4 rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/85 p-3.5 flex flex-col gap-3 max-h-[600px]">
@@ -153,13 +127,13 @@ export const AdminStaffInboxPanel: React.FC<AdminStaffInboxPanelProps> = ({
               </div>
             ) : (
               filtered.map((item) => {
-                const isSelected = activeThread?.staffId === item.staffId;
+                const isSelected = activeThread?.canonicalKey === item.canonicalKey;
                 return (
                   <button
-                    key={item.staffId}
+                    key={item.canonicalKey}
                     type="button"
                     data-testid={`admin-inbox-thread-${item.staffId}`}
-                    onClick={() => setSelectedStaffId(item.staffId)}
+                    onClick={() => setSelectedCanonicalKey(item.canonicalKey)}
                     className={`w-full text-left rounded-2xl border p-3 transition-all cursor-pointer flex items-start gap-2.5 ${
                       isSelected
                         ? 'border-[#d4af37] bg-[#d4af37]/15 shadow-md'
@@ -218,8 +192,9 @@ export const AdminStaffInboxPanel: React.FC<AdminStaffInboxPanelProps> = ({
         <div className="lg:col-span-8">
           {activeThread ? (
             <StaffAdminChatPanel
-              key={activeThread.staffId}
-              threadStaffId={activeThread.staffId}
+              key={activeThread.canonicalKey}
+              threadStaffId={activeThread.threadDocId}
+              candidateThreadDocIds={activeThread.candidateThreadDocIds}
               staffName={activeThread.staffName}
               staffEmail={activeThread.staffEmail}
               staffPhone={activeThread.staffPhone}
@@ -230,6 +205,7 @@ export const AdminStaffInboxPanel: React.FC<AdminStaffInboxPanelProps> = ({
               lang={lang}
               headerTitle={activeThread.staffName}
               headerSubtitle={`${activeThread.staffId} • ${activeThread.staffEmail}`}
+              onMessageSent={(res) => onThreadUpdated?.(res.thread)}
             />
           ) : (
             <div className="h-[400px] rounded-3xl border border-[#d4af37]/25 bg-[#051a10]/70 flex flex-col items-center justify-center gap-2 text-xs text-[#f4efe6]/60">

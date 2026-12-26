@@ -74,10 +74,12 @@ import {
   apiSyncSosEvaluationQueue,
   apiSubscribeAllStaffVerifications,
   apiSubscribeAdminStaffChats,
+  apiGetAdminStaffChats,
   apiGetAllStaffVerifications,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
+import { normalizeParticipantKey } from '../utils/staffInboxUtils';
 import { AppConfigVersionDoc } from '../utils/smartConfigCache';
 import { AdminDailyFarmRecordPanel } from './AdminDailyFarmRecordPanel';
 import { AdminTransparencyLedger } from './AdminTransparencyLedger';
@@ -216,6 +218,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   const [staffMembers, setStaffMembers] = useState<UserAccount[]>([]);
   const [staffVerifications, setStaffVerifications] = useState<StaffVerificationRecord[]>([]);
   const [staffChatThreads, setStaffChatThreads] = useState<AdminStaffChatThread[]>([]);
+  const [staffChatsError, setStaffChatsError] = useState<string | null>(null);
   const [agencyRequests, setAgencyRequests] = useState<AgencyRequest[]>([]);
   const [loading, setLoading] = useState(false);
   const [isRefreshingTab, setIsRefreshingTab] = useState(false);
@@ -527,8 +530,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             break;
           }
           case 'staff_inbox': {
-            const liveStaff = await apiGetStaffMembers(100, forceRefresh);
+            setStaffChatsError(null);
+            const [liveStaff, liveThreads] = await Promise.all([
+              apiGetStaffMembers(100, forceRefresh),
+              apiGetAdminStaffChats(250),
+            ]);
             setStaffMembers(liveStaff);
+            setStaffChatThreads(liveThreads);
             break;
           }
           case 'agency_requests': {
@@ -556,7 +564,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         setLoadedTabs((prev) => ({ ...prev, [tab]: true }));
       } catch (err: any) {
         console.error(`Error loading admin tab [${tab}]:`, err);
-        setTabError(getFriendlyErrorMessage(err, lang));
+        const friendly = getFriendlyErrorMessage(err, lang);
+        setTabError(friendly);
+        if (tab === 'staff_inbox') {
+          setStaffChatsError(friendly);
+        }
       } finally {
         inFlightTabRef.current[tab] = false;
         setLoading(false);
@@ -585,9 +597,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
     };
   }, [adminUser.id, adminUser.role]);
 
-  // Smart next-slot release scheduler (active 12:00 PM - 11:00 PM PKT on Days 1..7 with anti-dump pacing)
+  // Smart continuous next-slot release scheduler across all Admin views (PKT windows with anti-dump pacing)
   useEffect(() => {
-    if (activeTab !== 'manage_staff' && activeTab !== 'sos_inbox') return;
+    if (!adminUser?.id || adminUser.role !== 'admin') return;
     const delayMs = getNextEvaluationCheckDelayMs(evalBatchState, Date.now());
     if (delayMs === null) return;
 
@@ -598,7 +610,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         .then((res) => {
           if (cancelled) return;
           setEvalBatchState(res.batchState);
-          if (res.newlyReleasedCount > 0) {
+          if (res.newlyReleasedCount > 0 && (activeTab === 'manage_staff' || activeTab === 'sos_inbox')) {
             loadTabData(activeTab, true);
           }
         })
@@ -608,7 +620,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeTab, evalBatchState, loadTabData]);
+  }, [adminUser.id, adminUser.role, activeTab, evalBatchState, loadTabData]);
 
   // Bounded real-time listeners for Admin Alerts & Capital Exit Notices (surfaces existing active notices + live submissions/cancellations immediately)
   useEffect(() => {
@@ -639,9 +651,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       setStaffVerifications(liveVerifs);
     }, 150);
 
-    const unsubStaffChats = apiSubscribeAdminStaffChats((liveThreads) => {
-      setStaffChatThreads(liveThreads);
-    }, 100);
+    const unsubStaffChats = apiSubscribeAdminStaffChats(
+      (liveThreads) => {
+        setStaffChatsError(null);
+        setStaffChatThreads(liveThreads);
+      },
+      250,
+      (err) => {
+        setStaffChatsError(getFriendlyErrorMessage(err as any, lang));
+      }
+    );
 
     return () => {
       unsubAlerts();
@@ -2467,7 +2486,42 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           threads={staffChatThreads}
           lang={lang}
           isRefreshing={isRefreshingTab}
+          errorMsg={staffChatsError}
+          onDismissError={() => setStaffChatsError(null)}
           onRefresh={() => loadTabData('staff_inbox', true)}
+          onThreadUpdated={(updatedThread) => {
+            setStaffChatThreads((prev) => {
+              const targetKeys = new Set(
+                [
+                  updatedThread.docId,
+                  updatedThread.staffId,
+                  updatedThread.staffIdLower,
+                  updatedThread.staffEmail,
+                  updatedThread.staffEmailLower,
+                  ...(updatedThread.participantKeys || []),
+                ]
+                  .map((v) => normalizeParticipantKey(v))
+                  .filter(Boolean)
+              );
+              let replaced = false;
+              const next = prev.map((t) => {
+                const keys = [
+                  t.docId,
+                  t.staffId,
+                  t.staffIdLower,
+                  t.staffEmail,
+                  t.staffEmailLower,
+                  ...(t.participantKeys || []),
+                ].map((v) => normalizeParticipantKey(v));
+                if (keys.some((k) => k && targetKeys.has(k))) {
+                  replaced = true;
+                  return { ...t, ...updatedThread };
+                }
+                return t;
+              });
+              return replaced ? next : [updatedThread, ...prev];
+            });
+          }}
         />
       )}
 

@@ -1,13 +1,21 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { AdminStaffChatMessage } from '../types/farm';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { AdminStaffChatMessage, AdminStaffChatThread } from '../types/farm';
 import {
-  apiSubscribeAdminStaffChatMessages,
+  apiSubscribeAdminStaffChatMessagesMulti,
   apiSendAdminStaffChatMessage,
   apiMarkAdminStaffChatRead,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { uploadStaffImageWithProgress } from '../utils/staffMediaUpload';
 import { validateDirectChatMessageInput } from '../utils/staffVerificationRules';
+import {
+  mergeIncomingChatMessage,
+  mergeSnapshotWithLocalPending,
+  replaceOptimisticChatMessage,
+  markOptimisticChatMessageFailed,
+  normalizeParticipantKey,
+  uniqueNonEmptyExactIds,
+} from '../utils/staffInboxUtils';
 import {
   Send,
   ImagePlus,
@@ -17,10 +25,13 @@ import {
   MessageSquare,
   CheckCheck,
   ZoomIn,
+  Clock,
+  RotateCcw,
 } from 'lucide-react';
 
 interface StaffAdminChatPanelProps {
   threadStaffId: string;
+  candidateThreadDocIds?: string[];
   staffName: string;
   staffEmail: string;
   staffPhone: string;
@@ -32,10 +43,12 @@ interface StaffAdminChatPanelProps {
   headerTitle?: string;
   headerSubtitle?: string;
   compactHeight?: boolean;
+  onMessageSent?: (res: { message: AdminStaffChatMessage; thread: AdminStaffChatThread }) => void;
 }
 
 export const StaffAdminChatPanel: React.FC<StaffAdminChatPanelProps> = ({
   threadStaffId,
+  candidateThreadDocIds,
   staffName,
   staffEmail,
   staffPhone,
@@ -47,6 +60,7 @@ export const StaffAdminChatPanel: React.FC<StaffAdminChatPanelProps> = ({
   headerTitle,
   headerSubtitle,
   compactHeight = false,
+  onMessageSent,
 }) => {
   const isUr = lang === 'ur';
   const [messages, setMessages] = useState<AdminStaffChatMessage[]>([]);
@@ -65,28 +79,57 @@ export const StaffAdminChatPanel: React.FC<StaffAdminChatPanelProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const localPendingRef = useRef<AdminStaffChatMessage[]>([]);
+  const prevThreadKeyRef = useRef<string>('');
+
+  const exactDocIds = useMemo(
+    () => uniqueNonEmptyExactIds([threadStaffId, ...(candidateThreadDocIds || [])]),
+    [threadStaffId, candidateThreadDocIds]
+  );
+  const subscriptionKey = exactDocIds.join('||');
+  const primaryThreadDocId = exactDocIds[0] || '';
 
   useEffect(() => {
-    setLoading(true);
-    setMessages([]);
-    if (!threadStaffId) {
+    const isThreadSwitch = prevThreadKeyRef.current !== primaryThreadDocId;
+    prevThreadKeyRef.current = primaryThreadDocId;
+
+    if (isThreadSwitch) {
+      setLoading(true);
+      setMessages([]);
+      setErrorMsg(null);
+      localPendingRef.current = [];
+    }
+
+    if (exactDocIds.length === 0) {
       setLoading(false);
       return;
     }
 
-    const unsub = apiSubscribeAdminStaffChatMessages(
-      threadStaffId,
+    const unsub = apiSubscribeAdminStaffChatMessagesMulti(
+      exactDocIds,
       (liveMsgs) => {
-        setMessages(liveMsgs);
+        const { merged, remainingPending } = mergeSnapshotWithLocalPending(
+          liveMsgs,
+          localPendingRef.current
+        );
+        localPendingRef.current = remainingPending;
+        setMessages(merged);
         setLoading(false);
-        // Clear unread count whenever viewer has this thread actively open
-        apiMarkAdminStaffChatRead(threadStaffId, viewerRole).catch(() => {});
+        // Clear unread counts on matching exact docs when viewer has this thread open
+        for (const docId of exactDocIds) {
+          apiMarkAdminStaffChatRead(docId, viewerRole).catch(() => {});
+        }
       },
-      150
+      300,
+      (err) => {
+        setLoading(false);
+        setErrorMsg(getFriendlyErrorMessage(err as any, lang));
+      }
     );
 
     return () => unsub();
-  }, [threadStaffId, viewerRole]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subscriptionKey, viewerRole]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -117,6 +160,85 @@ export const StaffAdminChatPanel: React.FC<StaffAdminChatPanelProps> = ({
     }
   };
 
+  const dispatchChatMessage = async (payload: {
+    text: string;
+    imageUrl?: string;
+    imageSizeBytes?: number;
+    existingOptimisticId?: string;
+  }) => {
+    setErrorMsg(null);
+    const targetThreadId = primaryThreadDocId || threadStaffId;
+    const nowIso = new Date().toISOString();
+    const optimisticId =
+      payload.existingOptimisticId ||
+      'OPT-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100 + Math.random() * 900);
+
+    const optimisticMsg: AdminStaffChatMessage = {
+      id: optimisticId,
+      threadStaffId: targetThreadId,
+      threadStaffIdLower: normalizeParticipantKey(targetThreadId),
+      senderRole: viewerRole,
+      senderId,
+      senderIdLower: normalizeParticipantKey(senderId),
+      senderName,
+      text: payload.text,
+      imageUrl: payload.imageUrl,
+      imageSizeBytes: payload.imageSizeBytes,
+      createdAt: nowIso,
+      deliveryStatus: 'sending',
+    };
+
+    // Immediately show optimistic bubble and clear draft on fresh sends
+    localPendingRef.current = payload.existingOptimisticId
+      ? localPendingRef.current.map((m) =>
+          m.id === optimisticId ? { ...m, deliveryStatus: 'sending' as const } : m
+        )
+      : mergeIncomingChatMessage(localPendingRef.current, optimisticMsg);
+    setMessages((prev) =>
+      payload.existingOptimisticId
+        ? prev.map((m) => (m.id === optimisticId ? { ...m, deliveryStatus: 'sending' as const } : m))
+        : mergeIncomingChatMessage(prev, optimisticMsg)
+    );
+    setLoading(false);
+    if (!payload.existingOptimisticId) {
+      setDraftText('');
+      setPendingImage(null);
+    }
+
+    setSending(true);
+    try {
+      const res = await apiSendAdminStaffChatMessage({
+        threadStaffId: targetThreadId,
+        staffName,
+        staffEmail,
+        staffPhone,
+        staffProfilePhotoUrl,
+        senderRole: viewerRole,
+        senderId,
+        senderName,
+        text: payload.text,
+        imageUrl: payload.imageUrl,
+        imageSizeBytes: payload.imageSizeBytes,
+      });
+      localPendingRef.current = replaceOptimisticChatMessage(
+        localPendingRef.current,
+        optimisticId,
+        res.message
+      );
+      setMessages((prev) => replaceOptimisticChatMessage(prev, optimisticId, res.message));
+      onMessageSent?.(res);
+    } catch (err: any) {
+      localPendingRef.current = markOptimisticChatMessageFailed(
+        localPendingRef.current,
+        optimisticId
+      );
+      setMessages((prev) => markOptimisticChatMessageFailed(prev, optimisticId));
+      setErrorMsg(getFriendlyErrorMessage(err, lang));
+    } finally {
+      setSending(false);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -130,28 +252,21 @@ export const StaffAdminChatPanel: React.FC<StaffAdminChatPanelProps> = ({
       return;
     }
 
-    setSending(true);
-    try {
-      await apiSendAdminStaffChatMessage({
-        threadStaffId,
-        staffName,
-        staffEmail,
-        staffPhone,
-        staffProfilePhotoUrl,
-        senderRole: viewerRole,
-        senderId,
-        senderName,
-        text: check.cleanText,
-        imageUrl: check.cleanImageUrl,
-        imageSizeBytes: pendingImage?.sizeBytes,
-      });
-      setDraftText('');
-      setPendingImage(null);
-    } catch (err: any) {
-      setErrorMsg(getFriendlyErrorMessage(err, lang));
-    } finally {
-      setSending(false);
-    }
+    await dispatchChatMessage({
+      text: check.cleanText,
+      imageUrl: check.cleanImageUrl,
+      imageSizeBytes: pendingImage?.sizeBytes,
+    });
+  };
+
+  const handleRetryMessage = async (msg: AdminStaffChatMessage) => {
+    if (sending) return;
+    await dispatchChatMessage({
+      text: msg.text || '',
+      imageUrl: msg.imageUrl,
+      imageSizeBytes: msg.imageSizeBytes,
+      existingOptimisticId: msg.id,
+    });
   };
 
   return (
@@ -269,7 +384,7 @@ export const StaffAdminChatPanel: React.FC<StaffAdminChatPanelProps> = ({
                   )}
 
                   <div
-                    className={`flex items-center justify-end gap-1 text-[10px] ${
+                    className={`flex items-center justify-end gap-1.5 text-[10px] ${
                       isMine ? 'text-[#051a10]/70' : 'text-[#f4efe6]/55'
                     }`}
                   >
@@ -281,7 +396,26 @@ export const StaffAdminChatPanel: React.FC<StaffAdminChatPanelProps> = ({
                           })
                         : ''}
                     </span>
-                    {isMine && <CheckCheck className="h-3 w-3" />}
+                    {isMine && msg.deliveryStatus === 'sending' && (
+                      <span className="inline-flex items-center gap-0.5 font-bold opacity-80">
+                        <Clock className="h-3 w-3 animate-pulse" />
+                        <span>{isUr ? 'بھیجا جا رہا ہے' : 'Sending'}</span>
+                      </span>
+                    )}
+                    {isMine && msg.deliveryStatus === 'failed' && (
+                      <button
+                        type="button"
+                        onClick={() => handleRetryMessage(msg)}
+                        disabled={sending}
+                        className="inline-flex items-center gap-1 rounded-md bg-rose-700 px-1.5 py-0.5 text-[10px] font-black text-white hover:bg-rose-600 cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        <span>{isUr ? 'دوبارہ کوشش' : 'Failed • Retry'}</span>
+                      </button>
+                    )}
+                    {isMine && msg.deliveryStatus !== 'sending' && msg.deliveryStatus !== 'failed' && (
+                      <CheckCheck className="h-3 w-3" />
+                    )}
                   </div>
                 </div>
               </div>
