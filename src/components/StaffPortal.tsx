@@ -46,6 +46,9 @@ import {
   STAFF_INVITE_COMMISSION_RATE_PCT,
   STAFF_SOS_SOLVED_BONUS_PKR,
   STAFF_MIN_WITHDRAWAL_PKR,
+  STAFF_WITHDRAWAL_WINDOW_LOCKED_EN,
+  STAFF_WITHDRAWAL_WINDOW_LOCKED_UR,
+  getStaffWithdrawalDateWindow,
   StaffPayoutMethod,
   normalizeTicketMessages,
   evaluateStaffTicketAccess,
@@ -607,7 +610,30 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     }
   };
 
+  const [withdrawDateNowMs, setWithdrawDateNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setWithdrawDateNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const staffWithdrawalWindow = useMemo(
+    () => getStaffWithdrawalDateWindow(withdrawDateNowMs),
+    [withdrawDateNowMs]
+  );
+
   const handleOpenWithdrawModal = () => {
+    const currentWindow = getStaffWithdrawalDateWindow(Date.now());
+    setWithdrawDateNowMs(Date.now());
+    if (!currentWindow.isOpen) {
+      setFeedbackBanner({
+        type: 'error',
+        text: isUr
+          ? `${STAFF_WITHDRAWAL_WINDOW_LOCKED_UR} اگلی مقررہ تاریخ: ${currentWindow.nextEligibleDateLabelUr}۔`
+          : `${STAFF_WITHDRAWAL_WINDOW_LOCKED_EN} Next eligible date: ${currentWindow.nextEligibleDateLabelEn}.`,
+      });
+      return;
+    }
+
     setWithdrawModalError(null);
     if (!withdrawAccountNumber.trim()) {
       setWithdrawAccountNumber(staffUser.easypaisaNumber || staffUser.phone || '');
@@ -630,14 +656,27 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
         payoutMethod: withdrawPayoutMethod,
         accountNumber: withdrawAccountNumber,
         accountTitle: withdrawAccountTitle,
+        nowMs: withdrawDateNowMs,
       }),
-    [staffUser, withdrawAmount, withdrawPayoutMethod, withdrawAccountNumber, withdrawAccountTitle]
+    [staffUser, withdrawAmount, withdrawPayoutMethod, withdrawAccountNumber, withdrawAccountTitle, withdrawDateNowMs]
   );
 
   const handleSubmitStaffWithdraw = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmittingWithdraw) return;
     setWithdrawModalError(null);
+
+    const submitNowMs = Date.now();
+    const currentWindow = getStaffWithdrawalDateWindow(submitNowMs);
+    setWithdrawDateNowMs(submitNowMs);
+    if (!currentWindow.isOpen) {
+      setWithdrawModalError(
+        isUr
+          ? `${STAFF_WITHDRAWAL_WINDOW_LOCKED_UR} اگلی مقررہ تاریخ: ${currentWindow.nextEligibleDateLabelUr}۔`
+          : `${STAFF_WITHDRAWAL_WINDOW_LOCKED_EN} Next eligible date: ${currentWindow.nextEligibleDateLabelEn}.`
+      );
+      return;
+    }
 
     if (walletSyncStatus === 'syncing') {
       setWithdrawModalError(
@@ -654,6 +693,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       payoutMethod: withdrawPayoutMethod,
       accountNumber: withdrawAccountNumber,
       accountTitle: withdrawAccountTitle,
+      nowMs: submitNowMs,
     });
 
     if (!plan.valid) {
@@ -1003,13 +1043,58 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
           <button
             type="button"
             data-testid="staff-open-withdraw-btn"
+            disabled={!staffWithdrawalWindow.isOpen}
             onClick={handleOpenWithdrawModal}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-5 py-3 text-xs sm:text-sm font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-95 transition-all cursor-pointer shrink-0"
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-5 py-3 text-xs sm:text-sm font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-95 transition-all cursor-pointer shrink-0 disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
           >
-            <ArrowDownToLine className="h-4 w-4" />
-            <span>{isUr ? 'رقم نکلوائیں (Withdraw)' : 'Withdraw'}</span>
+            {staffWithdrawalWindow.isOpen ? (
+              <ArrowDownToLine className="h-4 w-4" />
+            ) : (
+              <Lock className="h-4 w-4" />
+            )}
+            <span>
+              {staffWithdrawalWindow.isOpen
+                ? isUr
+                  ? 'رقم نکلوائیں (Withdraw)'
+                  : 'Withdraw'
+                : isUr
+                ? 'نکلوائی بند ہے'
+                : 'Withdraw Locked'}
+            </span>
           </button>
         </div>
+
+        {/* Staff Monthly Withdrawal Schedule Notice (15th & 25th PKT Only) */}
+        {!staffWithdrawalWindow.isOpen ? (
+          <div
+            data-testid="staff-withdraw-locked-notice"
+            className="mt-3 flex items-start gap-2.5 rounded-2xl border border-amber-400/45 bg-amber-950/50 px-4 py-3 text-xs text-amber-100"
+          >
+            <Clock className="h-4 w-4 shrink-0 text-amber-300 mt-0.5" />
+            <div className="space-y-0.5 leading-relaxed">
+              <p className="font-bold text-amber-200">
+                {isUr ? STAFF_WITHDRAWAL_WINDOW_LOCKED_UR : STAFF_WITHDRAWAL_WINDOW_LOCKED_EN}
+              </p>
+              <p className="text-[11px] text-amber-100/80 font-mono">
+                {isUr
+                  ? `اگلی مقررہ نکلوائی تاریخ: ${staffWithdrawalWindow.nextEligibleDateLabelUr}`
+                  : `Next eligible withdrawal date: ${staffWithdrawalWindow.nextEligibleDateLabelEn}`}
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div
+            data-testid="staff-withdraw-open-notice"
+            className="mt-3 flex items-center gap-2 rounded-2xl border border-emerald-400/40 bg-emerald-950/45 px-4 py-2.5 text-xs text-emerald-200"
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span className="font-bold">
+              {isUr
+                ? `آج (${staffWithdrawalWindow.pktDateStr} PKT) اسٹاف نکلوائی کھلی ہے۔`
+                : `Staff withdrawals are open today (${staffWithdrawalWindow.pktDateStr} PKT).`}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Staff Portal Section Navigation */}
@@ -1826,6 +1911,25 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
               </div>
             </div>
 
+            {!staffWithdrawalWindow.isOpen && (
+              <div
+                data-testid="staff-withdraw-modal-locked-notice"
+                className="flex items-start gap-2 rounded-2xl border border-amber-400/45 bg-amber-950/60 p-3 text-xs text-amber-100"
+              >
+                <Clock className="h-4 w-4 shrink-0 text-amber-300 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-bold text-amber-200">
+                    {isUr ? STAFF_WITHDRAWAL_WINDOW_LOCKED_UR : STAFF_WITHDRAWAL_WINDOW_LOCKED_EN}
+                  </p>
+                  <p className="text-[11px] text-amber-100/80 font-mono">
+                    {isUr
+                      ? `اگلی مقررہ نکلوائی تاریخ: ${staffWithdrawalWindow.nextEligibleDateLabelUr}`
+                      : `Next eligible withdrawal date: ${staffWithdrawalWindow.nextEligibleDateLabelEn}`}
+                  </p>
+                </div>
+              </div>
+            )}
+
             {withdrawModalError && (
               <div className="flex items-start gap-2 rounded-2xl border border-rose-500/50 bg-rose-950/70 p-3 text-xs text-rose-100">
                 <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
@@ -1948,13 +2052,22 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
               <button
                 type="submit"
                 data-testid="staff-submit-withdraw-btn"
-                disabled={isSubmittingWithdraw || combinedWithdrawableBalance < STAFF_MIN_WITHDRAWAL_PKR}
+                disabled={
+                  !staffWithdrawalWindow.isOpen ||
+                  isSubmittingWithdraw ||
+                  combinedWithdrawableBalance < STAFF_MIN_WITHDRAWAL_PKR
+                }
                 className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#d4af37] via-[#f3df88] to-[#d4af37] px-5 py-3 text-sm font-black text-[#051a10] shadow-lg shadow-[#d4af37]/25 hover:brightness-105 active:scale-98 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {isSubmittingWithdraw ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
                     <span>{isUr ? 'درخواست جمع ہو رہی ہے...' : 'Submitting Request...'}</span>
+                  </>
+                ) : !staffWithdrawalWindow.isOpen ? (
+                  <>
+                    <Lock className="h-4 w-4" />
+                    <span>{isUr ? 'نکلوائی صرف 15 اور 25 کو کھلتی ہے' : 'Withdrawals Locked (15th & 25th Only)'}</span>
                   </>
                 ) : (
                   <>

@@ -13,6 +13,79 @@ import { SupportTicket, SupportTicketMessage, UserAccount } from '../types/farm'
 
 export const STAFF_INVITE_COMMISSION_RATE_PCT = 30;
 export const STAFF_SOS_SOLVED_BONUS_PKR = 50;
+export const STAFF_WITHDRAWAL_ALLOWED_DAYS = [15, 25] as const;
+export const STAFF_WITHDRAWAL_WINDOW_LOCKED_EN =
+  'Staff withdrawals are only open on the 15th and 25th of every month.';
+export const STAFF_WITHDRAWAL_WINDOW_LOCKED_UR =
+  'اسٹاف کی نکلوائی صرف ہر ماہ کی 15 اور 25 تاریخ کو کھلتی ہے۔';
+
+const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
+const MONTH_NAMES_EN = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+const MONTH_NAMES_UR = [
+  'جنوری', 'فروری', 'مارچ', 'اپریل', 'مئی', 'جون',
+  'جولائی', 'اگست', 'ستمبر', 'اکتوبر', 'نومبر', 'دسمبر',
+];
+
+export interface StaffWithdrawalDateWindow {
+  isOpen: boolean;
+  pktDay: number; // 1..31 in Asia/Karachi (UTC+5)
+  pktDateStr: string; // YYYY-MM-DD in PKT
+  nextEligibleDateIso: string; // YYYY-MM-DD in PKT
+  nextEligibleDateLabelEn: string; // e.g. "January 15, 2027 (PKT)"
+  nextEligibleDateLabelUr: string; // e.g. "15 جنوری 2027 (PKT)"
+}
+
+/**
+ * Evaluates whether staff withdrawals are currently open in PKT (Asia/Karachi, UTC+5).
+ * Strictly open ONLY when day of month in PKT === 15 or day === 25.
+ * Does NOT apply to regular investor/user withdrawals.
+ */
+export function getStaffWithdrawalDateWindow(nowMs: number = Date.now()): StaffWithdrawalDateWindow {
+  const pkt = new Date(nowMs + PKT_OFFSET_MS);
+  const year = pkt.getUTCFullYear();
+  const monthIdx = pkt.getUTCMonth(); // 0..11
+  const day = pkt.getUTCDate(); // 1..31
+  const pktDateStr = `${year}-${String(monthIdx + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const isOpen = day === 15 || day === 25;
+
+  let nextYear = year;
+  let nextMonthIdx = monthIdx;
+  let nextDay = 15;
+
+  if (day < 15) {
+    nextDay = 15;
+  } else if (day === 15) {
+    nextDay = 15;
+  } else if (day < 25) {
+    nextDay = 25;
+  } else if (day === 25) {
+    nextDay = 25;
+  } else {
+    nextDay = 15;
+    if (monthIdx === 11) {
+      nextMonthIdx = 0;
+      nextYear = year + 1;
+    } else {
+      nextMonthIdx = monthIdx + 1;
+    }
+  }
+
+  const nextEligibleDateIso = `${nextYear}-${String(nextMonthIdx + 1).padStart(2, '0')}-${String(nextDay).padStart(2, '0')}`;
+  const nextEligibleDateLabelEn = `${MONTH_NAMES_EN[nextMonthIdx]} ${nextDay}, ${nextYear} (PKT)`;
+  const nextEligibleDateLabelUr = `${nextDay} ${MONTH_NAMES_UR[nextMonthIdx]} ${nextYear} (PKT)`;
+
+  return {
+    isOpen,
+    pktDay: day,
+    pktDateStr,
+    nextEligibleDateIso,
+    nextEligibleDateLabelEn,
+    nextEligibleDateLabelUr,
+  };
+}
 
 /**
  * Normalizes Pakistani & international phone inputs (e.g. "+92 300-1234567", "0300 123 4567")
@@ -466,6 +539,7 @@ export function evaluateStaffWithdrawalRequest(params: {
   payoutMethod: StaffPayoutMethod;
   accountNumber: string;
   accountTitle: string;
+  nowMs?: number;
 }): StaffWithdrawalPlan {
   const breakdown = getStaffWalletBreakdown(params.staffUser);
   const requestedAmount = Math.round(Number(params.amount) || 0);
@@ -503,6 +577,14 @@ export function evaluateStaffWithdrawalRequest(params: {
     return fail(
       'Your staff account is currently inactive or suspended. Withdrawals are locked.',
       'آپ کا اسٹاف اکاؤنٹ فی الحال غیر فعال یا معطل ہے۔ نکلوائی بند ہے۔'
+    );
+  }
+
+  const dateWindow = getStaffWithdrawalDateWindow(params.nowMs ?? Date.now());
+  if (!dateWindow.isOpen) {
+    return fail(
+      `${STAFF_WITHDRAWAL_WINDOW_LOCKED_EN} Next eligible date: ${dateWindow.nextEligibleDateLabelEn}.`,
+      `${STAFF_WITHDRAWAL_WINDOW_LOCKED_UR} اگلی مقررہ تاریخ: ${dateWindow.nextEligibleDateLabelUr}۔`
     );
   }
 

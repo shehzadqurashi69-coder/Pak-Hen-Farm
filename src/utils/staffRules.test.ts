@@ -17,6 +17,8 @@ import {
   getStaffWalletBreakdown,
   evaluateStaffWithdrawalRequest,
   computeStaffWithdrawalRefundBalances,
+  getStaffWithdrawalDateWindow,
+  STAFF_WITHDRAWAL_WINDOW_LOCKED_EN,
 } from './staffRules';
 import { SupportTicket } from '../types/farm';
 
@@ -242,6 +244,8 @@ test('7. Staff combined withdrawable balance & deduction validate cleanly across
   assert.equal(breakdown1.sosWalletBalance, 150);
   assert.equal(breakdown1.combinedWithdrawableBalance, 150);
 
+  const openDayMs = Date.parse('2026-12-15T12:00:00+05:00');
+
   // Exceeding combined balance is rejected
   const overPlan = evaluateStaffWithdrawalRequest({
     staffUser: staffActor,
@@ -249,6 +253,7 @@ test('7. Staff combined withdrawable balance & deduction validate cleanly across
     payoutMethod: 'JazzCash',
     accountNumber: '03001234567',
     accountTitle: 'Bilal Staff',
+    nowMs: openDayMs,
   });
   assert.equal(overPlan.valid, false);
   assert.match(overPlan.errorEn || '', /150/);
@@ -260,16 +265,18 @@ test('7. Staff combined withdrawable balance & deduction validate cleanly across
     payoutMethod: 'Easypaisa',
     accountNumber: '03001234567',
     accountTitle: 'Bilal Staff',
+    nowMs: openDayMs,
   });
   assert.equal(belowMin.valid, false);
 
-  // Valid Rs. 150 withdrawal from SOS Bonus Wallet
+  // Valid Rs. 150 withdrawal from SOS Bonus Wallet on 15th PKT
   const okSosOnly = evaluateStaffWithdrawalRequest({
     staffUser: staffActor,
     amount: 150,
     payoutMethod: 'JazzCash',
     accountNumber: '03001234567',
     accountTitle: 'Bilal Staff',
+    nowMs: openDayMs,
   });
   assert.equal(okSosOnly.valid, true);
   assert.equal(okSosOnly.deductedFromSosWallet, 150);
@@ -277,7 +284,7 @@ test('7. Staff combined withdrawable balance & deduction validate cleanly across
   assert.equal(okSosOnly.nextSosWalletBalance, 0);
   assert.equal(okSosOnly.nextInviteWalletBalance, 0);
 
-  // Combined withdrawal spanning both wallets (Invite Rs. 300 + SOS Rs. 150 = Rs. 450, withdraw Rs. 400)
+  // Combined withdrawal spanning both wallets (Invite Rs. 300 + SOS Rs. 150 = Rs. 450, withdraw Rs. 400) on 25th PKT
   const mixedStaff = {
     ...staffActor,
     staffInviteWalletBalance: 300,
@@ -289,6 +296,7 @@ test('7. Staff combined withdrawable balance & deduction validate cleanly across
     payoutMethod: 'Easypaisa',
     accountNumber: '03119876543',
     accountTitle: 'Bilal Staff',
+    nowMs: Date.parse('2026-12-25T15:00:00+05:00'),
   });
   assert.equal(okCombined.valid, true);
   assert.equal(okCombined.combinedBalanceBefore, 450);
@@ -310,6 +318,42 @@ test('8. Rejecting a pending staff withdrawal restores exact deducted amounts ba
   assert.equal(refunded.inviteWalletBalance, 300);
   assert.equal(refunded.sosWalletBalance, 175);
   assert.equal(refunded.combinedWithdrawableBalance, 475);
+});
+
+test('9. Staff withdrawals strictly enforce 15th and 25th PKT (Asia/Karachi) and compute next eligible date', () => {
+  // PKT midnight boundaries for 15th (UTC+5: 2026-12-14T19:00:00Z == 2026-12-15 00:00:00 PKT)
+  assert.equal(getStaffWithdrawalDateWindow(Date.parse('2026-12-14T18:59:59Z')).isOpen, false);
+  assert.equal(getStaffWithdrawalDateWindow(Date.parse('2026-12-14T18:59:59Z')).nextEligibleDateLabelEn, 'December 15, 2026 (PKT)');
+  assert.equal(getStaffWithdrawalDateWindow(Date.parse('2026-12-14T19:00:00Z')).isOpen, true);
+  assert.equal(getStaffWithdrawalDateWindow(Date.parse('2026-12-15T18:59:59Z')).isOpen, true);
+  assert.equal(getStaffWithdrawalDateWindow(Date.parse('2026-12-15T19:00:00Z')).isOpen, false);
+  assert.equal(getStaffWithdrawalDateWindow(Date.parse('2026-12-15T19:00:00Z')).nextEligibleDateLabelEn, 'December 25, 2026 (PKT)');
+
+  // 25th open window & Dec -> Jan year rollover
+  assert.equal(getStaffWithdrawalDateWindow(Date.parse('2026-12-25T10:00:00+05:00')).isOpen, true);
+  const dec27 = getStaffWithdrawalDateWindow(Date.parse('2026-12-27T11:02:54-08:00'));
+  assert.equal(dec27.isOpen, false);
+  assert.equal(dec27.pktDateStr, '2026-12-28'); // 2026-12-27 11:02 PST == 2026-12-28 00:02 PKT
+  assert.equal(dec27.nextEligibleDateLabelEn, 'January 15, 2027 (PKT)');
+
+  // evaluateStaffWithdrawalRequest rejects on locked day even with sufficient balance
+  const blocked = evaluateStaffWithdrawalRequest({
+    staffUser: {
+      role: 'staff',
+      staffActive: true,
+      status: 'active',
+      staffInviteWalletBalance: 500,
+      staffSosWalletBalance: 500,
+    },
+    amount: 200,
+    payoutMethod: 'JazzCash',
+    accountNumber: '03001234567',
+    accountTitle: 'Bilal Staff',
+    nowMs: Date.parse('2026-12-27T12:00:00+05:00'),
+  });
+  assert.equal(blocked.valid, false);
+  assert.ok((blocked.errorEn || '').includes(STAFF_WITHDRAWAL_WINDOW_LOCKED_EN));
+  assert.ok((blocked.errorEn || '').includes('January 15, 2027 (PKT)'));
 });
 
 

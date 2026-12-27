@@ -172,6 +172,8 @@ import {
 import {
   STAFF_INVITE_COMMISSION_RATE_PCT,
   STAFF_SOS_SOLVED_BONUS_PKR,
+  STAFF_WITHDRAWAL_WINDOW_LOCKED_EN,
+  getStaffWithdrawalDateWindow,
   normalizeStaffPhone,
   looksLikePhoneIdentifier,
   validateStaffRegistrationInput,
@@ -1822,14 +1824,22 @@ export async function cloudRequestStaffWithdrawal(
     accountTitle: string;
   }
 ): Promise<{ withdrawal: WithdrawalRequest; updatedUser: UserAccount }> {
+  const nowMs = Date.now();
+  const dateWindow = getStaffWithdrawalDateWindow(nowMs);
+  if (!dateWindow.isOpen) {
+    throw new Error(
+      `${STAFF_WITHDRAWAL_WINDOW_LOCKED_EN} Next eligible date: ${dateWindow.nextEligibleDateLabelEn}.`
+    );
+  }
+
   const userRef = doc(db, 'users', staffUser.id);
   const wId =
     'SWDR-' +
-    Date.now().toString(36).toUpperCase() +
+    nowMs.toString(36).toUpperCase() +
     '-' +
     Math.floor(100 + Math.random() * 900);
   const wRef = doc(db, 'withdrawals', wId);
-  const nowStr = new Date().toISOString();
+  const nowStr = new Date(nowMs).toISOString();
 
   let createdWithdrawal: WithdrawalRequest | null = null;
   let finalUpdatedUser: UserAccount | null = null;
@@ -1847,6 +1857,7 @@ export async function cloudRequestStaffWithdrawal(
       payoutMethod: params.payoutMethod,
       accountNumber: params.accountNumber,
       accountTitle: params.accountTitle,
+      nowMs,
     });
 
     if (!plan.valid) {
