@@ -333,6 +333,9 @@ export interface SupportTicket {
   evalFollowUpSentAt?: string;
   // Dynamic per-staff personal daily staggered SOS quota ownership (strictly isolated to this staff + Admin)
   personalQuotaForStaffId?: string;
+  personalQuotaForStaffEmailLower?: string;
+  assignedStaffEmailLower?: string;
+  solvedByStaffIdLower?: string;
   personalQuotaDate?: string; // YYYY-MM-DD in PKT
   personalQuotaSlot?: number; // 1-indexed slot
   sosRewardRateApplied?: number; // Exact per-ticket reward rate credited when solved
@@ -344,6 +347,7 @@ export interface PersonalStaffQuotaState {
   date: string; // YYYY-MM-DD in PKT (Asia/Karachi)
   dailyQuota: number; // Configured quota (1..200)
   releasedSlots: number[]; // Unique 1..dailyQuota slots already released today
+  quotaActivatedAt?: string; // ISO timestamp when current quota became active (supports mid-day start)
   lastTicketReleasedAt?: string; // ISO timestamp for anti-dump cooldown
   lastSyncedAt?: string;
   createdAt: string;

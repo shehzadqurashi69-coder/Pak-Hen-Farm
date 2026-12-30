@@ -6,6 +6,7 @@ import {
 } from '../types/farm';
 import {
   apiRegisterStaffMember,
+  apiSyncPersonalStaffQueue,
   apiUpdateStaffSettings,
   getFriendlyErrorMessage,
 } from '../services/api';
@@ -127,6 +128,9 @@ const StaffDirectoryRow: React.FC<StaffDirectoryRowProps> = ({
         statusReason: validation.cleanStatusReason,
       });
       onStaffUpdated(updated);
+      if (validation.controlState === 'active' && validation.cleanDailyQuota > 0) {
+        apiSyncPersonalStaffQueue(updated).catch(() => {});
+      }
       setRateDraft(String(validation.cleanRewardRate));
       setQuotaDraft(String(validation.cleanDailyQuota));
       setStatusDraft(validation.controlState);

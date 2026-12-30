@@ -4,12 +4,13 @@ import {
   SupportTicket,
   WithdrawalRequest,
   SosEvaluationBatchState,
+  PersonalStaffQuotaState,
   StaffVerificationRecord,
   AdminStaffChatThread,
 } from '../types/farm';
 import {
-  apiGetAdminTickets,
-  apiSubscribeTickets,
+  apiGetStaffTickets,
+  apiSubscribeStaffTickets,
   apiMarkTicketSeenByStaff,
   apiStaffOpenAndLockTicket,
   apiStaffReplyTicket,
@@ -22,7 +23,7 @@ import {
   apiTriggerEvalUserFollowUp,
   apiSubscribeStaffVerification,
   apiSubscribeAdminStaffChatThread,
-  apiGetAdminStaffChats,
+  apiGetOwnAdminStaffChatThreads,
   getFriendlyErrorMessage,
 } from '../services/api';
 import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
@@ -222,21 +223,22 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     async (forceRefresh: boolean = false) => {
       setLoadingTickets(true);
       try {
-        const list = await apiGetAdminTickets(450, forceRefresh);
-        const sorted = [...list].sort(
-          (a, b) =>
-            new Date(b.lastActivityAt || b.createdAt || 0).getTime() -
-            new Date(a.lastActivityAt || a.createdAt || 0).getTime()
-        );
-        setTickets(sorted);
-        // Never auto-open an unassigned or locked-to-other ticket on load.
-        // Keep the current isolated chat open ONLY if this staff still owns it (or it is an openable solved chat).
+        const list = await apiGetStaffTickets(staffUser, forceRefresh);
+        const scoped = list
+          .filter((t) => isTicketVisibleToStaff(t, staffUser))
+          .sort(
+            (a, b) =>
+              parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
+              parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
+          );
+        setTickets(scoped);
+        // Keep the current isolated chat open ONLY if this staff still owns it (or it is an openable solved chat owned by them).
         setSelectedTicketId((prev) => {
           if (!prev) return null;
-          const found = sorted.find((t) => t.id === prev);
+          const found = scoped.find((t) => t.id === prev);
           if (!found) return null;
           const acc = evaluateStaffTicketAccess(found, staffUser);
-          if (!acc.canOpen || (acc.isUnassigned && !acc.isSolved)) return null;
+          if (!acc.canOpen || acc.isLockedToOther || (acc.isUnassigned && !acc.isSolved)) return null;
           return prev;
         });
       } catch (err: any) {
@@ -291,6 +293,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   );
 
   const [evalBatchState, setEvalBatchState] = useState<SosEvaluationBatchState | null>(null);
+  const [personalQuotaState, setPersonalQuotaState] = useState<PersonalStaffQuotaState | null>(null);
   const [discoveredChatDocIds, setDiscoveredChatDocIds] = useState<string[]>([]);
   const staffUserRef = useRef(staffUser);
   useEffect(() => {
@@ -316,12 +319,12 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
         });
       }
     );
-    // One-time normalized lookup so legacy/case-variant/email-keyed chat threads are never missed
+    // Strictly self-scoped lookup for legacy/case-variant/email-keyed chat threads belonging ONLY to this staff
     let cancelled = false;
-    apiGetAdminStaffChats(250)
-      .then((allThreads) => {
+    apiGetOwnAdminStaffChatThreads(staffUserRef.current)
+      .then((ownThreads) => {
         if (cancelled) return;
-        const matched = allThreads.filter((t) => doesThreadMatchStaffUser(t, staffUserRef.current));
+        const matched = ownThreads.filter((t) => doesThreadMatchStaffUser(t, staffUserRef.current));
         const ids = uniqueNonEmptyExactIds([
           staffUser.id,
           ...matched.map((t) => t.docId || t.staffId),
@@ -345,7 +348,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     };
   }, [staffUser?.id, staffUser?.email, lang]);
 
-  // Only load/sync SOS Queue & live onSnapshot listener once staff is explicitly verified by Admin
+  // Only load/sync SOS Queue & strictly self-scoped onSnapshot listener once staff is explicitly verified by Admin
   useEffect(() => {
     loadWithdrawals(false);
     if (!isVerifiedForSos) {
@@ -356,24 +359,25 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
     let cancelled = false;
     setLoadingTickets(true);
-    const unsubTickets = apiSubscribeTickets(
-      'staff',
-      staffUser.id,
+    const unsubTickets = apiSubscribeStaffTickets(
+      staffUserRef.current,
       (liveList) => {
         if (cancelled) return;
-        const sorted = [...liveList].sort(
-          (a, b) =>
-            parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
-            parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
-        );
-        setTickets(sorted);
+        const scoped = liveList
+          .filter((t) => isTicketVisibleToStaff(t, staffUserRef.current))
+          .sort(
+            (a, b) =>
+              parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
+              parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
+          );
+        setTickets(scoped);
         setLoadingTickets(false);
         setSelectedTicketId((prev) => {
           if (!prev) return null;
-          const found = sorted.find((t) => t.id === prev);
+          const found = scoped.find((t) => t.id === prev);
           if (!found) return null;
           const acc = evaluateStaffTicketAccess(found, staffUserRef.current);
-          if (!acc.canOpen || (acc.isUnassigned && !acc.isSolved)) return null;
+          if (!acc.canOpen || acc.isLockedToOther || (acc.isUnassigned && !acc.isSolved)) return null;
           return prev;
         });
       },
@@ -389,8 +393,17 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
     // Personal daily staggered schedule (11:00–23:00 PKT) vs Global pool
     if (personalDailyQuota > 0) {
-      apiSyncPersonalStaffQueue(staffUserRef.current).catch(() => {});
+      apiSyncPersonalStaffQueue(staffUserRef.current)
+        .then((res) => {
+          if (cancelled) return;
+          setPersonalQuotaState(res.quotaState);
+          if (res.newlyReleasedCount > 0) {
+            loadTickets(true);
+          }
+        })
+        .catch(() => {});
     } else {
+      setPersonalQuotaState(null);
       apiSyncSosEvaluationQueue()
         .then((res) => {
           if (cancelled) return;
@@ -409,7 +422,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       cancelled = true;
       unsubTickets();
     };
-  }, [isVerifiedForSos, staffUser.id, personalDailyQuota, loadWithdrawals, lang]);
+  }, [isVerifiedForSos, staffUser.id, staffUser.email, personalDailyQuota, loadWithdrawals, loadTickets, lang]);
 
   // Smart next-slot release timer (Personal quota 11:00–23:00 PKT OR global 7-day staggered queue)
   useEffect(() => {
@@ -419,7 +432,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     if (personalDailyQuota > 0) {
       const plan = planDuePersonalStaffRelease({
         staffUser: staffUserRef.current,
-        quotaState: null,
+        quotaState: personalQuotaState,
         nowMs: Date.now(),
       });
       const delayMs = getNextPersonalQuotaCheckDelayMs(plan, Date.now());
@@ -429,6 +442,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
         apiSyncPersonalStaffQueue(staffUserRef.current)
           .then((res) => {
             if (cancelled) return;
+            setPersonalQuotaState(res.quotaState);
             if (res.newlyReleasedCount > 0) {
               loadTickets(true);
             }
@@ -460,7 +474,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       cancelled = true;
       window.clearTimeout(timerId);
     };
-  }, [isVerifiedForSos, personalDailyQuota, evalBatchState, loadTickets]);
+  }, [isVerifiedForSos, personalDailyQuota, personalQuotaState, evalBatchState, loadTickets]);
 
   useEffect(() => {
     const timersMap = followUpTimersRef.current;
@@ -527,14 +541,12 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     setFeedbackBanner(null);
 
     const access = evaluateStaffTicketAccess(ticket, staffUser);
-    if (access.isLockedToOther || !access.canOpen) {
+    if (!isTicketVisibleToStaff(ticket, staffUser) || access.isLockedToOther || !access.canOpen) {
       setFeedbackBanner({
         type: 'error',
         text: isUr
-          ? access.lockReasonUr ||
-            `یہ SOS ٹکٹ ${ticket.assignedStaffName || 'دوسرے اسٹاف'} کے پاس لاک ہے — آپ اسے کھول یا جواب نہیں دے سکتے۔`
-          : access.lockReasonEn ||
-            `Locked by ${ticket.assignedStaffName || 'another staff member'} — you cannot open or reply to this ticket.`,
+          ? 'یہ SOS ٹکٹ آپ کی تفویض کردہ قطار میں دستیاب نہیں ہے۔'
+          : 'This SOS ticket is not available in your assigned queue.',
       });
       return;
     }
@@ -776,8 +788,25 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     }
   };
 
-  // Filtered tickets for Staff SOS Queue (strictly isolating personal daily quota tickets)
+  // Filtered tickets for Staff SOS Queue (strict zero cross-staff exposure)
   const staffIdKey = normalizeParticipantKey(staffUser.id);
+  const staffEmailKey = normalizeParticipantKey(staffUser.email);
+  const isAssignedToMe = useCallback(
+    (t: SupportTicket) => {
+      const assignedId = normalizeParticipantKey(t.assignedStaffId);
+      const assignedEmail = normalizeParticipantKey(t.assignedStaffEmailLower || t.assignedStaffEmail);
+      const personalId = normalizeParticipantKey(t.personalQuotaForStaffId);
+      const personalEmail = normalizeParticipantKey(t.personalQuotaForStaffEmailLower);
+      return Boolean(
+        (assignedId && assignedId === staffIdKey) ||
+          (assignedEmail && staffEmailKey && assignedEmail === staffEmailKey) ||
+          (personalId && personalId === staffIdKey) ||
+          (personalEmail && staffEmailKey && personalEmail === staffEmailKey)
+      );
+    },
+    [staffIdKey, staffEmailKey]
+  );
+
   const visibleTickets = useMemo(
     () => tickets.filter((t) => isTicketVisibleToStaff(t, staffUser)),
     [tickets, staffUser]
@@ -785,20 +814,24 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
   const filteredTickets = useMemo(() => {
     return visibleTickets.filter((t) => {
       const assignedKey = normalizeParticipantKey(t.assignedStaffId);
-      if (sosFilter === 'unassigned') return t.status !== 'resolved' && !assignedKey;
-      if (sosFilter === 'mine') return assignedKey === staffIdKey && t.status !== 'resolved';
+      if (sosFilter === 'unassigned') return t.status !== 'resolved' && !assignedKey && !normalizeParticipantKey(t.personalQuotaForStaffId);
+      if (sosFilter === 'mine') return isAssignedToMe(t) && t.status !== 'resolved';
       if (sosFilter === 'solved') return t.status === 'resolved';
       return true;
     });
-  }, [visibleTickets, sosFilter, staffIdKey]);
+  }, [visibleTickets, sosFilter, isAssignedToMe]);
 
   const unassignedCount = visibleTickets.filter(
-    (t) => t.status !== 'resolved' && !normalizeParticipantKey(t.assignedStaffId)
+    (t) =>
+      t.status !== 'resolved' &&
+      !normalizeParticipantKey(t.assignedStaffId) &&
+      !normalizeParticipantKey(t.personalQuotaForStaffId)
   ).length;
   const myLockedOpenCount = visibleTickets.filter(
-    (t) => normalizeParticipantKey(t.assignedStaffId) === staffIdKey && t.status !== 'resolved'
+    (t) => isAssignedToMe(t) && t.status !== 'resolved'
   ).length;
   const totalSolvedInQueue = visibleTickets.filter((t) => t.status === 'resolved').length;
+  const myReleasedTodayCount = personalQuotaState?.releasedSlots?.length ?? 0;
 
   // Invite stats derived from referrals
   const inviteMetrics = useMemo(() => {
@@ -1334,6 +1367,49 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
       {activeTab === 'sos' && isVerifiedForSos && (
         <div className="space-y-4">
+          {/* Personal-Only SOS Stats Strip (Zero Leaderboard / Zero Other Staff Visibility) */}
+          <div
+            data-testid="staff-personal-stats-strip"
+            className="grid grid-cols-2 sm:grid-cols-4 gap-2.5"
+          >
+            <div className="rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/85 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#f3df88]/75">
+                {isUr ? 'میرے کھلے ٹکٹ' : 'My Assigned'}
+              </p>
+              <p className="text-lg font-black text-[#f4efe6] font-mono mt-0.5">
+                {myLockedOpenCount}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-emerald-500/30 bg-[#0a2618]/85 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-300/80">
+                {isUr ? 'میرے حل شدہ' : 'My Solved'}
+              </p>
+              <p className="text-lg font-black text-emerald-300 font-mono mt-0.5">
+                {solvedCount}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/85 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#f3df88]/75">
+                {isUr ? 'میرا فی ٹکٹ ریٹ' : 'My Rate'}
+              </p>
+              <p className="text-lg font-black text-[#f3df88] font-mono mt-0.5">
+                Rs. {effectiveSosRewardRate}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-[#d4af37]/30 bg-[#0a2618]/85 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#f3df88]/75">
+                {isUr ? 'میرا یومیہ کوٹہ' : 'My Daily Quota'}
+              </p>
+              <p className="text-sm sm:text-base font-black text-[#f4efe6] font-mono mt-0.5">
+                {personalDailyQuota > 0
+                  ? `${myReleasedTodayCount} / ${personalDailyQuota}`
+                  : isUr
+                  ? 'گلوبل پول'
+                  : 'Global Pool'}
+              </p>
+            </div>
+          </div>
+
           {/* Filter Bar + Refresh */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1480,11 +1556,11 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                   <span>
                     {selectedAccess.isSolved
                       ? isUr
-                        ? `یہ SOS چیٹ ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'اسٹاف'} نے حل کر دی ہے۔`
-                        : `Solved by ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'Staff'}.`
+                        ? 'یہ SOS چیٹ آپ نے حل کر دی ہے۔'
+                        : 'Solved by You.'
                       : isUr
                       ? `یہ نجی SOS چیٹ صرف آپ کے نام لاک ہے۔ مکمل حل پر "Mark as Solved (+Rs. ${effectiveSosRewardRate})" دبائیں۔`
-                      : `Isolated Chat Locked to You — other staff cannot open or reply. Tap "Mark as Solved (+Rs. ${effectiveSosRewardRate})" once resolved.`}
+                      : `Isolated Chat Locked to You. Tap "Mark as Solved (+Rs. ${effectiveSosRewardRate})" once resolved.`}
                   </span>
                 </div>
               </div>
@@ -1584,6 +1660,9 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
               ) : (
                 filteredTickets.map((ticket) => {
                   const access = evaluateStaffTicketAccess(ticket, staffUser);
+                  if (access.isLockedToOther || !isTicketVisibleToStaff(ticket, staffUser)) {
+                    return null;
+                  }
                   const isSolved = ticket.status === 'resolved';
                   const isUnseen = !ticket.seenByStaff && !isSolved;
                   const isOpeningThis = openingTicketId === ticket.id;
@@ -1593,9 +1672,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                       key={ticket.id}
                       data-testid={`staff-sos-ticket-${ticket.id}`}
                       className={`rounded-2xl border p-3.5 sm:p-4 transition-all space-y-2 ${
-                        access.isLockedToOther
-                          ? 'border-rose-500/35 bg-[#051a10]/50 opacity-85'
-                          : access.isOwnedByMe && !isSolved
+                        access.isOwnedByMe && !isSolved
                           ? 'border-[#d4af37]/60 bg-[#051a10]/90 shadow-md shadow-[#d4af37]/10'
                           : isSolved
                           ? 'border-emerald-500/30 bg-[#051a10]/65'
@@ -1605,7 +1682,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                         <div className="min-w-0 space-y-1 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            {isUnseen && !access.isLockedToOther && (
+                            {isUnseen && (
                               <span
                                 title="Unseen by Staff"
                                 className="h-2.5 w-2.5 rounded-full bg-rose-500 shrink-0"
@@ -1615,22 +1692,8 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                               {ticket.userName || ticket.userEmail}
                             </span>
 
-                            {/* Status / Lock Badge */}
-                            {access.isLockedToOther ? (
-                              <span
-                                data-testid={`sos-locked-other-badge-${ticket.id}`}
-                                className="inline-flex items-center gap-1 rounded-full border border-rose-500/50 bg-rose-950/70 px-2.5 py-0.5 text-[10px] font-black text-rose-200"
-                              >
-                                <Lock className="h-3 w-3 text-rose-400" />
-                                <span>
-                                  {isUr
-                                    ? access.lockedByLabelUr ||
-                                      `${ticket.assignedStaffName || 'دوسرے اسٹاف'} کے پاس لاک ہے`
-                                    : access.lockedByLabelEn ||
-                                      `Locked by ${ticket.assignedStaffName || 'Staff'}`}
-                                </span>
-                              </span>
-                            ) : isSolved ? (
+                            {/* Status Badge (Strictly Self-Scoped — Zero Cross-Staff Badges) */}
+                            {isSolved ? (
                               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-0.5 text-[10px] font-black text-emerald-300">
                                 <CheckCircle2 className="h-3 w-3" />
                                 <span>{isUr ? 'حل شدہ' : 'Solved'}</span>
@@ -1638,11 +1701,11 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                             ) : access.isOwnedByMe ? (
                               <span className="inline-flex items-center gap-1 rounded-full border border-[#d4af37]/55 bg-[#d4af37]/20 px-2.5 py-0.5 text-[10px] font-black text-[#f3df88]">
                                 <Lock className="h-3 w-3 text-[#d4af37]" />
-                                <span>{isUr ? 'آپ کے نام لاک' : 'Locked to You'}</span>
+                                <span>{isUr ? 'آپ کو تفویض شدہ' : 'Assigned to You'}</span>
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/45 bg-amber-950/55 px-2.5 py-0.5 text-[10px] font-black text-amber-300">
-                                <span>{isUr ? 'نیا / غیر تفویض شدہ' : 'Unassigned'}</span>
+                                <span>{isUr ? 'نیا / کھلا' : 'Unassigned'}</span>
                               </span>
                             )}
                           </div>
@@ -1651,11 +1714,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                             {ticket.subject}
                           </p>
                           <p className="text-[11px] text-[#f4efe6]/65 line-clamp-1">
-                            {access.isLockedToOther
-                              ? isUr
-                                ? 'یہ پیغام دوسرے اسٹاف کے پاس لاک ہے۔ صرف تفویض شدہ اسٹاف یا ایڈمن اسے کھول سکتے ہیں۔'
-                                : 'Private conversation locked to another staff member.'
-                              : ticket.message}
+                            {ticket.message}
                           </p>
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-[#f4efe6]/45 font-mono pt-0.5">
                             <span>{ticket.id}</span>
@@ -1670,15 +1729,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
                         {/* Explicit Right-Side Action Control */}
                         <div className="shrink-0 flex items-center gap-2 self-end sm:self-center">
-                          {access.isLockedToOther ? (
-                            <span
-                              data-testid={`sos-locked-blocked-btn-${ticket.id}`}
-                              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-950/45 px-3 py-2 text-[11px] font-bold text-rose-300/90 cursor-not-allowed select-none"
-                            >
-                              <Lock className="h-3.5 w-3.5" />
-                              <span>{isUr ? 'لاک — رسائی بند' : 'Locked'}</span>
-                            </span>
-                          ) : access.isUnassigned ? (
+                          {access.isUnassigned ? (
                             <button
                               type="button"
                               data-testid={`sos-open-btn-${ticket.id}`}

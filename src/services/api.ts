@@ -90,7 +90,9 @@ import {
   cloudGetAdminWithdrawals,
   cloudGetAdminUsers,
   cloudGetUserTickets,
+  cloudGetStaffTickets,
   cloudGetAdminTickets,
+  subscribeToStaffTickets,
   subscribeToTickets,
   cloudGetAdminMedicalPayments,
   INITIAL_PAYMENT_METHODS,
@@ -128,6 +130,7 @@ import {
   cloudStaffReplyTicket,
   cloudStaffMarkTicketSolved,
   cloudSyncPersonalStaffQueue,
+  cloudSyncAllPersonalStaffQuotas,
   cloudSubmitAgencyRequest,
   cloudGetUserAgencyRequests,
   cloudGetAdminAgencyRequests,
@@ -145,6 +148,7 @@ import {
   cloudSubmitStaffVerification,
   cloudReviewStaffVerification,
   cloudSendAdminStaffChatMessage,
+  cloudGetOwnAdminStaffChatThreads,
   cloudGetAdminStaffChats,
   subscribeToAdminStaffChats,
   subscribeToAdminStaffChatThread,
@@ -201,6 +205,7 @@ export const CACHE_KEYS = {
   adminWithdrawals: 'withdrawals:admin',
   referrals: (referralCode: string) => `referrals:${referralCode}`,
   userTickets: (userId: string) => `tickets:user:${userId}`,
+  staffTickets: (staffId: string) => `tickets:staff:${staffId}`,
   adminTickets: 'tickets:admin',
   adminMedical: 'medical:admin',
   adminUsers: 'users:admin',
@@ -848,6 +853,27 @@ export async function apiGetUserTickets(
   );
 }
 
+export async function apiGetStaffTickets(
+  staffUser: Pick<UserAccount, 'id' | 'email' | 'role' | 'dailySosQuota'>,
+  forceRefresh: boolean = false,
+  limitCount: number = 250
+): Promise<SupportTicket[]> {
+  return await getOrFetchCached(
+    CACHE_KEYS.staffTickets(staffUser.id),
+    () => cloudGetStaffTickets(staffUser, limitCount),
+    { ttlMs: 12 * 1000, forceRefresh, persist: false }
+  );
+}
+
+export function apiSubscribeStaffTickets(
+  staffUser: Pick<UserAccount, 'id' | 'email' | 'role' | 'dailySosQuota'>,
+  callback: (tickets: SupportTicket[]) => void,
+  onError?: (err: unknown) => void,
+  limitCount: number = 250
+) {
+  return subscribeToStaffTickets(staffUser, callback, onError, limitCount);
+}
+
 export async function apiGetAdminTickets(
   limitCount: number = 450,
   forceRefresh: boolean = false
@@ -872,8 +898,11 @@ export async function apiGetTickets(
   user: UserAccount,
   forceRefresh: boolean = false
 ): Promise<SupportTicket[]> {
-  if (user.role === 'admin' || user.role === 'staff') {
+  if (user.role === 'admin') {
     return await apiGetAdminTickets(450, forceRefresh);
+  }
+  if (user.role === 'staff') {
+    return await apiGetStaffTickets(user, forceRefresh);
   }
   return await apiGetUserTickets(user.id, forceRefresh);
 }
@@ -907,6 +936,7 @@ export async function apiMarkTicketSeenByStaff(
   const updated = await cloudMarkTicketSeenByStaff(staffUser, ticketId);
   if (updated) {
     invalidateCacheKey(CACHE_KEYS.adminTickets);
+    invalidateCacheKey(CACHE_KEYS.staffTickets(staffUser.id));
     invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
   }
   return updated;
@@ -918,6 +948,7 @@ export async function apiStaffOpenAndLockTicket(
 ): Promise<SupportTicket> {
   const updated = await cloudStaffOpenAndLockTicket(staffUser, ticketId);
   invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCacheKey(CACHE_KEYS.staffTickets(staffUser.id));
   invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
   return updated;
 }
@@ -929,6 +960,7 @@ export async function apiAdminUnlockOrReassignTicket(
 ): Promise<SupportTicket> {
   const updated = await cloudAdminUnlockOrReassignTicket(adminUser, ticketId, targetStaff);
   invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCachePrefix('tickets:staff:');
   invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
   return updated;
 }
@@ -940,6 +972,7 @@ export async function apiStaffReplyTicket(
 ): Promise<SupportTicket> {
   const updated = await cloudStaffReplyTicket(staffUser, ticketId, replyText);
   invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCacheKey(CACHE_KEYS.staffTickets(staffUser.id));
   invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
   return updated;
 }
@@ -954,6 +987,7 @@ export async function apiStaffMarkTicketSolved(
 }> {
   const res = await cloudStaffMarkTicketSolved(staffUser, ticketId);
   invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCacheKey(CACHE_KEYS.staffTickets(staffUser.id));
   invalidateCacheKey(CACHE_KEYS.userTickets(res.ticket.userId));
   invalidateCacheKey(CACHE_KEYS.user(staffUser.id));
   invalidateCacheKey(CACHE_KEYS.adminStaff);
@@ -964,6 +998,7 @@ export async function apiStaffMarkTicketSolved(
 export async function apiReplyTicket(_staffUser: UserAccount, ticketId: string, reply: string): Promise<void> {
   await cloudReplyTicket(ticketId, reply);
   invalidateCacheKey(CACHE_KEYS.adminTickets);
+  invalidateCachePrefix('tickets:staff:');
   invalidateCachePrefix('tickets:user:');
 }
 
@@ -1050,6 +1085,19 @@ export async function apiSyncPersonalStaffQueue(staffUser: UserAccount) {
   const res = await cloudSyncPersonalStaffQueue(staffUser);
   if (res.newlyReleasedCount > 0) {
     invalidateCacheKey(CACHE_KEYS.adminTickets);
+    invalidateCacheKey(CACHE_KEYS.staffTickets(staffUser.id));
+  }
+  return res;
+}
+
+export async function apiSyncAllPersonalStaffQuotas(
+  adminUser: UserAccount,
+  staffMembers: UserAccount[]
+) {
+  const res = await cloudSyncAllPersonalStaffQuotas(adminUser, staffMembers);
+  if (res.totalReleasedCount > 0) {
+    invalidateCacheKey(CACHE_KEYS.adminTickets);
+    res.syncedStaffIds.forEach((id) => invalidateCacheKey(CACHE_KEYS.staffTickets(id)));
   }
   return res;
 }
@@ -1669,6 +1717,12 @@ export async function apiSendAdminStaffChatMessage(input: {
   thread: AdminStaffChatThread;
 }> {
   return await cloudSendAdminStaffChatMessage(input);
+}
+
+export async function apiGetOwnAdminStaffChatThreads(
+  staffUser: Pick<UserAccount, 'id' | 'email' | 'role'>
+): Promise<AdminStaffChatThread[]> {
+  return await cloudGetOwnAdminStaffChatThreads(staffUser);
 }
 
 export async function apiGetAdminStaffChats(

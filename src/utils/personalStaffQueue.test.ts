@@ -108,17 +108,20 @@ test('Personal daily release releases at most 1 due ticket per sync & respects c
   );
 });
 
-test('Personal quota ticket IDs are deterministic & isolated from other staff queues', () => {
+test('Personal quota ticket IDs are deterministic & strictly isolated from other staff queues', () => {
   const ticketId = buildPersonalQuotaTicketId('stf-ab12', '2026-12-30', 4);
-  assert.equal(ticketId, 'SOS-P-STFAB12-20261230-004');
+  assert.equal(ticketId, 'sos_2026-12-30_stf-ab12_004');
 
   const ticket = buildPersonalQuotaSupportTicket({
-    staffUser: { id: 'STF-AB12', fullName: 'Staff One', email: 'one@gmail.com' },
+    staffUser: { id: 'STF-AB12', fullName: 'Staff One', email: 'One@Gmail.com' },
     pktDateStr: '2026-12-30',
     slot: 4,
     createdAtIso: '2026-12-30T08:00:00Z',
   });
   assert.equal(ticket.personalQuotaForStaffId, 'STF-AB12');
+  assert.equal(ticket.personalQuotaForStaffEmailLower, 'one@gmail.com');
+  assert.equal(ticket.assignedStaffId, 'STF-AB12');
+  assert.equal(ticket.assignedStaffEmailLower, 'one@gmail.com');
   assert.equal(ticket.evalKind, 'personal_daily_quota');
 
   const globalTicket: SupportTicket = {
@@ -133,8 +136,83 @@ test('Personal quota ticket IDs are deterministic & isolated from other staff qu
     createdAt: '2026-12-30T08:00:00Z',
   };
 
-  assert.equal(isTicketVisibleToStaff(ticket, { id: 'STF-AB12', dailySosQuota: 30 }), true);
-  assert.equal(isTicketVisibleToStaff(ticket, { id: 'STF-OTHER', dailySosQuota: 0 }), false);
+  const lockedByOtherTicket: SupportTicket = {
+    ...globalTicket,
+    id: 'SOS-LOCKED-OTHER',
+    status: 'in_progress',
+    assignedStaffId: 'STF-AB12',
+    assignedStaffEmail: 'One@Gmail.com',
+    assignedStaffEmailLower: 'one@gmail.com',
+  };
+
+  const solvedByOtherTicket: SupportTicket = {
+    ...globalTicket,
+    id: 'SOS-SOLVED-OTHER',
+    status: 'resolved',
+    solvedByStaffId: 'STF-AB12',
+    solvedByStaffIdLower: 'stf-ab12',
+  };
+
+  // Case-insensitive owner match works
+  assert.equal(
+    isTicketVisibleToStaff(ticket, { id: 'stf-ab12', email: 'ONE@GMAIL.COM', dailySosQuota: 30 }),
+    true
+  );
+  // Other staff (even Global Pool) CANNOT see another staff's personal, locked, or solved tickets
+  assert.equal(
+    isTicketVisibleToStaff(ticket, { id: 'STF-OTHER', email: 'other@gmail.com', dailySosQuota: 0 }),
+    false
+  );
+  assert.equal(
+    isTicketVisibleToStaff(lockedByOtherTicket, {
+      id: 'STF-OTHER',
+      email: 'other@gmail.com',
+      dailySosQuota: 0,
+    }),
+    false
+  );
+  assert.equal(
+    isTicketVisibleToStaff(solvedByOtherTicket, {
+      id: 'STF-OTHER',
+      email: 'other@gmail.com',
+      dailySosQuota: 0,
+    }),
+    false
+  );
+  // Truly unassigned Global Pool ticket visible ONLY to quota=0 staff
   assert.equal(isTicketVisibleToStaff(globalTicket, { id: 'STF-OTHER', dailySosQuota: 0 }), true);
   assert.equal(isTicketVisibleToStaff(globalTicket, { id: 'STF-AB12', dailySosQuota: 30 }), false);
+});
+
+test('Mid-day quota activation starts immediately and staggers remaining slots within 11:00–23:00 PKT', () => {
+  const staff = {
+    id: 'STF-MID',
+    role: 'staff' as const,
+    staffActive: true,
+    status: 'active' as const,
+    dailySosQuota: 20,
+  };
+  const midDayMs = Date.parse('2026-12-30T16:00:00+05:00');
+  const { endMs } = getPersonalQuotaWindowBoundsMs('2026-12-30');
+
+  const plan = planDuePersonalStaffRelease({
+    staffUser: staff,
+    quotaState: null,
+    nowMs: midDayMs,
+  });
+
+  assert.equal(plan.shouldInitOrResetState, true);
+  assert.equal(plan.slotToRelease, 1);
+  assert.equal(plan.quotaActivatedAtIso, new Date(midDayMs).toISOString());
+  assert.ok(plan.nextScheduledAtMs !== null && plan.nextScheduledAtMs > midDayMs);
+  assert.ok(plan.nextScheduledAtMs !== null && plan.nextScheduledAtMs <= endMs);
+
+  // Blocked/banned staff are strictly skipped even mid-day
+  const blockedPlan = planDuePersonalStaffRelease({
+    staffUser: { ...staff, status: 'banned' as const, staffActive: false },
+    quotaState: null,
+    nowMs: midDayMs,
+  });
+  assert.equal(blockedPlan.slotToRelease, null);
+  assert.equal(blockedPlan.nextScheduledAtMs, null);
 });

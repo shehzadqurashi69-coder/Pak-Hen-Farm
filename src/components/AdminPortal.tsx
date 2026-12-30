@@ -73,6 +73,7 @@ import {
   apiGetAdminAgencyRequests,
   apiAdminUnlockOrReassignTicket,
   apiSyncSosEvaluationQueue,
+  apiSyncAllPersonalStaffQuotas,
   apiSubscribeAllStaffVerifications,
   apiSubscribeAdminStaffChats,
   apiGetAdminStaffChats,
@@ -622,6 +623,37 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       window.clearTimeout(timer);
     };
   }, [adminUser.id, adminUser.role, activeTab, evalBatchState, loadTabData]);
+
+  // Continuous background per-staff daily quota scheduler (11:00–23:00 PKT) for active staff with dailySosQuota > 0
+  const staffMembersRef = useRef<UserAccount[]>([]);
+  useEffect(() => {
+    staffMembersRef.current = staffMembers;
+  }, [staffMembers]);
+
+  useEffect(() => {
+    if (!adminUser?.id || adminUser.role !== 'admin') return;
+    if (staffMembers.length === 0) return;
+
+    let cancelled = false;
+    const runSync = () => {
+      if (cancelled) return;
+      apiSyncAllPersonalStaffQuotas(adminUser, staffMembersRef.current)
+        .then((res) => {
+          if (cancelled) return;
+          if (res.totalReleasedCount > 0 && (activeTab === 'manage_staff' || activeTab === 'sos_inbox')) {
+            loadTabData(activeTab, true);
+          }
+        })
+        .catch(() => {});
+    };
+
+    runSync();
+    const intervalId = window.setInterval(runSync, 90 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [adminUser, staffMembers.length, activeTab, loadTabData]);
 
   // Bounded real-time listeners for Admin Alerts & Capital Exit Notices (surfaces existing active notices + live submissions/cancellations immediately)
   useEffect(() => {

@@ -1,12 +1,16 @@
 /**
- * Pak Hen Farm - Pure Per-Staff Personal Daily Staggered SOS Quota Helpers
+ * Pak Hen Farm - Pure Per-Staff Personal Daily Staggered SOS Quota & Strict Staff Privacy Helpers
  *
- * When Admin assigns a positive `dailySosQuota` (1..200) to ANY staff member:
+ * When Admin assigns a positive `dailySosQuota` (1..200) to ANY active staff member:
  * - Generates a deterministic, randomized staggered schedule across 11:00 AM – 11:00 PM PKT (UTC+5).
+ * - If updated mid-day inside 11:00–23:00 PKT, starts immediately with the next due ticket and
+ *   staggers all remaining slots naturally through 11:00 PM PKT.
+ * - Strictly skips suspended or blocked staff accounts.
  * - Zero hardcoded staff emails, IDs, rates, or quotas.
- * - Deterministic ticket IDs (`SOS-P-<staffKey>-<YYYYMMDD>-<slot>`) guarantee refreshes never duplicate tickets.
- * - Releases at most 1 due ticket per sync with >= 3 min anti-dump cooldown.
- * - Tickets are tagged with `personalQuotaForStaffId` so ONLY that staff member (and Admin) sees/solves them.
+ * - Deterministic ticket IDs (`sos_<YYYY-MM-DD>_<staffKey>_<slot>`) guarantee page refreshes
+ *   or redeploys never duplicate tickets.
+ * - Strict staff-to-staff privacy: a staff member NEVER sees tickets assigned to, owned by,
+ *   or solved by another staff member (even when on the Global Pool `dailySosQuota === 0`).
  */
 
 import { PersonalStaffQuotaState, SupportTicket, SupportTicketMessage, UserAccount } from '../types/farm';
@@ -42,27 +46,35 @@ function createMulberry32(seed: number): () => number {
   };
 }
 
+export function normalizeStaffKey(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase();
+}
+
 export function sanitizePersonalStaffIdPart(staffId: string): string {
   const cleaned = String(staffId || '')
     .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '');
-  return cleaned.slice(0, 12) || 'STAFF';
+    .replace(/[^A-Za-z0-9_-]/g, '');
+  return cleaned.slice(0, 24) || 'STAFF';
 }
 
 export function buildPersonalQuotaStateDocId(staffId: string): string {
-  return `personalSosQuota_${sanitizePersonalStaffIdPart(staffId)}`;
+  return `personalSosQuota_${sanitizePersonalStaffIdPart(staffId).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 18)}`;
 }
 
+/**
+ * Deterministic per-staff, per-day ticket ID: `sos_{date}_{staffId}_{index}`
+ * Guarantees refreshes, concurrent tabs, or redeploys never duplicate tickets.
+ */
 export function buildPersonalQuotaTicketId(
   staffId: string,
   pktDateStr: string,
   slot: number
 ): string {
   const staffPart = sanitizePersonalStaffIdPart(staffId);
-  const datePart = pktDateStr.replace(/-/g, '');
   const slotPart = String(slot).padStart(3, '0');
-  return `SOS-P-${staffPart}-${datePart}-${slotPart}`;
+  return `sos_${pktDateStr}_${staffPart}_${slotPart}`;
 }
 
 export function getPersonalQuotaWindowBoundsMs(pktDateStr: string): {
@@ -80,23 +92,39 @@ export function getPersonalQuotaWindowBoundsMs(pktDateStr: string): {
 /**
  * Generates deterministically staggered timestamps (ms UTC) inside 11:00–23:00 PKT
  * for `dailyQuota` slots with randomized natural spacing and minimum gap enforcement.
+ * When `startAfterMs` is supplied inside the active day window (mid-day activation/increase),
+ * slot `releasedCount + 1` starts immediately at `startAfterMs` and remaining slots stagger through 23:00 PKT.
  */
 export function buildPersonalDailyScheduleMs(
   staffId: string,
   pktDateStr: string,
-  dailyQuota: number
+  dailyQuota: number,
+  options?: { startAfterMs?: number; startSlotIndex?: number }
 ): number[] {
   const quota = normalizeDailySosQuota(dailyQuota);
   if (quota <= 0) return [];
 
   const { startMs, endMs } = getPersonalQuotaWindowBoundsMs(pktDateStr);
-  const windowSpanMs = Math.max(0, endMs - startMs);
+  const effectiveStartMs =
+    typeof options?.startAfterMs === 'number' &&
+    Number.isFinite(options.startAfterMs) &&
+    options.startAfterMs > startMs &&
+    options.startAfterMs < endMs
+      ? options.startAfterMs
+      : startMs;
+
+  const isMidDayStart = effectiveStartMs > startMs;
+  const windowSpanMs = Math.max(0, endMs - effectiveStartMs);
+
   if (quota === 1) {
+    if (isMidDayStart) return [Math.round(effectiveStartMs)];
     const rng = createMulberry32(hashSeed(`${staffId}:${pktDateStr}:single`));
-    return [Math.round(startMs + windowSpanMs * (0.15 + rng() * 0.4))];
+    return [Math.round(effectiveStartMs + windowSpanMs * (0.15 + rng() * 0.4))];
   }
 
-  const rng = createMulberry32(hashSeed(`personal:${staffId}:${pktDateStr}:${quota}`));
+  const rng = createMulberry32(
+    hashSeed(`personal:${staffId}:${pktDateStr}:${quota}:${isMidDayStart ? 'mid' : 'full'}`)
+  );
   const effectiveMinGapMs = Math.min(
     MIN_SLOT_GAP_MS,
     Math.floor(windowSpanMs / Math.max(1, quota))
@@ -106,11 +134,13 @@ export function buildPersonalDailyScheduleMs(
   const usableSpan = Math.max(0, windowSpanMs - effectiveMinGapMs * (quota - 1) - 60_000);
   const rawOffsets: number[] = [];
   for (let i = 0; i < quota; i += 1) {
-    rawOffsets.push(rng() * usableSpan);
+    rawOffsets.push(i === 0 && isMidDayStart ? 0 : rng() * usableSpan);
   }
   rawOffsets.sort((a, b) => a - b);
 
-  return rawOffsets.map((offset, idx) => Math.round(startMs + offset + idx * effectiveMinGapMs));
+  return rawOffsets.map((offset, idx) =>
+    Math.round(effectiveStartMs + offset + idx * effectiveMinGapMs)
+  );
 }
 
 export interface PersonalQuotaReleasePlan {
@@ -121,6 +151,7 @@ export interface PersonalQuotaReleasePlan {
   scheduledAtMs: number | null;
   nextScheduledAtMs: number | null;
   releasedSlotsToday: number[];
+  quotaActivatedAtIso?: string;
 }
 
 export function planDuePersonalStaffRelease(params: {
@@ -147,12 +178,16 @@ export function planDuePersonalStaffRelease(params: {
     };
   }
 
-  const isFreshDayOrQuota =
+  const isFreshDay =
     !params.quotaState ||
     params.quotaState.date !== pktDateStr ||
-    params.quotaState.staffId !== params.staffUser.id;
+    normalizeStaffKey(params.quotaState.staffId) !== normalizeStaffKey(params.staffUser.id);
 
-  const releasedSlotsToday = isFreshDayOrQuota
+  const prevQuota = isFreshDay ? 0 : normalizeDailySosQuota(params.quotaState?.dailyQuota);
+  const quotaChanged = !isFreshDay && prevQuota !== dailyQuota;
+  const shouldInitOrResetState = isFreshDay || quotaChanged;
+
+  const releasedSlotsToday = isFreshDay
     ? []
     : (Array.isArray(params.quotaState?.releasedSlots) ? params.quotaState!.releasedSlots : []).filter(
         (s) => Number.isInteger(s) && s >= 1 && s <= dailyQuota
@@ -160,86 +195,114 @@ export function planDuePersonalStaffRelease(params: {
 
   const releasedSet = new Set<number>(releasedSlotsToday);
   const { startMs, endMs } = getPersonalQuotaWindowBoundsMs(pktDateStr);
-  const schedule = buildPersonalDailyScheduleMs(params.staffUser.id, pktDateStr, dailyQuota);
 
+  // When a staff quota is freshly activated or raised mid-day, start staggering from that moment
+  const existingActivatedMs =
+    !shouldInitOrResetState && params.quotaState?.quotaActivatedAt
+      ? Date.parse(params.quotaState.quotaActivatedAt)
+      : NaN;
+  const effectiveActivatedMs =
+    Number.isFinite(existingActivatedMs) && existingActivatedMs >= startMs && existingActivatedMs <= endMs
+      ? existingActivatedMs
+      : params.nowMs >= startMs && params.nowMs < endMs && (isFreshDay || quotaChanged)
+      ? params.nowMs
+      : undefined;
+
+  const quotaActivatedAtIso =
+    typeof effectiveActivatedMs === 'number'
+      ? new Date(effectiveActivatedMs).toISOString()
+      : !isFreshDay
+      ? params.quotaState?.quotaActivatedAt
+      : undefined;
+
+  // Before 11:00 AM PKT -> schedule for full day starting 11:00 AM PKT
   if (params.nowMs < startMs) {
+    const fullSchedule = buildPersonalDailyScheduleMs(params.staffUser.id, pktDateStr, dailyQuota);
     return {
-      shouldInitOrResetState: isFreshDayOrQuota,
+      shouldInitOrResetState,
       pktDateStr,
       dailyQuota,
       slotToRelease: null,
       scheduledAtMs: null,
-      nextScheduledAtMs: schedule[0] ?? null,
+      nextScheduledAtMs: fullSchedule[0] ?? null,
       releasedSlotsToday,
+      quotaActivatedAtIso,
     };
   }
 
-  // Find earliest unreleased slot
-  let nextSlot: number | null = null;
-  let nextSlotTimeMs: number | null = null;
-  for (let i = 0; i < schedule.length; i += 1) {
-    const slotNum = i + 1;
-    if (!releasedSet.has(slotNum)) {
-      nextSlot = slotNum;
-      nextSlotTimeMs = schedule[i];
-      break;
-    }
-  }
-
-  if (nextSlot === null || nextSlotTimeMs === null) {
-    return {
-      shouldInitOrResetState: isFreshDayOrQuota,
-      pktDateStr,
-      dailyQuota,
-      slotToRelease: null,
-      scheduledAtMs: null,
-      nextScheduledAtMs: null,
-      releasedSlotsToday,
-    };
-  }
-
+  // After 11:00 PM PKT -> stop releasing until tomorrow 11:00 AM PKT
   if (params.nowMs > endMs) {
     return {
-      shouldInitOrResetState: isFreshDayOrQuota,
+      shouldInitOrResetState,
       pktDateStr,
       dailyQuota,
       slotToRelease: null,
       scheduledAtMs: null,
       nextScheduledAtMs: null,
       releasedSlotsToday,
+      quotaActivatedAtIso,
     };
   }
 
-  // Anti-dump cooldown: >= 3 min between live releases
+  // Build schedule for remaining slots today (starting immediately if mid-day activation/increase)
+  const remainingSlots: number[] = [];
+  for (let slot = 1; slot <= dailyQuota; slot += 1) {
+    if (!releasedSet.has(slot)) remainingSlots.push(slot);
+  }
+
+  if (remainingSlots.length === 0) {
+    return {
+      shouldInitOrResetState,
+      pktDateStr,
+      dailyQuota,
+      slotToRelease: null,
+      scheduledAtMs: null,
+      nextScheduledAtMs: null,
+      releasedSlotsToday,
+      quotaActivatedAtIso,
+    };
+  }
+
+  const nextSlot = remainingSlots[0];
+  const schedule = buildPersonalDailyScheduleMs(params.staffUser.id, pktDateStr, dailyQuota, {
+    startAfterMs: effectiveActivatedMs,
+  });
+  const nextSlotTimeMs = schedule[nextSlot - 1] ?? params.nowMs;
+
+  // Anti-dump cooldown: >= 3 min between live releases (except very first slot on mid-day activation)
   const lastReleasedMs =
-    !isFreshDayOrQuota && params.quotaState?.lastTicketReleasedAt
+    !isFreshDay && params.quotaState?.lastTicketReleasedAt
       ? Date.parse(params.quotaState.lastTicketReleasedAt)
       : NaN;
   const cooldownReadyAtMs = Number.isFinite(lastReleasedMs)
     ? lastReleasedMs + MIN_LIVE_DRIP_GAP_MS
     : 0;
 
+  const nextSubsequentMs = remainingSlots.length > 1 ? schedule[remainingSlots[1] - 1] ?? null : null;
+
   if (params.nowMs >= nextSlotTimeMs && params.nowMs >= cooldownReadyAtMs) {
     return {
-      shouldInitOrResetState: isFreshDayOrQuota,
+      shouldInitOrResetState,
       pktDateStr,
       dailyQuota,
       slotToRelease: nextSlot,
       scheduledAtMs: nextSlotTimeMs,
-      nextScheduledAtMs: schedule[nextSlot] ?? null,
+      nextScheduledAtMs: nextSubsequentMs,
       releasedSlotsToday,
+      quotaActivatedAtIso,
     };
   }
 
   const waitUntil = Math.max(nextSlotTimeMs, cooldownReadyAtMs);
   return {
-    shouldInitOrResetState: isFreshDayOrQuota,
+    shouldInitOrResetState,
     pktDateStr,
     dailyQuota,
     slotToRelease: null,
     scheduledAtMs: null,
     nextScheduledAtMs: Number.isFinite(waitUntil) ? waitUntil : nextSlotTimeMs,
     releasedSlotsToday,
+    quotaActivatedAtIso,
   };
 }
 
@@ -250,9 +313,11 @@ export function buildPersonalQuotaSupportTicket(params: {
   createdAtIso: string;
 }): SupportTicket {
   const personaCount = SOS_EVAL_PERSONAS.length;
-  const offset = hashSeed(`${params.staffUser.id}:${params.pktDateStr}`) % personaCount;
+  const offset = hashSeed(`${normalizeStaffKey(params.staffUser.id)}:${params.pktDateStr}`) % personaCount;
   const persona = SOS_EVAL_PERSONAS[(offset + params.slot - 1) % personaCount];
   const ticketId = buildPersonalQuotaTicketId(params.staffUser.id, params.pktDateStr, params.slot);
+  const staffEmailLower = normalizeStaffKey(params.staffUser.email);
+  const staffDisplayName = (params.staffUser.fullName || params.staffUser.email || 'Support Officer').trim();
 
   const initialMsg: SupportTicketMessage = {
     id: `${ticketId}-MSG-1`,
@@ -277,42 +342,97 @@ export function buildPersonalQuotaSupportTicket(params: {
     seenByStaff: false,
     createdAt: params.createdAtIso,
     lastActivityAt: params.createdAtIso,
+    // Strictly assigned to this staff member so zero cross-staff exposure is possible
+    assignedStaffId: params.staffUser.id,
+    assignedStaffName: staffDisplayName,
+    assignedStaffEmail: params.staffUser.email,
+    assignedStaffEmailLower: staffEmailLower || undefined,
+    assignedAt: params.createdAtIso,
     evalKind: 'personal_daily_quota',
     evalDayKey: params.pktDateStr,
     evalFollowUpText: persona.followUpText,
     evalFollowUpSent: false,
     personalQuotaForStaffId: params.staffUser.id,
+    personalQuotaForStaffEmailLower: staffEmailLower || undefined,
     personalQuotaDate: params.pktDateStr,
     personalQuotaSlot: params.slot,
   };
 }
 
 /**
- * Returns true if the given staff member is allowed to see a ticket in their SOS queue.
- * - Tickets tagged `personalQuotaForStaffId` are visible ONLY to that staff member.
- * - Regular/global tickets remain visible to staff on the global pool (dailySosQuota === 0)
- *   or if already assigned to them.
+ * Returns true if the ticket strictly belongs to `staffUser` (matching normalized id or email).
+ */
+export function isTicketOwnedByStaff(
+  ticket: SupportTicket,
+  staffUser: Pick<UserAccount, 'id'> & { email?: string }
+): boolean {
+  const myId = normalizeStaffKey(staffUser.id);
+  const myEmail = normalizeStaffKey(staffUser.email);
+  const myKeys = new Set<string>([myId, myEmail].filter(Boolean));
+  if (myKeys.size === 0) return false;
+
+  const personalId = normalizeStaffKey(ticket.personalQuotaForStaffId);
+  const personalEmail = normalizeStaffKey(ticket.personalQuotaForStaffEmailLower);
+  if ((personalId && myKeys.has(personalId)) || (personalEmail && myKeys.has(personalEmail))) {
+    return true;
+  }
+
+  const assignedId = normalizeStaffKey(ticket.assignedStaffId);
+  const assignedEmail = normalizeStaffKey(ticket.assignedStaffEmailLower || ticket.assignedStaffEmail);
+  if ((assignedId && myKeys.has(assignedId)) || (assignedEmail && myKeys.has(assignedEmail))) {
+    return true;
+  }
+
+  const solvedId = normalizeStaffKey(ticket.solvedByStaffIdLower || ticket.solvedByStaffId);
+  if (solvedId && myKeys.has(solvedId)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Strict Staff-to-Staff Privacy Filter:
+ * - A staff member NEVER sees any ticket owned by, assigned to, locked by, or solved by another staff member.
+ * - If `dailySosQuota > 0`: staff sees ONLY tickets strictly assigned/belonging to themselves.
+ * - If `dailySosQuota === 0`: staff sees their own assigned/solved tickets PLUS truly unassigned Global Pool tickets.
  */
 export function isTicketVisibleToStaff(
   ticket: SupportTicket,
-  staffUser: Pick<UserAccount, 'id' | 'dailySosQuota'>
+  staffUser: Pick<UserAccount, 'id' | 'dailySosQuota'> & { email?: string }
 ): boolean {
-  const staffKey = String(staffUser.id || '').trim().toLowerCase();
-  const personalOwnerKey = String(ticket.personalQuotaForStaffId || '').trim().toLowerCase();
-  if (personalOwnerKey) {
-    return personalOwnerKey === staffKey;
+  const myId = normalizeStaffKey(staffUser.id);
+  const myEmail = normalizeStaffKey(staffUser.email);
+  const myKeys = new Set<string>([myId, myEmail].filter(Boolean));
+
+  const personalOwnerId = normalizeStaffKey(ticket.personalQuotaForStaffId);
+  const personalOwnerEmail = normalizeStaffKey(ticket.personalQuotaForStaffEmailLower);
+  if (personalOwnerId || personalOwnerEmail) {
+    return Boolean(
+      (personalOwnerId && myKeys.has(personalOwnerId)) ||
+        (personalOwnerEmail && myKeys.has(personalOwnerEmail))
+    );
   }
-  const assignedKey = String(ticket.assignedStaffId || '').trim().toLowerCase();
-  if (assignedKey && assignedKey === staffKey) {
-    return true;
+
+  const assignedId = normalizeStaffKey(ticket.assignedStaffId);
+  const assignedEmail = normalizeStaffKey(ticket.assignedStaffEmailLower || ticket.assignedStaffEmail);
+  if (assignedId || assignedEmail) {
+    return Boolean(
+      (assignedId && myKeys.has(assignedId)) || (assignedEmail && myKeys.has(assignedEmail))
+    );
   }
-  // If staff has a personal daily quota assigned (>0), focus their queue strictly on their personal tickets
-  // plus any tickets already assigned to them (keeping global unassigned tickets out of their personal queue).
+
+  const solvedId = normalizeStaffKey(ticket.solvedByStaffIdLower || ticket.solvedByStaffId);
+  if (solvedId) {
+    return myKeys.has(solvedId);
+  }
+
+  // Truly unassigned Global Pool ticket: visible ONLY when staff has dailySosQuota === 0
   const hasPersonalQuota = normalizeDailySosQuota(staffUser.dailySosQuota) > 0;
-  if (hasPersonalQuota && !assignedKey) {
+  if (hasPersonalQuota) {
     return false;
   }
-  return true;
+  return ticket.status !== 'resolved';
 }
 
 export function getNextPersonalQuotaCheckDelayMs(

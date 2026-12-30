@@ -198,6 +198,8 @@ import {
 import {
   buildPersonalQuotaStateDocId,
   buildPersonalQuotaSupportTicket,
+  isTicketVisibleToStaff,
+  normalizeStaffKey,
   planDuePersonalStaffRelease,
 } from '../utils/personalStaffQueue';
 import {
@@ -791,8 +793,149 @@ export function subscribeToGlobalStats(callback: (stats: GlobalFarmStats) => voi
   });
 }
 
+function mapSupportTicketSnapshotDoc(
+  docId: string,
+  raw: SupportTicket,
+  localSOS: any[]
+): SupportTicket {
+  const ticketId = raw.id || docId;
+  const localMatch = localSOS.find((item) => item.id === ticketId);
+  const isRead =
+    typeof raw.read === 'boolean'
+      ? raw.read
+      : localMatch
+      ? !!localMatch.read
+      : raw.status === 'resolved';
+  return { ...raw, id: ticketId, read: isRead };
+}
+
+function readLocalSosInboxSafe(): any[] {
+  try {
+    const raw = localStorage.getItem('adminSOSInbox');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function sortSupportTicketsNewestFirst(list: SupportTicket[]): SupportTicket[] {
+  return list.sort(
+    (a, b) =>
+      parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
+      parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
+  );
+}
+
+function buildStaffTicketQueries(
+  staffUser: Pick<UserAccount, 'id' | 'email' | 'dailySosQuota'>,
+  limitCount: number
+) {
+  const ticketsRef = collection(db, 'tickets');
+  const bounded = Math.max(50, Math.min(300, limitCount));
+  const rawId = String(staffUser.id || '').trim();
+  const rawEmail = String(staffUser.email || '').trim();
+  const emailLower = normalizeStaffKey(rawEmail);
+
+  const queries = [
+    query(ticketsRef, where('personalQuotaForStaffId', '==', rawId), limit(bounded)),
+    query(ticketsRef, where('assignedStaffId', '==', rawId), limit(bounded)),
+    query(ticketsRef, where('solvedByStaffId', '==', rawId), limit(bounded)),
+  ];
+
+  const idLower = normalizeStaffKey(rawId);
+  if (idLower) {
+    queries.push(query(ticketsRef, where('solvedByStaffIdLower', '==', idLower), limit(bounded)));
+  }
+
+  if (emailLower) {
+    queries.push(query(ticketsRef, where('personalQuotaForStaffEmailLower', '==', emailLower), limit(bounded)));
+    queries.push(query(ticketsRef, where('assignedStaffEmailLower', '==', emailLower), limit(bounded)));
+  }
+  if (rawEmail) {
+    queries.push(query(ticketsRef, where('assignedStaffEmail', '==', rawEmail), limit(bounded)));
+  }
+
+  // Global Pool tickets are queried ONLY when this staff member has dailySosQuota === 0
+  if (normalizeDailySosQuota(staffUser.dailySosQuota) === 0) {
+    queries.push(query(ticketsRef, where('status', '==', 'open'), limit(bounded)));
+  }
+
+  return queries;
+}
+
 /**
- * Live listener for support tickets
+ * Strictly self-scoped live listener for a Staff member's SOS tickets.
+ * Zero cross-staff exposure: merges single-field Firestore queries belonging ONLY to this staff
+ * (plus open Global Pool tickets ONLY if `dailySosQuota === 0`) and filters with `isTicketVisibleToStaff`.
+ */
+export function subscribeToStaffTickets(
+  staffUser: Pick<UserAccount, 'id' | 'email' | 'role' | 'dailySosQuota'>,
+  callback: (tickets: SupportTicket[]) => void,
+  onError?: (err: unknown) => void,
+  limitCount: number = 250
+): Unsubscribe {
+  if (!staffUser?.id || staffUser.role !== 'staff') {
+    callback([]);
+    return () => {};
+  }
+
+  const queries = buildStaffTicketQueries(staffUser, limitCount);
+  const buckets = queries.map(() => new Map<string, SupportTicket>());
+  let isActive = true;
+
+  const emitMerged = () => {
+    if (!isActive) return;
+    const localSOS = readLocalSosInboxSafe();
+    const merged = new Map<string, SupportTicket>();
+    for (const bucket of buckets) {
+      bucket.forEach((raw, id) => {
+        const mapped = mapSupportTicketSnapshotDoc(id, raw, localSOS);
+        if (isTicketVisibleToStaff(mapped, staffUser)) {
+          merged.set(mapped.id, mapped);
+        }
+      });
+    }
+    callback(sortSupportTicketsNewestFirst(Array.from(merged.values())));
+  };
+
+  const unsubs = queries.map((q, idx) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        const nextBucket = new Map<string, SupportTicket>();
+        snap.forEach((d) => {
+          nextBucket.set(d.id, d.data() as SupportTicket);
+        });
+        buckets[idx] = nextBucket;
+        emitMerged();
+      },
+      (err) => {
+        console.warn('Staff scoped tickets listener error:', err);
+        onError?.(err);
+      }
+    )
+  );
+
+  return () => {
+    isActive = false;
+    unsubs.forEach((u) => {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    });
+  };
+}
+
+/**
+ * Live listener for support tickets.
+ * Note: For `role === 'staff'`, strictly delegates to self-scoped `subscribeToStaffTickets`
+ * so no other staff member's tickets are ever queried or returned.
  */
 export function subscribeToTickets(
   role: 'admin' | 'staff' | 'user',
@@ -800,40 +943,29 @@ export function subscribeToTickets(
   callback: (tickets: SupportTicket[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
+  if (role === 'staff') {
+    return subscribeToStaffTickets(
+      { id: userId, role: 'staff', email: '', dailySosQuota: 0 },
+      callback,
+      onError,
+      250
+    );
+  }
   const ticketsRef = collection(db, 'tickets');
   const q =
-    role === 'admin' || role === 'staff'
+    role === 'admin'
       ? query(ticketsRef, limit(500))
       : query(ticketsRef, where('userId', '==', userId), limit(100));
 
   return onSnapshot(
     q,
     (snapshot) => {
-      let localSOS: any[] = [];
-      try {
-        const raw = localStorage.getItem('adminSOSInbox');
-        if (raw) localSOS = JSON.parse(raw);
-      } catch (e) {}
-
+      const localSOS = readLocalSosInboxSafe();
       const list: SupportTicket[] = [];
       snapshot.forEach((d) => {
-        const t = d.data() as SupportTicket;
-        const ticketId = t.id || d.id;
-        const localMatch = localSOS.find((item) => item.id === ticketId);
-        const isRead =
-          typeof t.read === 'boolean'
-            ? t.read
-            : localMatch
-            ? !!localMatch.read
-            : t.status === 'resolved';
-        list.push({ ...t, id: ticketId, read: isRead });
+        list.push(mapSupportTicketSnapshotDoc(d.id, d.data() as SupportTicket, localSOS));
       });
-      list.sort(
-        (a, b) =>
-          parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
-          parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
-      );
-      callback(list);
+      callback(sortSupportTicketsNewestFirst(list));
     },
     (err) => {
       console.warn('Tickets listener error:', err);
@@ -3832,37 +3964,45 @@ export async function cloudGetUserTickets(userId: string, limitCount = 50): Prom
   return list;
 }
 
+export async function cloudGetStaffTickets(
+  staffUser: Pick<UserAccount, 'id' | 'email' | 'role' | 'dailySosQuota'>,
+  limitCount = 250
+): Promise<SupportTicket[]> {
+  if (!staffUser?.id || staffUser.role !== 'staff') return [];
+  const queries = buildStaffTicketQueries(staffUser, limitCount);
+  const snaps = await Promise.all(
+    queries.map((q) =>
+      getDocs(q).catch((err) => {
+        console.warn('Staff ticket scoped query failed:', err);
+        return null;
+      })
+    )
+  );
+  const localSOS = readLocalSosInboxSafe();
+  const merged = new Map<string, SupportTicket>();
+  for (const snap of snaps) {
+    if (!snap) continue;
+    snap.forEach((d) => {
+      const mapped = mapSupportTicketSnapshotDoc(d.id, d.data() as SupportTicket, localSOS);
+      if (isTicketVisibleToStaff(mapped, staffUser)) {
+        merged.set(mapped.id, mapped);
+      }
+    });
+  }
+  return sortSupportTicketsNewestFirst(Array.from(merged.values()));
+}
+
 export async function cloudGetAdminTickets(limitCount = 450): Promise<SupportTicket[]> {
   const ticketsRef = collection(db, 'tickets');
   // Intentionally omit Firestore `orderBy('createdAt')` so tickets with missing or
-  // mismatched timestamps are NEVER silently excluded from Admin or Staff SOS queues.
+  // mismatched timestamps are NEVER silently excluded from Admin SOS queues.
   const snap = await getDocs(query(ticketsRef, limit(limitCount)));
-  let localSOS: any[] = [];
-  try {
-    const raw = localStorage.getItem('adminSOSInbox');
-    if (raw) localSOS = JSON.parse(raw);
-  } catch {
-    // ignore
-  }
+  const localSOS = readLocalSosInboxSafe();
   const list: SupportTicket[] = [];
   snap.forEach((d) => {
-    const ticket = d.data() as SupportTicket;
-    const ticketId = ticket.id || d.id;
-    const localMatch = localSOS.find((item) => item.id === ticketId);
-    const isRead =
-      typeof ticket.read === 'boolean'
-        ? ticket.read
-        : localMatch
-        ? !!localMatch.read
-        : ticket.status === 'resolved';
-    list.push({ ...ticket, id: ticketId, read: isRead });
+    list.push(mapSupportTicketSnapshotDoc(d.id, d.data() as SupportTicket, localSOS));
   });
-  list.sort(
-    (a, b) =>
-      parseFlexibleTimestampMs(b.lastActivityAt || b.createdAt) -
-      parseFlexibleTimestampMs(a.lastActivityAt || a.createdAt)
-  );
-  return list;
+  return sortSupportTicketsNewestFirst(list);
 }
 
 export async function cloudGetAdminMedicalPayments(limitCount = 100): Promise<MedicalPaymentOrder[]> {
@@ -4833,10 +4973,7 @@ export async function cloudStaffOpenAndLockTicket(
     const access = evaluateStaffTicketAccess(existing, freshStaff);
 
     if (!access.canOpen || access.isLockedToOther) {
-      throw new Error(
-        access.lockReasonEn ||
-          `Locked by ${existing.assignedStaffName || 'another staff member'}. You cannot open or reply to this ticket.`
-      );
+      throw new Error('This SOS ticket is not available in your assigned queue.');
     }
 
     const prevMessages = normalizeTicketMessages(existing);
@@ -4856,6 +4993,8 @@ export async function cloudStaffOpenAndLockTicket(
     const assignedStaffId = existing.assignedStaffId || staffUser.id;
     const assignedStaffName = existing.assignedStaffName || staffDisplayName;
     const assignedStaffEmail = existing.assignedStaffEmail || staffUser.email;
+    const assignedStaffEmailLower =
+      existing.assignedStaffEmailLower || normalizeStaffKey(assignedStaffEmail) || undefined;
     const assignedAt = existing.assignedAt || nowIso;
 
     const patch: Partial<SupportTicket> = {
@@ -4863,6 +5002,7 @@ export async function cloudStaffOpenAndLockTicket(
       assignedStaffId,
       assignedStaffName,
       assignedStaffEmail,
+      assignedStaffEmailLower,
       assignedAt,
       status: 'in_progress',
       seenByStaff: true,
@@ -4992,7 +5132,7 @@ export async function cloudStaffReplyTicket(
     const existing = snap.data() as SupportTicket;
     const access = evaluateStaffTicketAccess(existing, freshStaff);
     if (!access.canReply) {
-      throw new Error(access.lockReasonEn || 'This inquiry is locked to another staff member.');
+      throw new Error('This SOS ticket is not available for reply in your queue.');
     }
 
     const prevMessages = normalizeTicketMessages(existing).map((m) =>
@@ -5012,6 +5152,8 @@ export async function cloudStaffReplyTicket(
     const assignedStaffId = existing.assignedStaffId || staffUser.id;
     const assignedStaffName = existing.assignedStaffName || staffUser.fullName || staffUser.email;
     const assignedStaffEmail = existing.assignedStaffEmail || staffUser.email;
+    const assignedStaffEmailLower =
+      existing.assignedStaffEmailLower || normalizeStaffKey(assignedStaffEmail) || undefined;
     const assignedAt = existing.assignedAt || nowIso;
 
     const patch: Partial<SupportTicket> = {
@@ -5019,6 +5161,7 @@ export async function cloudStaffReplyTicket(
       assignedStaffId,
       assignedStaffName,
       assignedStaffEmail,
+      assignedStaffEmailLower,
       assignedAt,
       staffReply: cleanReply,
       repliedAt: nowIso,
@@ -5104,6 +5247,7 @@ export async function cloudStaffMarkTicketSolved(
       status: 'resolved',
       solvedAt: nowIso,
       solvedByStaffId: staffUser.id,
+      solvedByStaffIdLower: normalizeStaffKey(staffUser.id) || undefined,
       solvedByStaffName: freshStaff.fullName || freshStaff.email,
       sosBonusPaid: true,
       sosBonusAmountPkr: existingTicket.sosBonusAmountPkr || bonusToCredit,
@@ -5253,6 +5397,7 @@ export async function cloudSyncPersonalStaffQueue(
           ? existingState.createdAt
           : nowIso,
       ...(lastTicketReleasedAt ? { lastTicketReleasedAt } : {}),
+      ...(plan.quotaActivatedAtIso ? { quotaActivatedAt: plan.quotaActivatedAtIso } : {}),
     };
 
     tx.set(stateRef, sanitizeFirestorePayload(nextState));
@@ -5262,6 +5407,50 @@ export async function cloudSyncPersonalStaffQueue(
       nextScheduledAtMs: plan.nextScheduledAtMs,
     };
   });
+}
+
+/**
+ * Admin-side background scheduler: syncs staggered personal daily SOS schedules
+ * for ALL active, verified staff accounts configured with `dailySosQuota > 0`.
+ * Automatically skips suspended or blocked staff.
+ */
+export async function cloudSyncAllPersonalStaffQuotas(
+  adminUser: UserAccount,
+  staffMembers: UserAccount[]
+): Promise<{
+  totalReleasedCount: number;
+  syncedStaffIds: string[];
+}> {
+  if (!adminUser || adminUser.role !== 'admin' || !Array.isArray(staffMembers)) {
+    return { totalReleasedCount: 0, syncedStaffIds: [] };
+  }
+
+  const eligible = staffMembers.filter(
+    (s) =>
+      s &&
+      s.id &&
+      s.role === 'staff' &&
+      isStaffAccountActive(s) &&
+      isStaffVerified(s) &&
+      normalizeDailySosQuota(s.dailySosQuota) > 0
+  );
+
+  let totalReleasedCount = 0;
+  const syncedStaffIds: string[] = [];
+
+  for (const staff of eligible) {
+    try {
+      const res = await cloudSyncPersonalStaffQueue(staff);
+      if (res.newlyReleasedCount > 0) {
+        totalReleasedCount += res.newlyReleasedCount;
+        syncedStaffIds.push(staff.id);
+      }
+    } catch (err) {
+      console.warn(`Personal quota sync skipped for staff ${staff.id}:`, err);
+    }
+  }
+
+  return { totalReleasedCount, syncedStaffIds };
 }
 
 // ---------------- AGENCY SYSTEM (RS. 5,000 FEE + 30% SEPARATE WALLET + WEEKLY 1-PURCHASE RULE) ----------------
@@ -6292,6 +6481,63 @@ export async function cloudSendAdminStaffChatMessage(input: {
 
     return { message, thread };
   });
+}
+
+/**
+ * Strictly self-scoped chat thread lookup for a single staff member.
+ * Queries ONLY Firestore docs belonging to this staff member's exact/normalized ID or email —
+ * NEVER scans other staff members' Admin-Staff inbox threads.
+ */
+export async function cloudGetOwnAdminStaffChatThreads(
+  staffUser: Pick<UserAccount, 'id' | 'email' | 'role'>
+): Promise<AdminStaffChatThread[]> {
+  if (!staffUser?.id || staffUser.role !== 'staff') return [];
+  const chatsRef = collection(db, 'adminStaffChats');
+  const rawId = String(staffUser.id || '').trim();
+  const idLower = normalizeParticipantKey(rawId);
+  const emailLower = normalizeParticipantKey(staffUser.email);
+
+  const queries = [
+    query(chatsRef, where('staffId', '==', rawId), limit(15)),
+    ...(idLower ? [query(chatsRef, where('staffIdLower', '==', idLower), limit(15))] : []),
+    ...(emailLower ? [query(chatsRef, where('staffEmailLower', '==', emailLower), limit(15))] : []),
+    ...(idLower ? [query(chatsRef, where('participantKeys', 'array-contains', idLower), limit(15))] : []),
+    ...(emailLower && emailLower !== idLower
+      ? [query(chatsRef, where('participantKeys', 'array-contains', emailLower), limit(15))]
+      : []),
+  ];
+
+  const byDocId = new Map<string, AdminStaffChatThread>();
+
+  // Always check the canonical direct document ref as well
+  const directSnap = await getDoc(doc(db, 'adminStaffChats', rawId)).catch(() => null);
+  if (directSnap && directSnap.exists()) {
+    byDocId.set(
+      directSnap.id,
+      normalizeAdminStaffChatThread(directSnap.id, directSnap.data() as Record<string, unknown>)
+    );
+  }
+
+  const snaps = await Promise.all(
+    queries.map((q) =>
+      getDocs(q).catch((err) => {
+        console.warn('Own staff chat thread query error:', err);
+        return null;
+      })
+    )
+  );
+  for (const snap of snaps) {
+    if (!snap) continue;
+    snap.forEach((d) => {
+      byDocId.set(d.id, normalizeAdminStaffChatThread(d.id, d.data() as Record<string, unknown>));
+    });
+  }
+
+  return Array.from(byDocId.values()).sort(
+    (a, b) =>
+      parseFlexibleTimestampMs(b.lastMessageAt || b.updatedAt) -
+      parseFlexibleTimestampMs(a.lastMessageAt || a.updatedAt)
+  );
 }
 
 export async function cloudGetAdminStaffChats(
