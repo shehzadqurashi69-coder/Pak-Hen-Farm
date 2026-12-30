@@ -13,11 +13,17 @@ import { SupportTicket, SupportTicketMessage, UserAccount } from '../types/farm'
 
 export const STAFF_INVITE_COMMISSION_RATE_PCT = 30;
 export const STAFF_SOS_SOLVED_BONUS_PKR = 50;
+export const STAFF_SOS_REWARD_RATE_PRESETS = [25, 50, 100] as const;
+export const STAFF_MAX_SOS_REWARD_RATE_PKR = 5000;
+export const STAFF_MAX_DAILY_SOS_QUOTA = 200;
+export const STAFF_MAX_STATUS_REASON_LENGTH = 300;
 export const STAFF_WITHDRAWAL_ALLOWED_DAYS = [15, 25] as const;
 export const STAFF_WITHDRAWAL_WINDOW_LOCKED_EN =
   'Staff withdrawals are only open on the 15th and 25th of every month.';
 export const STAFF_WITHDRAWAL_WINDOW_LOCKED_UR =
   'اسٹاف کی نکلوائی صرف ہر ماہ کی 15 اور 25 تاریخ کو کھلتی ہے۔';
+
+export type StaffAccountControlState = 'active' | 'suspended' | 'blocked';
 
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
 const MONTH_NAMES_EN = [
@@ -197,11 +203,141 @@ export function generateStaffReferralCode(seed?: string): string {
   return `STF-${base || 'PHF'}${rand}`;
 }
 
+export function getStaffAccountControlState(
+  user?: Pick<UserAccount, 'role' | 'staffActive' | 'status'> | null
+): StaffAccountControlState {
+  if (!user || user.role !== 'staff') return 'active';
+  if (user.status === 'banned') return 'blocked';
+  if (user.status === 'suspended' || user.staffActive === false) return 'suspended';
+  return 'active';
+}
+
+export function isStaffSuspended(
+  user?: Pick<UserAccount, 'role' | 'staffActive' | 'status'> | null
+): boolean {
+  return getStaffAccountControlState(user) === 'suspended';
+}
+
+export function isStaffBlocked(
+  user?: Pick<UserAccount, 'role' | 'staffActive' | 'status'> | null
+): boolean {
+  return getStaffAccountControlState(user) === 'blocked';
+}
+
 export function isStaffAccountActive(user: Pick<UserAccount, 'role' | 'staffActive' | 'status'>): boolean {
   if (user.role !== 'staff') return true;
-  if (user.staffActive === false) return false;
-  if (user.status === 'suspended' || user.status === 'banned') return false;
-  return true;
+  return getStaffAccountControlState(user) === 'active';
+}
+
+/**
+ * Resolves a staff member's live configured SOS reward rate (PKR per solved ticket).
+ * Falls back safely to STAFF_SOS_SOLVED_BONUS_PKR (50) when unset or invalid.
+ */
+export function resolveStaffSosRewardRate(
+  staffUser?: Pick<UserAccount, 'sosRewardRate'> | null
+): number {
+  const raw = Number(staffUser?.sosRewardRate);
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return STAFF_SOS_SOLVED_BONUS_PKR;
+  }
+  const rounded = Math.round(raw);
+  if (rounded < 1) return STAFF_SOS_SOLVED_BONUS_PKR;
+  return Math.min(STAFF_MAX_SOS_REWARD_RATE_PKR, rounded);
+}
+
+/**
+ * Normalizes a staff member's daily personal SOS quota (0 = global pool; 1..200 = personal schedule).
+ */
+export function normalizeDailySosQuota(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(STAFF_MAX_DAILY_SOS_QUOTA, Math.max(0, Math.round(num)));
+}
+
+export interface StaffManagementSettingsInput {
+  sosRewardRate: number | string;
+  dailySosQuota: number | string;
+  controlState: StaffAccountControlState;
+  statusReason?: string;
+}
+
+export interface StaffManagementSettingsValidation {
+  valid: boolean;
+  cleanRewardRate: number;
+  cleanDailyQuota: number;
+  controlState: StaffAccountControlState;
+  cleanStatus: UserAccount['status'];
+  cleanStaffActive: boolean;
+  cleanStatusReason: string;
+  errorEn?: string;
+  errorUr?: string;
+}
+
+export function validateStaffManagementSettingsInput(
+  input: StaffManagementSettingsInput
+): StaffManagementSettingsValidation {
+  const rawRate = Number(input.sosRewardRate);
+  const rawQuota = input.dailySosQuota === '' ? 0 : Number(input.dailySosQuota);
+  const cleanStatusReason = (input.statusReason || '')
+    .trim()
+    .slice(0, STAFF_MAX_STATUS_REASON_LENGTH);
+
+  const controlState: StaffAccountControlState =
+    input.controlState === 'suspended' || input.controlState === 'blocked'
+      ? input.controlState
+      : 'active';
+
+  const cleanStatus: UserAccount['status'] =
+    controlState === 'blocked'
+      ? 'banned'
+      : controlState === 'suspended'
+      ? 'suspended'
+      : 'active';
+
+  const cleanStaffActive = controlState === 'active';
+
+  if (!Number.isFinite(rawRate) || rawRate < 1 || rawRate > STAFF_MAX_SOS_REWARD_RATE_PKR) {
+    return {
+      valid: false,
+      cleanRewardRate: STAFF_SOS_SOLVED_BONUS_PKR,
+      cleanDailyQuota: 0,
+      controlState,
+      cleanStatus,
+      cleanStaffActive,
+      cleanStatusReason,
+      errorEn: `Please enter a valid SOS reward rate between Rs. 1 and Rs. ${STAFF_MAX_SOS_REWARD_RATE_PKR}.`,
+      errorUr: `براہ کرم Rs. 1 سے Rs. ${STAFF_MAX_SOS_REWARD_RATE_PKR} کے درمیان درست SOS بونس ریٹ درج کریں۔`,
+    };
+  }
+
+  if (
+    !Number.isFinite(rawQuota) ||
+    rawQuota < 0 ||
+    rawQuota > STAFF_MAX_DAILY_SOS_QUOTA ||
+    !Number.isInteger(Math.round(rawQuota))
+  ) {
+    return {
+      valid: false,
+      cleanRewardRate: Math.round(rawRate),
+      cleanDailyQuota: 0,
+      controlState,
+      cleanStatus,
+      cleanStaffActive,
+      cleanStatusReason,
+      errorEn: `Daily SOS quota must be between 0 (global pool) and ${STAFF_MAX_DAILY_SOS_QUOTA}.`,
+      errorUr: `یومیہ SOS کوٹہ 0 (گلوبل پول) سے ${STAFF_MAX_DAILY_SOS_QUOTA} کے درمیان ہونا چاہیے۔`,
+    };
+  }
+
+  return {
+    valid: true,
+    cleanRewardRate: Math.round(rawRate),
+    cleanDailyQuota: Math.round(rawQuota),
+    controlState,
+    cleanStatus,
+    cleanStaffActive,
+    cleanStatusReason: controlState === 'active' ? '' : cleanStatusReason,
+  };
 }
 
 /**
@@ -308,10 +444,31 @@ export function evaluateStaffTicketAccess(
   const assignedId = (ticket.assignedStaffId || '').trim();
   const assignedKey = assignedId.toLowerCase();
   const actorKey = (actor.id || '').trim().toLowerCase();
+  const personalOwnerKey = (ticket.personalQuotaForStaffId || '').trim().toLowerCase();
+  const isPersonalForOther = Boolean(
+    personalOwnerKey && actor.role === 'staff' && actorKey && personalOwnerKey !== actorKey
+  );
   const ownerName = (ticket.assignedStaffName || ticket.assignedStaffEmail || 'another staff member').trim();
   const isUnassigned = !assignedKey;
   const isOwnedByMe = Boolean(assignedKey && actorKey && assignedKey === actorKey);
-  const isLockedToOther = Boolean(assignedKey && assignedKey !== actorKey && actor.role === 'staff');
+  const isLockedToOther =
+    isPersonalForOther || Boolean(assignedKey && assignedKey !== actorKey && actor.role === 'staff');
+
+  if (isPersonalForOther) {
+    return {
+      canOpen: false,
+      canReply: false,
+      canMarkSolved: false,
+      isOwnedByMe: false,
+      isLockedToOther: true,
+      isUnassigned: false,
+      isSolved,
+      lockedByLabelEn: 'Assigned to another staff schedule',
+      lockedByLabelUr: 'دوسرے اسٹاف کے کوٹہ میں تفویض شدہ',
+      lockReasonEn: 'This SOS ticket belongs to another staff member’s personal daily quota.',
+      lockReasonUr: 'یہ SOS ٹکٹ دوسرے اسٹاف ممبر کے ذاتی یومیہ کوٹہ سے متعلق ہے۔',
+    };
+  }
 
   if (isLockedToOther) {
     return {
@@ -436,13 +593,15 @@ export function evaluateAdminTicketUnlockOrReassign(
  */
 export function evaluateSosSolvedBonusEligibility(
   ticket: SupportTicket,
-  staffUserId: string
+  staffUserId: string,
+  configuredRewardRatePkr?: number
 ): {
   eligible: boolean;
   bonusPkr: number;
   errorEn?: string;
   errorUr?: string;
 } {
+  const effectiveRate = resolveStaffSosRewardRate({ sosRewardRate: configuredRewardRatePkr });
   const assignedId = (ticket.assignedStaffId || '').trim();
   const assignedKey = assignedId.toLowerCase();
   const staffKey = (staffUserId || '').trim().toLowerCase();
@@ -466,17 +625,21 @@ export function evaluateSosSolvedBonusEligibility(
   }
 
   if (ticket.sosBonusPaid === true || ticket.status === 'resolved') {
+    const paidAmount =
+      Number(ticket.sosBonusAmountPkr) > 0
+        ? Math.round(Number(ticket.sosBonusAmountPkr))
+        : effectiveRate;
     return {
       eligible: false,
       bonusPkr: 0,
-      errorEn: `This ticket is already Solved and the Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} SOS bonus has already been credited once.`,
-      errorUr: `یہ ٹکٹ پہلے ہی حل شدہ ہے اور ${STAFF_SOS_SOLVED_BONUS_PKR} روپے SOS بونس ایک بار دیا جا چکا ہے۔`,
+      errorEn: `This ticket is already Solved and the Rs. ${paidAmount} SOS bonus has already been credited once.`,
+      errorUr: `یہ ٹکٹ پہلے ہی حل شدہ ہے اور ${paidAmount} روپے SOS بونس ایک بار دیا جا چکا ہے۔`,
     };
   }
 
   return {
     eligible: true,
-    bonusPkr: STAFF_SOS_SOLVED_BONUS_PKR,
+    bonusPkr: effectiveRate,
   };
 }
 

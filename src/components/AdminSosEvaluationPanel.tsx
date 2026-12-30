@@ -595,6 +595,11 @@ export const AdminSosEvaluationPanel: React.FC<AdminSosEvaluationPanelProps> = (
                         >
                           {row.isActive ? (isUr ? 'فعال' : 'Active') : isUr ? 'بند' : 'Inactive'}
                         </span>
+                        {typeof row.sosRewardRate === 'number' && (
+                          <span className="rounded-md border border-emerald-400/30 bg-emerald-950/45 px-1.5 py-0.5 font-mono text-[9px] font-bold text-emerald-300">
+                            Rs. {row.sosRewardRate}/SOS
+                          </span>
+                        )}
                       </div>
                       <p className="text-[10px] text-[#f4efe6]/50 font-mono mt-0.5">
                         {row.email} • {row.phone}

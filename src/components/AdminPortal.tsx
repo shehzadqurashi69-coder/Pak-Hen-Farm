@@ -69,6 +69,7 @@ import {
   apiMarkAdminAlertRead,
   apiMarkAllAdminAlertsRead,
   apiGetStaffMembers,
+  apiSubscribeStaffMembers,
   apiGetAdminAgencyRequests,
   apiAdminUnlockOrReassignTicket,
   apiSyncSosEvaluationQueue,
@@ -662,11 +663,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       }
     );
 
+    const unsubStaffMembers = apiSubscribeStaffMembers((liveStaff) => {
+      setStaffMembers(liveStaff);
+    }, 100);
+
     return () => {
       unsubAlerts();
       unsubExits();
       unsubVerifs();
       unsubStaffChats();
+      unsubStaffMembers();
     };
   }, [adminUser?.id, adminUser?.role]);
 

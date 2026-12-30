@@ -140,6 +140,10 @@ export interface UserAccount {
   verificationSubmittedAt?: string;
   verificationReviewedAt?: string;
   verificationReviewedBy?: string;
+  // Dynamic Manual Staff Management Additive Fields (zero hardcoding; read live via onSnapshot)
+  sosRewardRate?: number; // Per-solved-SOS reward in PKR (defaults to 50 when unset)
+  dailySosQuota?: number; // Personal daily staggered SOS schedule quota (0 = global pool; 1..200 = personal 11:00–23:00 PKT)
+  statusUpdatedBy?: string;
   // Agency System Additive Fields (never alters existing investor walletBalance/activeHens/packages)
   agencyStatus?: 'none' | 'pending' | 'active' | 'expired';
   agencyWalletBalance?: number; // Separate 30% Agency Commission Wallet (PKR) — NEVER mixed with Main Wallet
@@ -317,10 +321,32 @@ export interface SupportTicket {
   evalSlot?: number;
   evalDayKey?: string; // e.g. '2026-12-26'
   evalDayIndex?: number; // 1..4 (window index) or legacy 1..7
-  evalKind?: 'immediate' | 'scheduled' | 'staggered_7day' | 'single_day_2026_12_26' | 'rolling_7day_2026_12_26';
+  evalKind?:
+    | 'immediate'
+    | 'scheduled'
+    | 'staggered_7day'
+    | 'single_day_2026_12_26'
+    | 'rolling_7day_2026_12_26'
+    | 'personal_daily_quota';
   evalFollowUpText?: string;
   evalFollowUpSent?: boolean;
   evalFollowUpSentAt?: string;
+  // Dynamic per-staff personal daily staggered SOS quota ownership (strictly isolated to this staff + Admin)
+  personalQuotaForStaffId?: string;
+  personalQuotaDate?: string; // YYYY-MM-DD in PKT
+  personalQuotaSlot?: number; // 1-indexed slot
+  sosRewardRateApplied?: number; // Exact per-ticket reward rate credited when solved
+}
+
+export interface PersonalStaffQuotaState {
+  id: string; // e.g. personalSosQuota_${staffId}
+  staffId: string;
+  date: string; // YYYY-MM-DD in PKT (Asia/Karachi)
+  dailyQuota: number; // Configured quota (1..200)
+  releasedSlots: number[]; // Unique 1..dailyQuota slots already released today
+  lastTicketReleasedAt?: string; // ISO timestamp for anti-dump cooldown
+  lastSyncedAt?: string;
+  createdAt: string;
 }
 
 /**
@@ -407,6 +433,8 @@ export interface StaffLeaderboardEntry {
   totalSosBonusEarnedPkr: number;
   currentSosWalletBalancePkr: number;
   evalBatchSolvedCount: number;
+  sosRewardRate?: number;
+  dailySosQuota?: number;
   rank: number;
 }
 

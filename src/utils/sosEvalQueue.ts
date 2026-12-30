@@ -28,7 +28,12 @@ import {
   SupportTicketMessage,
   UserAccount,
 } from '../types/farm';
-import { STAFF_SOS_SOLVED_BONUS_PKR, isStaffAccountActive } from './staffRules';
+import {
+  STAFF_SOS_SOLVED_BONUS_PKR,
+  isStaffAccountActive,
+  normalizeDailySosQuota,
+  resolveStaffSosRewardRate,
+} from './staffRules';
 
 export const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
 export const SOS_EVAL_ACTIVE_DATE = '2026-12-26';
@@ -1016,15 +1021,26 @@ export function buildStaffSosLeaderboard(
   tickets: SupportTicket[]
 ): StaffLeaderboardEntry[] {
   const evalSolvedByStaff = new Map<string, number>();
+  const resolvedBonusByStaff = new Map<string, { count: number; sumPkr: number }>();
   for (const t of tickets) {
-    if (
-      t.status === 'resolved' &&
-      (SOS_EVAL_TICKET_ID_SET.has(t.id) ||
-        (typeof t.evalSlot === 'number' && t.evalKind === 'rolling_7day_2026_12_26'))
-    ) {
+    if (t.status === 'resolved') {
       const solverId = (t.solvedByStaffId || t.assignedStaffId || '').trim().toLowerCase();
       if (solverId) {
-        evalSolvedByStaff.set(solverId, (evalSolvedByStaff.get(solverId) || 0) + 1);
+        const prev = resolvedBonusByStaff.get(solverId) || { count: 0, sumPkr: 0 };
+        const ticketBonus =
+          Number(t.sosBonusAmountPkr) > 0
+            ? Math.round(Number(t.sosBonusAmountPkr))
+            : STAFF_SOS_SOLVED_BONUS_PKR;
+        resolvedBonusByStaff.set(solverId, {
+          count: prev.count + 1,
+          sumPkr: prev.sumPkr + ticketBonus,
+        });
+        if (
+          SOS_EVAL_TICKET_ID_SET.has(t.id) ||
+          (typeof t.evalSlot === 'number' && t.evalKind === 'rolling_7day_2026_12_26')
+        ) {
+          evalSolvedByStaff.set(solverId, (evalSolvedByStaff.get(solverId) || 0) + 1);
+        }
       }
     }
   }
@@ -1032,13 +1048,16 @@ export function buildStaffSosLeaderboard(
   const rows = staffMembers
     .filter((s) => s.role === 'staff')
     .map((s) => {
+      const key = (s.id || '').trim().toLowerCase();
       const totalSosSolvedCount = Math.max(0, Math.round(Number(s.staffSolvedTicketsCount ?? 0) || 0));
-      const totalSosBonusEarnedPkr = totalSosSolvedCount * STAFF_SOS_SOLVED_BONUS_PKR;
+      const observed = resolvedBonusByStaff.get(key) || { count: 0, sumPkr: 0 };
+      const unmatchedCount = Math.max(0, totalSosSolvedCount - observed.count);
+      const totalSosBonusEarnedPkr = observed.sumPkr + unmatchedCount * STAFF_SOS_SOLVED_BONUS_PKR;
       const currentSosWalletBalancePkr = Math.max(
         0,
         Math.round(Number(s.staffSosWalletBalance ?? 0) || 0)
       );
-      const evalBatchSolvedCount = evalSolvedByStaff.get((s.id || '').trim().toLowerCase()) || 0;
+      const evalBatchSolvedCount = evalSolvedByStaff.get(key) || 0;
 
       return {
         staffId: s.id,
@@ -1051,6 +1070,8 @@ export function buildStaffSosLeaderboard(
         totalSosBonusEarnedPkr,
         currentSosWalletBalancePkr,
         evalBatchSolvedCount,
+        sosRewardRate: resolveStaffSosRewardRate(s),
+        dailySosQuota: normalizeDailySosQuota(s.dailySosQuota),
         rank: 0,
       };
     });

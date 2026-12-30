@@ -63,6 +63,7 @@ import {
   AdminStaffChatThread,
   AdminStaffChatMessage,
   AssignedSupportOfficerPublicCard,
+  PersonalStaffQuotaState,
 } from '../types/farm';
 import {
   isStaffVerified,
@@ -179,6 +180,12 @@ import {
   validateStaffRegistrationInput,
   generateStaffReferralCode,
   isStaffAccountActive,
+  isStaffBlocked,
+  isStaffSuspended,
+  resolveStaffSosRewardRate,
+  normalizeDailySosQuota,
+  validateStaffManagementSettingsInput,
+  StaffAccountControlState,
   calculateStaffInviteCommission,
   normalizeTicketMessages,
   evaluateStaffTicketAccess,
@@ -188,6 +195,11 @@ import {
   evaluateStaffWithdrawalRequest,
   computeStaffWithdrawalRefundBalances,
 } from '../utils/staffRules';
+import {
+  buildPersonalQuotaStateDocId,
+  buildPersonalQuotaSupportTicket,
+  planDuePersonalStaffRelease,
+} from '../utils/personalStaffQueue';
 import {
   SOS_EVAL_ACTIVE_DATE,
   SOS_EVAL_BATCH_RUN_KEY,
@@ -303,16 +315,19 @@ export async function cloudSignIn(emailOrPhone: string, pass: string): Promise<U
       return staffData;
     }
     const existingStaff = snap.data() as UserAccount;
-    if (!isStaffAccountActive(existingStaff)) {
-      throw new Error('Your staff account is currently inactive. Please contact the Farm Admin.');
+    if (isStaffBlocked(existingStaff)) {
+      const reasonSuffix = existingStaff.statusReason ? ` Reason: ${existingStaff.statusReason}` : '';
+      throw new Error(`Your staff account has been blocked by the Farm Admin.${reasonSuffix}`);
     }
     return {
       ...existingStaff,
-      staffActive: existingStaff.staffActive !== false,
+      staffActive: existingStaff.staffActive !== false && existingStaff.status !== 'suspended' && existingStaff.status !== 'banned',
       staffInviteWalletBalance: Number(existingStaff.staffInviteWalletBalance ?? 0),
       staffSosWalletBalance: Number(existingStaff.staffSosWalletBalance ?? 0),
       staffCommissionRatePct: Number(existingStaff.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
       staffSolvedTicketsCount: Number(existingStaff.staffSolvedTicketsCount ?? 0),
+      sosRewardRate: resolveStaffSosRewardRate(existingStaff),
+      dailySosQuota: normalizeDailySosQuota(existingStaff.dailySosQuota),
     };
   }
 
@@ -362,16 +377,19 @@ export async function cloudSignIn(emailOrPhone: string, pass: string): Promise<U
   }
 
   if (userData.role === 'staff') {
-    if (!isStaffAccountActive(userData)) {
-      throw new Error('Your staff account is currently inactive. Please contact the Farm Admin.');
+    if (isStaffBlocked(userData)) {
+      const reasonSuffix = userData.statusReason ? ` Reason: ${userData.statusReason}` : '';
+      throw new Error(`Your staff account has been blocked by the Farm Admin.${reasonSuffix}`);
     }
     return {
       ...userData,
-      staffActive: userData.staffActive !== false,
+      staffActive: userData.staffActive !== false && userData.status !== 'suspended' && userData.status !== 'banned',
       staffInviteWalletBalance: Number(userData.staffInviteWalletBalance ?? 0),
       staffSosWalletBalance: Number(userData.staffSosWalletBalance ?? 0),
       staffCommissionRatePct: Number(userData.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
       staffSolvedTicketsCount: Number(userData.staffSolvedTicketsCount ?? 0),
+      sosRewardRate: resolveStaffSosRewardRate(userData),
+      dailySosQuota: normalizeDailySosQuota(userData.dailySosQuota),
     };
   }
 
@@ -4465,10 +4483,103 @@ export async function cloudGetStaffMembers(limitCount: number = 100): Promise<Us
       staffSosWalletBalance: Number(data.staffSosWalletBalance ?? 0),
       staffCommissionRatePct: Number(data.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
       staffSolvedTicketsCount: Number(data.staffSolvedTicketsCount ?? 0),
+      sosRewardRate: resolveStaffSosRewardRate(data),
+      dailySosQuota: normalizeDailySosQuota(data.dailySosQuota),
     });
   });
   list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
   return list;
+}
+
+/**
+ * Bounded real-time listener for all staff accounts (Admin Panel Manage Staff & Verification).
+ */
+export function subscribeToStaffMembers(
+  callback: (staffList: UserAccount[]) => void,
+  limitCount: number = 100,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(collection(db, 'users'), where('role', '==', 'staff'), limit(limitCount));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: UserAccount[] = [];
+      snapshot.forEach((d) => {
+        const data = d.data() as UserAccount;
+        list.push({
+          ...data,
+          id: data.id || d.id,
+          staffActive:
+            data.staffActive !== false && data.status !== 'suspended' && data.status !== 'banned',
+          staffInviteWalletBalance: Number(data.staffInviteWalletBalance ?? 0),
+          staffSosWalletBalance: Number(data.staffSosWalletBalance ?? 0),
+          staffCommissionRatePct: Number(
+            data.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT
+          ),
+          staffSolvedTicketsCount: Number(data.staffSolvedTicketsCount ?? 0),
+          sosRewardRate: resolveStaffSosRewardRate(data),
+          dailySosQuota: normalizeDailySosQuota(data.dailySosQuota),
+        });
+      });
+      list.sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
+      callback(list);
+    },
+    (err) => {
+      console.warn('Staff members listener error:', err);
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Single-document real-time listener for a user/staff profile so Admin changes to
+ * sosRewardRate, dailySosQuota, status, statusReason, and wallet balances sync instantly.
+ */
+export function subscribeToUserProfile(
+  userId: string,
+  callback: (user: UserAccount | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const cleanId = String(userId || '').trim();
+  if (!cleanId) {
+    callback(null);
+    return () => {};
+  }
+  const ref = doc(db, 'users', cleanId);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        callback(null);
+        return;
+      }
+      const data = snap.data() as UserAccount;
+      if (data.role === 'staff') {
+        callback({
+          ...data,
+          id: data.id || snap.id,
+          staffActive:
+            data.staffActive !== false && data.status !== 'suspended' && data.status !== 'banned',
+          staffInviteWalletBalance: Number(data.staffInviteWalletBalance ?? 0),
+          staffSosWalletBalance: Number(data.staffSosWalletBalance ?? 0),
+          staffCommissionRatePct: Number(
+            data.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT
+          ),
+          staffSolvedTicketsCount: Number(data.staffSolvedTicketsCount ?? 0),
+          sosRewardRate: resolveStaffSosRewardRate(data),
+          dailySosQuota: normalizeDailySosQuota(data.dailySosQuota),
+        });
+        return;
+      }
+      callback({ ...data, id: data.id || snap.id });
+    },
+    (err) => {
+      console.warn('User profile listener error:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function cloudUpdateStaffStatus(
@@ -4491,11 +4602,72 @@ export async function cloudUpdateStaffStatus(
   const patch = {
     staffActive: active,
     status: active ? ('active' as const) : ('suspended' as const),
+    statusUpdatedAt: new Date().toISOString(),
+    statusUpdatedBy: adminUser.email || adminUser.id,
+    ...(active ? { statusReason: '' } : {}),
   };
   await updateDoc(ref, patch);
   return {
     ...existing,
     ...patch,
+    staffInviteWalletBalance: Number(existing.staffInviteWalletBalance ?? 0),
+    staffSosWalletBalance: Number(existing.staffSosWalletBalance ?? 0),
+    staffCommissionRatePct: Number(existing.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
+    staffSolvedTicketsCount: Number(existing.staffSolvedTicketsCount ?? 0),
+    sosRewardRate: resolveStaffSosRewardRate(existing),
+    dailySosQuota: normalizeDailySosQuota(existing.dailySosQuota),
+  };
+}
+
+/**
+ * Persists dynamic per-staff management controls (SOS Reward Rate, Daily Personal Quota,
+ * Account Status: Active / Suspend / Block, and optional Reason/Note) directly to Firestore.
+ */
+export async function cloudUpdateStaffSettings(
+  adminUser: UserAccount,
+  staffId: string,
+  input: {
+    sosRewardRate: number;
+    dailySosQuota: number;
+    controlState: StaffAccountControlState;
+    statusReason?: string;
+  }
+): Promise<UserAccount> {
+  if (!adminUser || adminUser.role !== 'admin') {
+    throw new Error('Only the Farm Admin can update staff settings.');
+  }
+  const validation = validateStaffManagementSettingsInput(input);
+  if (!validation.valid) {
+    throw new Error(validation.errorEn || 'Invalid staff settings.');
+  }
+
+  const ref = doc(db, 'users', staffId);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) {
+    throw new Error('Staff account not found.');
+  }
+  const existing = snap.data() as UserAccount;
+  if (existing.role !== 'staff') {
+    throw new Error('Target account is not a staff member.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const patch = {
+    sosRewardRate: validation.cleanRewardRate,
+    dailySosQuota: validation.cleanDailyQuota,
+    status: validation.cleanStatus,
+    staffActive: validation.cleanStaffActive,
+    statusReason: validation.cleanStatusReason,
+    statusUpdatedAt: nowIso,
+    statusUpdatedBy: adminUser.email || adminUser.id,
+  };
+
+  await updateDoc(ref, sanitizeFirestorePayload(patch));
+
+  return {
+    ...existing,
+    ...patch,
+    id: existing.id || snap.id,
     staffInviteWalletBalance: Number(existing.staffInviteWalletBalance ?? 0),
     staffSosWalletBalance: Number(existing.staffSosWalletBalance ?? 0),
     staffCommissionRatePct: Number(existing.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
@@ -4646,8 +4818,11 @@ export async function cloudStaffOpenAndLockTicket(
       throw new Error('Staff account record not found.');
     }
     const freshStaff = staffSnap.data() as UserAccount;
-    if (!isStaffAccountActive(freshStaff)) {
-      throw new Error('Your staff account is inactive. Please contact Admin.');
+    if (isStaffBlocked(freshStaff)) {
+      throw new Error('Your staff account has been blocked by the Farm Admin.');
+    }
+    if (isStaffSuspended(freshStaff) || !isStaffAccountActive(freshStaff)) {
+      throw new Error('Your ID is suspended. You cannot open or lock new SOS tickets.');
     }
     if (!isStaffVerified(freshStaff)) {
       throw new Error(
@@ -4803,8 +4978,11 @@ export async function cloudStaffReplyTicket(
       throw new Error('Staff account record not found.');
     }
     const freshStaff = staffSnap.data() as UserAccount;
-    if (!isStaffAccountActive(freshStaff)) {
-      throw new Error('Your staff account is inactive. Please contact Admin.');
+    if (isStaffBlocked(freshStaff)) {
+      throw new Error('Your staff account has been blocked by the Farm Admin.');
+    }
+    if (isStaffSuspended(freshStaff) || !isStaffAccountActive(freshStaff)) {
+      throw new Error('Your ID is suspended. You cannot reply to SOS tickets right now.');
     }
     if (!isStaffVerified(freshStaff)) {
       throw new Error(
@@ -4893,8 +5071,11 @@ export async function cloudStaffMarkTicketSolved(
     const existingTicket = ticketSnap.data() as SupportTicket;
     const freshStaff = staffSnap.data() as UserAccount;
 
-    if (!isStaffAccountActive(freshStaff)) {
-      throw new Error('Your staff account is inactive. Please contact Admin.');
+    if (isStaffBlocked(freshStaff)) {
+      throw new Error('Your staff account has been blocked by the Farm Admin.');
+    }
+    if (isStaffSuspended(freshStaff) || !isStaffAccountActive(freshStaff)) {
+      throw new Error('Your ID is suspended. You cannot solve SOS tickets right now.');
     }
     if (!isStaffVerified(freshStaff)) {
       throw new Error(
@@ -4902,7 +5083,12 @@ export async function cloudStaffMarkTicketSolved(
       );
     }
 
-    const eligibility = evaluateSosSolvedBonusEligibility(existingTicket, staffUser.id);
+    const effectiveRewardRate = resolveStaffSosRewardRate(freshStaff);
+    const eligibility = evaluateSosSolvedBonusEligibility(
+      existingTicket,
+      staffUser.id,
+      effectiveRewardRate
+    );
     if (!eligibility.eligible) {
       throw new Error(eligibility.errorEn || 'You cannot mark this ticket as Solved.');
     }
@@ -4920,7 +5106,8 @@ export async function cloudStaffMarkTicketSolved(
       solvedByStaffId: staffUser.id,
       solvedByStaffName: freshStaff.fullName || freshStaff.email,
       sosBonusPaid: true,
-      sosBonusAmountPkr: existingTicket.sosBonusAmountPkr || STAFF_SOS_SOLVED_BONUS_PKR,
+      sosBonusAmountPkr: existingTicket.sosBonusAmountPkr || bonusToCredit,
+      sosRewardRateApplied: effectiveRewardRate,
       seenByStaff: true,
       seenByStaffAt: existingTicket.seenByStaffAt || nowIso,
       read: true,
@@ -4958,6 +5145,121 @@ export async function cloudStaffMarkTicketSolved(
       },
       updatedStaffUser,
       bonusCreditedPkr: bonusToCredit,
+    };
+  });
+}
+
+/**
+ * Atomically & idempotently syncs a staff member's personal daily staggered SOS schedule
+ * (11:00–23:00 PKT) when their `dailySosQuota > 0`. Releases at most 1 due ticket per sync.
+ */
+export async function cloudSyncPersonalStaffQueue(
+  staffUser: UserAccount
+): Promise<{
+  quotaState: PersonalStaffQuotaState | null;
+  newlyReleasedCount: number;
+  nextScheduledAtMs: number | null;
+}> {
+  if (!staffUser?.id || staffUser.role !== 'staff') {
+    return { quotaState: null, newlyReleasedCount: 0, nextScheduledAtMs: null };
+  }
+  const quota = normalizeDailySosQuota(staffUser.dailySosQuota);
+  if (quota <= 0 || !isStaffAccountActive(staffUser) || !isStaffVerified(staffUser)) {
+    return { quotaState: null, newlyReleasedCount: 0, nextScheduledAtMs: null };
+  }
+
+  const stateDocId = buildPersonalQuotaStateDocId(staffUser.id);
+  const stateRef = doc(db, 'settings', stateDocId);
+
+  const preSnap = await getDoc(stateRef);
+  const preState = preSnap.exists() ? (preSnap.data() as PersonalStaffQuotaState) : null;
+  const prePlan = planDuePersonalStaffRelease({
+    staffUser,
+    quotaState: preState,
+    nowMs: Date.now(),
+  });
+
+  if (!prePlan.shouldInitOrResetState && prePlan.slotToRelease === null && preState) {
+    return {
+      quotaState: preState,
+      newlyReleasedCount: 0,
+      nextScheduledAtMs: prePlan.nextScheduledAtMs,
+    };
+  }
+
+  return await runTransaction(db, async (tx) => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const [freshStaffSnap, freshStateSnap] = await Promise.all([
+      tx.get(doc(db, 'users', staffUser.id)),
+      tx.get(stateRef),
+    ]);
+    if (!freshStaffSnap.exists()) {
+      return { quotaState: null, newlyReleasedCount: 0, nextScheduledAtMs: null };
+    }
+    const freshStaff = freshStaffSnap.data() as UserAccount;
+    if (!isStaffAccountActive(freshStaff) || !isStaffVerified(freshStaff)) {
+      return { quotaState: null, newlyReleasedCount: 0, nextScheduledAtMs: null };
+    }
+    const existingState = freshStateSnap.exists()
+      ? (freshStateSnap.data() as PersonalStaffQuotaState)
+      : null;
+
+    const plan = planDuePersonalStaffRelease({
+      staffUser: freshStaff,
+      quotaState: existingState,
+      nowMs,
+    });
+
+    if (!plan.shouldInitOrResetState && plan.slotToRelease === null && existingState) {
+      return {
+        quotaState: existingState,
+        newlyReleasedCount: 0,
+        nextScheduledAtMs: plan.nextScheduledAtMs,
+      };
+    }
+
+    const nextReleased = new Set<number>(plan.releasedSlotsToday);
+    let newlyReleasedCount = 0;
+    let lastTicketReleasedAt =
+      !plan.shouldInitOrResetState ? existingState?.lastTicketReleasedAt : undefined;
+
+    if (plan.slotToRelease !== null) {
+      const candidateTicket = buildPersonalQuotaSupportTicket({
+        staffUser: freshStaff,
+        pktDateStr: plan.pktDateStr,
+        slot: plan.slotToRelease,
+        createdAtIso: nowIso,
+      });
+      const ticketRef = doc(db, 'tickets', candidateTicket.id);
+      const ticketSnap = await tx.get(ticketRef);
+      nextReleased.add(plan.slotToRelease);
+      if (!ticketSnap.exists()) {
+        tx.set(ticketRef, sanitizeFirestorePayload(candidateTicket));
+        newlyReleasedCount = 1;
+        lastTicketReleasedAt = nowIso;
+      }
+    }
+
+    const nextState: PersonalStaffQuotaState = {
+      id: stateDocId,
+      staffId: freshStaff.id,
+      date: plan.pktDateStr,
+      dailyQuota: plan.dailyQuota,
+      releasedSlots: Array.from(nextReleased).sort((a, b) => a - b),
+      lastSyncedAt: nowIso,
+      createdAt:
+        !plan.shouldInitOrResetState && existingState?.createdAt
+          ? existingState.createdAt
+          : nowIso,
+      ...(lastTicketReleasedAt ? { lastTicketReleasedAt } : {}),
+    };
+
+    tx.set(stateRef, sanitizeFirestorePayload(nextState));
+    return {
+      quotaState: nextState,
+      newlyReleasedCount,
+      nextScheduledAtMs: plan.nextScheduledAtMs,
     };
   });
 }

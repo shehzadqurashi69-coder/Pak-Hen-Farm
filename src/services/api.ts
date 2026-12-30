@@ -117,13 +117,17 @@ import {
   cloudBumpAppConfigVersion,
   cloudRegisterStaffMember,
   cloudGetStaffMembers,
+  subscribeToStaffMembers,
+  subscribeToUserProfile,
   cloudUpdateStaffStatus,
+  cloudUpdateStaffSettings,
   cloudSendUserTicketMessage,
   cloudMarkTicketSeenByStaff,
   cloudStaffOpenAndLockTicket,
   cloudAdminUnlockOrReassignTicket,
   cloudStaffReplyTicket,
   cloudStaffMarkTicketSolved,
+  cloudSyncPersonalStaffQueue,
   cloudSubmitAgencyRequest,
   cloudGetUserAgencyRequests,
   cloudGetAdminAgencyRequests,
@@ -1007,6 +1011,47 @@ export async function apiUpdateStaffStatus(
   invalidateCacheKey(CACHE_KEYS.user(staffId));
   invalidateCacheKey(CACHE_KEYS.adminUsers);
   return updated;
+}
+
+export function apiSubscribeStaffMembers(
+  callback: (staffList: UserAccount[]) => void,
+  limitCount: number = 100,
+  onError?: (err: unknown) => void
+) {
+  return subscribeToStaffMembers(callback, limitCount, onError);
+}
+
+export function apiSubscribeUserProfile(
+  userId: string,
+  callback: (user: UserAccount | null) => void,
+  onError?: (err: unknown) => void
+) {
+  return subscribeToUserProfile(userId, callback, onError);
+}
+
+export async function apiUpdateStaffSettings(
+  adminUser: UserAccount,
+  staffId: string,
+  input: {
+    sosRewardRate: number;
+    dailySosQuota: number;
+    controlState: 'active' | 'suspended' | 'blocked';
+    statusReason?: string;
+  }
+): Promise<UserAccount> {
+  const updated = await cloudUpdateStaffSettings(adminUser, staffId, input);
+  invalidateCacheKey(CACHE_KEYS.adminStaff);
+  invalidateCacheKey(CACHE_KEYS.user(staffId));
+  invalidateCacheKey(CACHE_KEYS.adminUsers);
+  return updated;
+}
+
+export async function apiSyncPersonalStaffQueue(staffUser: UserAccount) {
+  const res = await cloudSyncPersonalStaffQueue(staffUser);
+  if (res.newlyReleasedCount > 0) {
+    invalidateCacheKey(CACHE_KEYS.adminTickets);
+  }
+  return res;
 }
 
 // ---------------- USER ALERTS ----------------

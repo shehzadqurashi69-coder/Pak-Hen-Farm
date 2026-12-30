@@ -19,6 +19,12 @@ import {
   computeStaffWithdrawalRefundBalances,
   getStaffWithdrawalDateWindow,
   STAFF_WITHDRAWAL_WINDOW_LOCKED_EN,
+  resolveStaffSosRewardRate,
+  normalizeDailySosQuota,
+  getStaffAccountControlState,
+  isStaffSuspended,
+  isStaffBlocked,
+  validateStaffManagementSettingsInput,
 } from './staffRules';
 import { SupportTicket } from '../types/farm';
 
@@ -355,5 +361,137 @@ test('9. Staff withdrawals strictly enforce 15th and 25th PKT (Asia/Karachi) and
   assert.ok((blocked.errorEn || '').includes(STAFF_WITHDRAWAL_WINDOW_LOCKED_EN));
   assert.ok((blocked.errorEn || '').includes('January 15, 2027 (PKT)'));
 });
+
+test('10. Dynamic per-staff reward rate, daily quota & Active/Suspend/Block validation', () => {
+  // Default fallback when unset or invalid
+  assert.equal(resolveStaffSosRewardRate(undefined), 50);
+  assert.equal(resolveStaffSosRewardRate({ sosRewardRate: 0 }), 50);
+  assert.equal(resolveStaffSosRewardRate({ sosRewardRate: -10 }), 50);
+  // Presets & custom rates
+  assert.equal(resolveStaffSosRewardRate({ sosRewardRate: 25 }), 25);
+  assert.equal(resolveStaffSosRewardRate({ sosRewardRate: 50 }), 50);
+  assert.equal(resolveStaffSosRewardRate({ sosRewardRate: 100 }), 100);
+  assert.equal(resolveStaffSosRewardRate({ sosRewardRate: 175 }), 175);
+  assert.equal(resolveStaffSosRewardRate({ sosRewardRate: 99999 }), 5000);
+
+  // Quota normalization (0 = global pool, clamped 0..200)
+  assert.equal(normalizeDailySosQuota(undefined), 0);
+  assert.equal(normalizeDailySosQuota(0), 0);
+  assert.equal(normalizeDailySosQuota(-5), 0);
+  assert.equal(normalizeDailySosQuota(40), 40);
+  assert.equal(normalizeDailySosQuota(500), 200);
+
+  // Status mapping Active / Suspend / Block
+  assert.equal(getStaffAccountControlState({ role: 'staff', status: 'active', staffActive: true }), 'active');
+  assert.equal(getStaffAccountControlState({ role: 'staff', status: 'suspended', staffActive: false }), 'suspended');
+  assert.equal(getStaffAccountControlState({ role: 'staff', status: 'active', staffActive: false }), 'suspended');
+  assert.equal(getStaffAccountControlState({ role: 'staff', status: 'banned', staffActive: false }), 'blocked');
+  assert.equal(isStaffSuspended({ role: 'staff', status: 'suspended', staffActive: false }), true);
+  assert.equal(isStaffBlocked({ role: 'staff', status: 'banned', staffActive: false }), true);
+  assert.equal(isStaffAccountActive({ role: 'staff', status: 'banned', staffActive: true }), false);
+
+  // Settings validation
+  const okSuspend = validateStaffManagementSettingsInput({
+    sosRewardRate: 100,
+    dailySosQuota: 50,
+    controlState: 'suspended',
+    statusReason: 'Pending review',
+  });
+  assert.equal(okSuspend.valid, true);
+  assert.equal(okSuspend.cleanRewardRate, 100);
+  assert.equal(okSuspend.cleanDailyQuota, 50);
+  assert.equal(okSuspend.cleanStatus, 'suspended');
+  assert.equal(okSuspend.cleanStaffActive, false);
+  assert.equal(okSuspend.cleanStatusReason, 'Pending review');
+
+  const okActiveClearsReason = validateStaffManagementSettingsInput({
+    sosRewardRate: '75',
+    dailySosQuota: '0',
+    controlState: 'active',
+    statusReason: 'Old reason',
+  });
+  assert.equal(okActiveClearsReason.valid, true);
+  assert.equal(okActiveClearsReason.cleanStatus, 'active');
+  assert.equal(okActiveClearsReason.cleanStaffActive, true);
+  assert.equal(okActiveClearsReason.cleanStatusReason, '');
+
+  const okBlock = validateStaffManagementSettingsInput({
+    sosRewardRate: 25,
+    dailySosQuota: 0,
+    controlState: 'blocked',
+    statusReason: 'Policy violation',
+  });
+  assert.equal(okBlock.valid, true);
+  assert.equal(okBlock.cleanStatus, 'banned');
+  assert.equal(okBlock.cleanStaffActive, false);
+
+  const badRate = validateStaffManagementSettingsInput({
+    sosRewardRate: 0,
+    dailySosQuota: 10,
+    controlState: 'active',
+  });
+  assert.equal(badRate.valid, false);
+
+  const badQuota = validateStaffManagementSettingsInput({
+    sosRewardRate: 50,
+    dailySosQuota: 250,
+    controlState: 'active',
+  });
+  assert.equal(badQuota.valid, false);
+
+  // Bonus eligibility uses configured per-staff rate strictly once
+  const lockedTicket: SupportTicket = {
+    id: 'SOS-DYN-1',
+    userId: 'USR-1',
+    userName: 'Test Farmer',
+    userEmail: 'farmer@gmail.com',
+    userPhone: '03001112223',
+    subject: 'Issue',
+    message: 'Need help',
+    status: 'in_progress',
+    assignedStaffId: 'STF-A',
+    assignedStaffName: 'Staff A',
+    createdAt: '2026-12-30T08:00:00Z',
+  };
+  assert.equal(evaluateSosSolvedBonusEligibility(lockedTicket, 'STF-A', 100).bonusPkr, 100);
+  assert.equal(evaluateSosSolvedBonusEligibility(lockedTicket, 'STF-A', 25).bonusPkr, 25);
+  assert.equal(evaluateSosSolvedBonusEligibility(lockedTicket, 'STF-A').bonusPkr, 50);
+
+  // Already solved ticket blocks double credit and reports actual paid amount
+  const solvedTicket: SupportTicket = {
+    ...lockedTicket,
+    status: 'resolved',
+    sosBonusPaid: true,
+    sosBonusAmountPkr: 100,
+  };
+  const doubleTry = evaluateSosSolvedBonusEligibility(solvedTicket, 'STF-A', 150);
+  assert.equal(doubleTry.eligible, false);
+  assert.equal(doubleTry.bonusPkr, 0);
+  assert.ok((doubleTry.errorEn || '').includes('Rs. 100'));
+});
+
+test('11. Personal quota tickets cannot be opened by other staff members', () => {
+  const personalTicket: SupportTicket = {
+    id: 'SOS-P-STFA-20261230-001',
+    userId: 'USR-9',
+    userName: 'Ali',
+    userEmail: 'ali@gmail.com',
+    userPhone: '03004445556',
+    subject: 'Feed issue',
+    message: 'Check feed',
+    status: 'open',
+    createdAt: '2026-12-30T07:00:00Z',
+    personalQuotaForStaffId: 'STF-A',
+    personalQuotaDate: '2026-12-30',
+    personalQuotaSlot: 1,
+  };
+  const otherAccess = evaluateStaffTicketAccess(personalTicket, { id: 'STF-B', role: 'staff' });
+  assert.equal(otherAccess.canOpen, false);
+  assert.equal(otherAccess.isLockedToOther, true);
+  const ownerAccess = evaluateStaffTicketAccess(personalTicket, { id: 'STF-A', role: 'staff' });
+  assert.equal(ownerAccess.canOpen, true);
+  assert.equal(ownerAccess.isLockedToOther, false);
+});
+
 
 

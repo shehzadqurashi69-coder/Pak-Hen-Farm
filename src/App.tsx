@@ -40,10 +40,12 @@ import {
   apiSyncSmartAppConfig,
   apiGetUserAlerts,
   apiMarkAlertsAsRead,
+  apiSubscribeUserProfile,
   clearAllAppCache,
   classifyFirestoreError,
   getFriendlyErrorMessage,
 } from './services/api';
+import { isStaffBlocked } from './utils/staffRules';
 import { Header } from './components/Header';
 import { AuthScreen } from './components/AuthScreen';
 import { UserDashboard } from './components/UserDashboard';
@@ -99,6 +101,7 @@ export default function App() {
   );
   const [isRefreshingBalance, setIsRefreshingBalance] = useState(false);
   const [walletSyncError, setWalletSyncError] = useState<string | null>(null);
+  const [blockedLogoutNotice, setBlockedLogoutNotice] = useState<string | null>(null);
   const freshLoginUserIdRef = useRef<string | null>(null);
   const [isSoundMuted, setIsSoundMuted] = useState<boolean>(() => readFarmSoundMuted());
 
@@ -230,10 +233,34 @@ export default function App() {
         reportDbError(err);
       });
 
-    // Staff portal skips investor-only stats, collections, and user alerts reads
+    // Staff portal skips investor-only stats, collections, and user alerts reads.
+    // Attach a single-doc real-time listener so Admin changes to sosRewardRate, dailySosQuota,
+    // status (Active / Suspend / Block), statusReason, and wallets take effect immediately.
     if (currentUser.role === 'staff') {
+      const unsubStaffProfile = apiSubscribeUserProfile(currentUser.id, (freshStaff) => {
+        if (cancelled || !freshStaff) return;
+        if (isStaffBlocked(freshStaff)) {
+          const reason = freshStaff.statusReason ? ` (${freshStaff.statusReason})` : '';
+          clearAllAppCache();
+          freshLoginUserIdRef.current = null;
+          setCurrentUser(null);
+          setCurrentUserState(null);
+          setActiveScreen('dashboard');
+          setBlockedLogoutNotice(
+            lang === 'ur'
+              ? `آپ کا اسٹاف اکاؤنٹ فارم ایڈمن کی جانب سے بلاک کر دیا گیا ہے${reason}۔`
+              : `Your staff account has been blocked by the Farm Admin${reason}.`
+          );
+          return;
+        }
+        setCurrentUserState(freshStaff);
+        setCurrentUser(freshStaff);
+        setWalletSyncStatus('synced');
+        setWalletSyncError(null);
+      });
       return () => {
         cancelled = true;
+        unsubStaffProfile();
       };
     }
 
@@ -409,6 +436,7 @@ export default function App() {
   const handleLoginSuccess = async (user: UserAccount) => {
     setDbNotice(null);
     setWalletSyncError(null);
+    setBlockedLogoutNotice(null);
     freshLoginUserIdRef.current = user.id;
     setWalletSyncStatus('synced');
     setCurrentUserState(user);
@@ -445,13 +473,31 @@ export default function App() {
   // If not authenticated, show Clean Sign In / Register Screen with ZERO Firestore reads
   if (!currentUser) {
     return (
-      <AuthScreen
-        onSuccess={handleLoginSuccess}
-        lang={lang}
-        onToggleLang={handleToggleLang}
-        isSoundMuted={isSoundMuted}
-        onToggleSound={handleToggleSound}
-      />
+      <>
+        {blockedLogoutNotice && (
+          <div
+            data-testid="staff-blocked-logout-notice"
+            className="fixed top-3 left-1/2 -translate-x-1/2 z-[100] w-[92%] max-w-lg rounded-2xl border border-rose-500/60 bg-rose-950/95 px-4 py-3 text-xs font-bold text-rose-100 shadow-2xl flex items-start justify-between gap-3"
+          >
+            <span>{blockedLogoutNotice}</span>
+            <button
+              type="button"
+              onClick={() => setBlockedLogoutNotice(null)}
+              aria-label="Dismiss notice"
+              className="rounded-lg p-0.5 text-rose-300 hover:bg-rose-900/60 cursor-pointer shrink-0"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+        <AuthScreen
+          onSuccess={handleLoginSuccess}
+          lang={lang}
+          onToggleLang={handleToggleLang}
+          isSoundMuted={isSoundMuted}
+          onToggleSound={handleToggleSound}
+        />
+      </>
     );
   }
 

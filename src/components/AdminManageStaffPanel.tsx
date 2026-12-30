@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   SosEvaluationBatchState,
   SupportTicket,
@@ -6,13 +6,21 @@ import {
 } from '../types/farm';
 import {
   apiRegisterStaffMember,
-  apiUpdateStaffStatus,
+  apiUpdateStaffSettings,
   getFriendlyErrorMessage,
 } from '../services/api';
 import {
   STAFF_INVITE_COMMISSION_RATE_PCT,
   STAFF_SOS_SOLVED_BONUS_PKR,
+  STAFF_SOS_REWARD_RATE_PRESETS,
+  STAFF_MAX_DAILY_SOS_QUOTA,
+  STAFF_MAX_SOS_REWARD_RATE_PKR,
+  StaffAccountControlState,
+  getStaffAccountControlState,
   isStaffAccountActive,
+  normalizeDailySosQuota,
+  resolveStaffSosRewardRate,
+  validateStaffManagementSettingsInput,
   validateStaffRegistrationInput,
 } from '../utils/staffRules';
 import { AdminSosEvaluationPanel } from './AdminSosEvaluationPanel';
@@ -37,7 +45,451 @@ import {
   AlertCircle,
   Loader2,
   User,
+  Save,
+  Ban,
+  PauseCircle,
+  CalendarClock,
 } from 'lucide-react';
+
+interface StaffDirectoryRowProps {
+  staff: UserAccount;
+  adminUser: UserAccount;
+  lang: 'en' | 'ur';
+  copiedCodeId: string | null;
+  onCopyCode: (staffId: string, code: string) => void;
+  onStaffUpdated: (staff: UserAccount) => void;
+  onGlobalToast: (toast: { type: 'success' | 'error'; text: string }) => void;
+}
+
+const StaffDirectoryRow: React.FC<StaffDirectoryRowProps> = ({
+  staff,
+  adminUser,
+  lang,
+  copiedCodeId,
+  onCopyCode,
+  onStaffUpdated,
+  onGlobalToast,
+}) => {
+  const isUr = lang === 'ur';
+  const liveRate = resolveStaffSosRewardRate(staff);
+  const liveQuota = normalizeDailySosQuota(staff.dailySosQuota);
+  const liveControlState = getStaffAccountControlState(staff);
+  const liveReason = staff.statusReason || '';
+
+  const [rateDraft, setRateDraft] = useState<string>(String(liveRate));
+  const [quotaDraft, setQuotaDraft] = useState<string>(String(liveQuota));
+  const [statusDraft, setStatusDraft] = useState<StaffAccountControlState>(liveControlState);
+  const [reasonDraft, setReasonDraft] = useState<string>(liveReason);
+  const [isSaving, setIsSaving] = useState(false);
+  const [rowMsg, setRowMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const isDirty =
+    String(liveRate) !== rateDraft.trim() ||
+    String(liveQuota) !== (quotaDraft.trim() === '' ? '0' : quotaDraft.trim()) ||
+    liveControlState !== statusDraft ||
+    liveReason.trim() !== reasonDraft.trim();
+
+  // Keep draft aligned with live Firestore changes when admin isn't actively editing this row
+  useEffect(() => {
+    if (!isSaving && !rowMsg) {
+      setRateDraft(String(liveRate));
+      setQuotaDraft(String(liveQuota));
+      setStatusDraft(liveControlState);
+      setReasonDraft(liveReason);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveRate, liveQuota, liveControlState, liveReason]);
+
+  const handleSave = async () => {
+    if (isSaving) return;
+    setRowMsg(null);
+
+    const validation = validateStaffManagementSettingsInput({
+      sosRewardRate: rateDraft,
+      dailySosQuota: quotaDraft,
+      controlState: statusDraft,
+      statusReason: reasonDraft,
+    });
+
+    if (!validation.valid) {
+      const msg = (isUr ? validation.errorUr : validation.errorEn) || 'Invalid settings.';
+      setRowMsg({ type: 'error', text: msg });
+      onGlobalToast({ type: 'error', text: `${staff.fullName}: ${msg}` });
+      return;
+    }
+
+    try {
+      setIsSaving(true);
+      const updated = await apiUpdateStaffSettings(adminUser, staff.id, {
+        sosRewardRate: validation.cleanRewardRate,
+        dailySosQuota: validation.cleanDailyQuota,
+        controlState: validation.controlState,
+        statusReason: validation.cleanStatusReason,
+      });
+      onStaffUpdated(updated);
+      setRateDraft(String(validation.cleanRewardRate));
+      setQuotaDraft(String(validation.cleanDailyQuota));
+      setStatusDraft(validation.controlState);
+      setReasonDraft(validation.cleanStatusReason);
+
+      const statusText =
+        validation.controlState === 'blocked'
+          ? isUr
+            ? 'بلاک (Blocked)'
+            : 'Blocked'
+          : validation.controlState === 'suspended'
+          ? isUr
+            ? 'معطل (Suspended)'
+            : 'Suspended'
+          : isUr
+          ? 'فعال (Active)'
+          : 'Active';
+
+      const msg = isUr
+        ? `${updated.fullName} کی سیٹنگز محفوظ ہو گئیں — ریٹ: Rs. ${validation.cleanRewardRate} / SOS، یومیہ کوٹہ: ${validation.cleanDailyQuota || 'گلوبل پول'}، اسٹیٹس: ${statusText}۔`
+        : `Saved ${updated.fullName} — Rate: Rs. ${validation.cleanRewardRate}/SOS, Quota: ${validation.cleanDailyQuota > 0 ? `${validation.cleanDailyQuota}/day` : 'Global Pool'}, Status: ${statusText}.`;
+
+      setRowMsg({ type: 'success', text: msg });
+      onGlobalToast({ type: 'success', text: msg });
+      window.setTimeout(() => {
+        setRowMsg((prev) => (prev?.type === 'success' ? null : prev));
+      }, 3500);
+    } catch (err: any) {
+      const msg = getFriendlyErrorMessage(err, lang);
+      setRowMsg({ type: 'error', text: msg });
+      onGlobalToast({ type: 'error', text: `${staff.fullName}: ${msg}` });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const inviteWallet = Number(staff.staffInviteWalletBalance ?? 0);
+  const sosWallet = Number(staff.staffSosWalletBalance ?? 0);
+  const solvedCount = Number(staff.staffSolvedTicketsCount ?? 0);
+  const ratePct = Number(staff.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT);
+
+  return (
+    <div
+      data-testid={`manage-staff-row-${staff.id}`}
+      className={`rounded-2xl border p-4 space-y-3.5 transition-colors ${
+        liveControlState === 'blocked'
+          ? 'border-rose-500/45 bg-rose-950/15'
+          : liveControlState === 'suspended'
+          ? 'border-amber-500/45 bg-amber-950/15'
+          : 'border-[#d4af37]/25 bg-[#051a10]/85'
+      }`}
+    >
+      {/* Identity & Live Wallets Header */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-sm text-[#f4efe6]">{staff.fullName}</span>
+            <span
+              data-testid={`manage-staff-status-badge-${staff.id}`}
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black uppercase ${
+                liveControlState === 'active'
+                  ? 'border-emerald-500/40 bg-emerald-950/60 text-emerald-300'
+                  : liveControlState === 'suspended'
+                  ? 'border-amber-500/45 bg-amber-950/70 text-amber-200'
+                  : 'border-rose-500/50 bg-rose-950/70 text-rose-200'
+              }`}
+            >
+              {liveControlState === 'active'
+                ? isUr
+                  ? 'فعال (Active)'
+                  : 'Active'
+                : liveControlState === 'suspended'
+                ? isUr
+                  ? 'معطل (Suspended)'
+                  : 'Suspended'
+                : isUr
+                ? 'بلاک (Blocked)'
+                : 'Blocked'}
+            </span>
+            <span className="rounded-full border border-emerald-400/35 bg-emerald-950/45 px-2 py-0.5 text-[10px] font-black font-mono text-emerald-300">
+              Rs. {liveRate} / SOS
+            </span>
+            <span className="rounded-full border border-[#d4af37]/30 bg-[#0a2618] px-2 py-0.5 text-[10px] font-bold text-[#f3df88]">
+              {liveQuota > 0
+                ? isUr
+                  ? `ذاتی کوٹہ: ${liveQuota}/دن`
+                  : `Personal Quota: ${liveQuota}/day`
+                : isUr
+                ? 'گلوبل پول'
+                : 'Global Pool'}
+            </span>
+            <span className="font-mono text-[10px] text-[#f4efe6]/45">{staff.id}</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#f4efe6]/75">
+            <span className="inline-flex items-center gap-1.5">
+              <Mail className="h-3.5 w-3.5 text-[#d4af37]/75" />
+              <span className="font-mono">{staff.email}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Phone className="h-3.5 w-3.5 text-[#d4af37]/75" />
+              <span className="font-mono">{staff.phone}</span>
+            </span>
+            {staff.referralCode && (
+              <button
+                type="button"
+                onClick={() => onCopyCode(staff.id, staff.referralCode)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#d4af37]/30 bg-[#0a2618] px-2 py-0.5 font-mono text-[11px] font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
+              >
+                <span>{staff.referralCode}</span>
+                {copiedCodeId === staff.id ? (
+                  <Check className="h-3 w-3 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3 w-3 text-[#d4af37]" />
+                )}
+              </button>
+            )}
+          </div>
+
+          {liveControlState !== 'active' && liveReason && (
+            <p className="text-[11px] text-amber-200/90 font-medium">
+              {isUr ? 'وجہ: ' : 'Note: '}
+              {liveReason}
+            </p>
+          )}
+        </div>
+
+        {/* Two Separate Staff Wallets */}
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="rounded-xl border border-[#d4af37]/30 bg-[#0a2618]/80 px-3 py-2 text-xs min-w-[132px]">
+            <div className="flex items-center gap-1 text-[10px] text-[#f3df88]/80 font-semibold">
+              <Wallet className="h-3 w-3 text-[#d4af37]" />
+              <span>{isUr ? `انوائٹ (${ratePct}%)` : `Invite (${ratePct}%)`}</span>
+            </div>
+            <p className="font-mono font-black text-[#f3df88] mt-0.5">
+              Rs. {inviteWallet.toLocaleString()}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-sky-500/30 bg-sky-950/25 px-3 py-2 text-xs min-w-[132px]">
+            <div className="flex items-center gap-1 text-[10px] text-sky-300/85 font-semibold">
+              <LifeBuoy className="h-3 w-3 text-sky-400" />
+              <span>{isUr ? `SOS (${solvedCount} حل)` : `SOS (${solvedCount} solved)`}</span>
+            </div>
+            <p className="font-mono font-black text-sky-300 mt-0.5">
+              Rs. {sosWallet.toLocaleString()}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Inline Dynamic Manual Controls Strip */}
+      <div className="rounded-2xl border border-[#d4af37]/20 bg-[#0a2618]/70 p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+        {/* 1. SOS Reward Rate (Rs.) */}
+        <div className="md:col-span-4 space-y-1.5">
+          <label className="block text-[10px] font-black uppercase tracking-wider text-[#f3df88]">
+            {isUr ? 'SOS بونس ریٹ (Rs. / ٹکٹ)' : 'SOS Reward Rate (Rs. / Solved)'}
+          </label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {STAFF_SOS_REWARD_RATE_PRESETS.map((preset) => {
+              const activePreset = Number(rateDraft) === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  data-testid={`staff-rate-preset-${staff.id}-${preset}`}
+                  onClick={() => {
+                    setRateDraft(String(preset));
+                    setRowMsg(null);
+                  }}
+                  className={`rounded-lg border px-2 py-1 text-[11px] font-black font-mono transition-all cursor-pointer ${
+                    activePreset
+                      ? 'border-[#d4af37] bg-[#d4af37] text-[#051a10]'
+                      : 'border-[#d4af37]/30 bg-[#051a10] text-[#f3df88] hover:border-[#d4af37]/70'
+                  }`}
+                >
+                  Rs. {preset}
+                </button>
+              );
+            })}
+            <input
+              type="number"
+              min={1}
+              max={STAFF_MAX_SOS_REWARD_RATE_PKR}
+              step={1}
+              data-testid={`staff-rate-input-${staff.id}`}
+              value={rateDraft}
+              onChange={(e) => {
+                setRateDraft(e.target.value);
+                setRowMsg(null);
+              }}
+              aria-label="Custom SOS reward rate in PKR"
+              placeholder="Custom"
+              className="w-20 rounded-lg border border-[#d4af37]/35 bg-[#051a10] px-2 py-1 text-xs font-mono font-bold text-[#f4efe6] focus:border-[#d4af37] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {/* 2. Daily SOS Quota (Personal Schedule 11:00–23:00 PKT) */}
+        <div className="md:col-span-3 space-y-1.5">
+          <label className="flex items-center gap-1 text-[10px] font-black uppercase tracking-wider text-sky-300">
+            <CalendarClock className="h-3 w-3" />
+            <span>{isUr ? 'یومیہ SOS کوٹہ (11am–11pm)' : 'Daily SOS Quota (PKT)'}</span>
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              type="number"
+              min={0}
+              max={STAFF_MAX_DAILY_SOS_QUOTA}
+              step={1}
+              data-testid={`staff-quota-input-${staff.id}`}
+              value={quotaDraft}
+              onChange={(e) => {
+                setQuotaDraft(e.target.value);
+                setRowMsg(null);
+              }}
+              aria-label="Personal daily SOS quota"
+              placeholder="0 = Global"
+              className="w-20 rounded-lg border border-sky-400/35 bg-[#051a10] px-2.5 py-1.5 text-xs font-mono font-bold text-[#f4efe6] focus:border-sky-400 focus:outline-none"
+            />
+            <span className="text-[10px] text-[#f4efe6]/60 leading-tight">
+              {Number(quotaDraft) > 0
+                ? isUr
+                  ? 'ذاتی شیڈول (11:00–23:00)'
+                  : 'Personal 11:00–23:00'
+                : isUr
+                ? '0 = گلوبل پول'
+                : '0 = Global Pool'}
+            </span>
+          </div>
+        </div>
+
+        {/* 3. Account Status Control (Active / Suspend / Block) */}
+        <div className="md:col-span-3 space-y-1.5">
+          <label className="block text-[10px] font-black uppercase tracking-wider text-[#f4efe6]/80">
+            {isUr ? 'اکاؤنٹ اسٹیٹس کنٹرول' : 'Account Status'}
+          </label>
+          <div className="grid grid-cols-3 gap-1">
+            {(
+              [
+                {
+                  id: 'active' as const,
+                  label: isUr ? 'فعال' : 'Active',
+                  icon: CheckCircle2,
+                  activeClass: 'border-emerald-400 bg-emerald-600/25 text-emerald-200',
+                },
+                {
+                  id: 'suspended' as const,
+                  label: isUr ? 'معطل' : 'Suspend',
+                  icon: PauseCircle,
+                  activeClass: 'border-amber-400 bg-amber-600/25 text-amber-200',
+                },
+                {
+                  id: 'blocked' as const,
+                  label: isUr ? 'بلاک' : 'Block',
+                  icon: Ban,
+                  activeClass: 'border-rose-400 bg-rose-600/25 text-rose-200',
+                },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const isSelected = statusDraft === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`staff-status-btn-${staff.id}-${opt.id}`}
+                  onClick={() => {
+                    setStatusDraft(opt.id);
+                    setRowMsg(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1 rounded-lg border px-1.5 py-1.5 text-[10px] font-black transition-all cursor-pointer ${
+                    isSelected
+                      ? opt.activeClass
+                      : 'border-[#d4af37]/20 bg-[#051a10] text-[#f4efe6]/60 hover:text-[#f4efe6]'
+                  }`}
+                >
+                  <Icon className="h-3 w-3 shrink-0" />
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 4. Save Button */}
+        <div className="md:col-span-2 flex justify-end">
+          <button
+            type="button"
+            data-testid={`staff-save-settings-btn-${staff.id}`}
+            disabled={isSaving || (!isDirty && !rowMsg)}
+            onClick={handleSave}
+            className={`w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-black transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              isDirty
+                ? 'bg-gradient-to-r from-[#d4af37] to-[#f3df88] text-[#051a10] shadow-md shadow-[#d4af37]/20 hover:brightness-110 active:scale-95'
+                : 'border border-[#d4af37]/35 bg-[#051a10] text-[#f3df88]'
+            }`}
+          >
+            {isSaving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {isSaving
+                ? isUr
+                  ? 'محفوظ...'
+                  : 'Saving...'
+                : isUr
+                ? 'محفوظ کریں'
+                : 'Save'}
+            </span>
+          </button>
+        </div>
+
+        {/* Optional Status Reason / Note Input (when Suspend or Block selected) */}
+        {(statusDraft !== 'active' || reasonDraft.trim().length > 0) && (
+          <div className="md:col-span-12 pt-1">
+            <input
+              type="text"
+              data-testid={`staff-status-reason-${staff.id}`}
+              value={reasonDraft}
+              onChange={(e) => {
+                setReasonDraft(e.target.value);
+                setRowMsg(null);
+              }}
+              maxLength={300}
+              placeholder={
+                statusDraft === 'blocked'
+                  ? isUr
+                    ? 'بلاک کرنے کی وجہ / نوٹ (اختیاری)...'
+                    : 'Optional reason/note shown when blocked...'
+                  : isUr
+                  ? 'معطل کرنے کی وجہ / نوٹ (اختیاری)...'
+                  : 'Optional reason/note shown on suspended dashboard...'
+              }
+              className="w-full rounded-xl border border-amber-400/35 bg-[#051a10] px-3 py-2 text-xs text-[#f4efe6] placeholder-[#f4efe6]/40 focus:border-amber-400 focus:outline-none"
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Inline Row Confirmation / Error Feedback */}
+      {rowMsg && (
+        <div
+          data-testid={`staff-row-feedback-${staff.id}`}
+          className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-[11px] font-semibold ${
+            rowMsg.type === 'success'
+              ? 'border-emerald-500/45 bg-emerald-950/60 text-emerald-200'
+              : 'border-rose-500/45 bg-rose-950/60 text-rose-200'
+          }`}
+        >
+          {rowMsg.type === 'success' ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          ) : (
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+          )}
+          <span>{rowMsg.text}</span>
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface AdminManageStaffPanelProps {
   adminUser: UserAccount;
@@ -79,7 +531,6 @@ export const AdminManageStaffPanel: React.FC<AdminManageStaffPanelProps> = ({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [togglingStaffId, setTogglingStaffId] = useState<string | null>(null);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
 
   const handleRegisterStaff = async (e: React.FormEvent) => {
@@ -123,28 +574,6 @@ export const AdminManageStaffPanel: React.FC<AdminManageStaffPanelProps> = ({
       setErrorMsg(getFriendlyErrorMessage(err, lang));
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleToggleStaffActive = async (staff: UserAccount) => {
-    if (togglingStaffId) return;
-    const currentlyActive = isStaffAccountActive(staff);
-    const nextActive = !currentlyActive;
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      setTogglingStaffId(staff.id);
-      const updated = await apiUpdateStaffStatus(adminUser, staff.id, nextActive);
-      onStaffUpdated(updated);
-      setSuccessMsg(
-        isUr
-          ? `${updated.fullName} کا اسٹاف اسٹیٹس ${nextActive ? 'فعال (Active)' : 'غیر فعال (Inactive)'} کر دیا گیا۔`
-          : `${updated.fullName} is now ${nextActive ? 'Active (can log in)' : 'Inactive (login blocked)'}.`
-      );
-    } catch (err: any) {
-      setErrorMsg(getFriendlyErrorMessage(err, lang));
-    } finally {
-      setTogglingStaffId(null);
     }
   };
 
@@ -460,114 +889,26 @@ export const AdminManageStaffPanel: React.FC<AdminManageStaffPanelProps> = ({
           </div>
         ) : (
           <div className="space-y-3">
-            {filteredStaff.map((staff) => {
-              const isActive = isStaffAccountActive(staff);
-              const inviteWallet = Number(staff.staffInviteWalletBalance ?? 0);
-              const sosWallet = Number(staff.staffSosWalletBalance ?? 0);
-              const solvedCount = Number(staff.staffSolvedTicketsCount ?? 0);
-              const ratePct = Number(staff.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT);
-              const isBusy = togglingStaffId === staff.id;
-
-              return (
-                <div
-                  key={staff.id}
-                  className="rounded-2xl border border-[#d4af37]/25 bg-[#051a10]/85 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1.5 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-bold text-sm text-[#f4efe6]">{staff.fullName}</span>
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black uppercase ${
-                          isActive
-                            ? 'border-emerald-500/40 bg-emerald-950/60 text-emerald-300'
-                            : 'border-rose-500/40 bg-rose-950/60 text-rose-300'
-                        }`}
-                      >
-                        {isActive
-                          ? isUr
-                            ? 'فعال (Active)'
-                            : 'Active'
-                          : isUr
-                          ? 'غیر فعال (Inactive)'
-                          : 'Inactive'}
-                      </span>
-                      <span className="font-mono text-[10px] text-[#f4efe6]/45">{staff.id}</span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#f4efe6]/75">
-                      <span className="inline-flex items-center gap-1.5">
-                        <Mail className="h-3.5 w-3.5 text-[#d4af37]/75" />
-                        <span className="font-mono">{staff.email}</span>
-                      </span>
-                      <span className="inline-flex items-center gap-1.5">
-                        <Phone className="h-3.5 w-3.5 text-[#d4af37]/75" />
-                        <span className="font-mono">{staff.phone}</span>
-                      </span>
-                      {staff.referralCode && (
-                        <button
-                          type="button"
-                          onClick={() => handleCopyCode(staff.id, staff.referralCode)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-[#d4af37]/30 bg-[#0a2618] px-2 py-0.5 font-mono text-[11px] font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
-                        >
-                          <span>{staff.referralCode}</span>
-                          {copiedCodeId === staff.id ? (
-                            <Check className="h-3 w-3 text-emerald-400" />
-                          ) : (
-                            <Copy className="h-3 w-3 text-[#d4af37]" />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Two Separate Staff Wallets + Active Toggle */}
-                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                    <div className="rounded-xl border border-[#d4af37]/30 bg-[#0a2618]/80 px-3 py-2 text-xs min-w-[140px]">
-                      <div className="flex items-center gap-1 text-[10px] text-[#f3df88]/80 font-semibold">
-                        <Wallet className="h-3 w-3 text-[#d4af37]" />
-                        <span>{isUr ? `انوائٹ والٹ (${ratePct}%)` : `Invite Wallet (${ratePct}%)`}</span>
-                      </div>
-                      <p className="font-mono font-black text-[#f3df88] mt-0.5">
-                        Rs. {inviteWallet.toLocaleString()}
-                      </p>
-                    </div>
-
-                    <div className="rounded-xl border border-sky-500/30 bg-sky-950/25 px-3 py-2 text-xs min-w-[140px]">
-                      <div className="flex items-center gap-1 text-[10px] text-sky-300/85 font-semibold">
-                        <LifeBuoy className="h-3 w-3 text-sky-400" />
-                        <span>
-                          {isUr ? `SOS بونس (${solvedCount} حل)` : `SOS Bonus (${solvedCount} solved)`}
-                        </span>
-                      </div>
-                      <p className="font-mono font-black text-sky-300 mt-0.5">
-                        Rs. {sosWallet.toLocaleString()}
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => handleToggleStaffActive(staff)}
-                      className={`rounded-xl border px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer disabled:opacity-50 ${
-                        isActive
-                          ? 'border-rose-500/45 bg-rose-950/40 text-rose-200 hover:bg-rose-950/70'
-                          : 'border-emerald-500/45 bg-emerald-950/40 text-emerald-200 hover:bg-emerald-950/70'
-                      }`}
-                    >
-                      {isBusy ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : isActive ? (
-                        isUr ? 'غیر فعال کریں' : 'Deactivate'
-                      ) : isUr ? (
-                        'فعال کریں'
-                      ) : (
-                        'Activate'
-                      )}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+            {filteredStaff.map((staff) => (
+              <StaffDirectoryRow
+                key={staff.id}
+                staff={staff}
+                adminUser={adminUser}
+                lang={lang}
+                copiedCodeId={copiedCodeId}
+                onCopyCode={handleCopyCode}
+                onStaffUpdated={onStaffUpdated}
+                onGlobalToast={(toast) => {
+                  if (toast.type === 'success') {
+                    setErrorMsg(null);
+                    setSuccessMsg(toast.text);
+                  } else {
+                    setSuccessMsg(null);
+                    setErrorMsg(toast.text);
+                  }
+                }}
+              />
+            ))}
           </div>
         )}
       </div>

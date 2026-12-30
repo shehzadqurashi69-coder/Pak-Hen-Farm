@@ -18,6 +18,7 @@ import {
   apiGetUserWithdrawals,
   apiRequestStaffWithdrawal,
   apiSyncSosEvaluationQueue,
+  apiSyncPersonalStaffQueue,
   apiTriggerEvalUserFollowUp,
   apiSubscribeStaffVerification,
   apiSubscribeAdminStaffChatThread,
@@ -25,6 +26,11 @@ import {
   getFriendlyErrorMessage,
 } from '../services/api';
 import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
+import {
+  getNextPersonalQuotaCheckDelayMs,
+  isTicketVisibleToStaff,
+  planDuePersonalStaffRelease,
+} from '../utils/personalStaffQueue';
 import {
   doesThreadMatchStaffUser,
   normalizeParticipantKey,
@@ -44,11 +50,14 @@ import {
 } from '../utils/liveBalance';
 import {
   STAFF_INVITE_COMMISSION_RATE_PCT,
-  STAFF_SOS_SOLVED_BONUS_PKR,
   STAFF_MIN_WITHDRAWAL_PKR,
   STAFF_WITHDRAWAL_WINDOW_LOCKED_EN,
   STAFF_WITHDRAWAL_WINDOW_LOCKED_UR,
   getStaffWithdrawalDateWindow,
+  isStaffBlocked,
+  isStaffSuspended,
+  normalizeDailySosQuota,
+  resolveStaffSosRewardRate,
   StaffPayoutMethod,
   normalizeTicketMessages,
   evaluateStaffTicketAccess,
@@ -136,11 +145,16 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     };
   }, [staffUser, verificationRecord]);
 
+  const staffSuspended = isStaffSuspended(effectiveStaffUser);
+  const staffBlocked = isStaffBlocked(effectiveStaffUser);
+  const effectiveSosRewardRate = resolveStaffSosRewardRate(effectiveStaffUser);
+  const personalDailyQuota = normalizeDailySosQuota(effectiveStaffUser.dailySosQuota);
+
   const sosAccess = useMemo(
     () => canStaffAccessSosQueue(effectiveStaffUser),
     [effectiveStaffUser]
   );
-  const isVerifiedForSos = sosAccess.allowed;
+  const isVerifiedForSos = sosAccess.allowed && !staffSuspended && !staffBlocked;
   const unreadAdminChatCount = buildUnreadStaffChatCount(adminChatThread);
   const verifStatusLabel = getVerificationStatusLabel(sosAccess.status);
 
@@ -373,31 +387,62 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       }
     );
 
-    apiSyncSosEvaluationQueue()
-      .then((res) => {
-        if (cancelled) return;
-        setEvalBatchState(res.batchState);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setFeedbackBanner({
-          type: 'error',
-          text: getFriendlyErrorMessage(err as any, lang),
+    // Personal daily staggered schedule (11:00–23:00 PKT) vs Global pool
+    if (personalDailyQuota > 0) {
+      apiSyncPersonalStaffQueue(staffUserRef.current).catch(() => {});
+    } else {
+      apiSyncSosEvaluationQueue()
+        .then((res) => {
+          if (cancelled) return;
+          setEvalBatchState(res.batchState);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setFeedbackBanner({
+            type: 'error',
+            text: getFriendlyErrorMessage(err as any, lang),
+          });
         });
-      });
+    }
 
     return () => {
       cancelled = true;
       unsubTickets();
     };
-  }, [isVerifiedForSos, staffUser.id, loadWithdrawals, lang]);
+  }, [isVerifiedForSos, staffUser.id, personalDailyQuota, loadWithdrawals, lang]);
 
-  // Smart next-slot release timer for 7-day staggered evaluation queue (12:00 PM - 11:00 PM PKT)
+  // Smart next-slot release timer (Personal quota 11:00–23:00 PKT OR global 7-day staggered queue)
   useEffect(() => {
     if (!isVerifiedForSos) return;
+    let cancelled = false;
+
+    if (personalDailyQuota > 0) {
+      const plan = planDuePersonalStaffRelease({
+        staffUser: staffUserRef.current,
+        quotaState: null,
+        nowMs: Date.now(),
+      });
+      const delayMs = getNextPersonalQuotaCheckDelayMs(plan, Date.now());
+      if (delayMs === null) return;
+      const timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        apiSyncPersonalStaffQueue(staffUserRef.current)
+          .then((res) => {
+            if (cancelled) return;
+            if (res.newlyReleasedCount > 0) {
+              loadTickets(true);
+            }
+          })
+          .catch(() => {});
+      }, delayMs);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timerId);
+      };
+    }
+
     const delayMs = getNextEvaluationCheckDelayMs(evalBatchState, Date.now());
     if (delayMs === null) return;
-    let cancelled = false;
     const timerId = window.setTimeout(() => {
       if (cancelled) return;
       apiSyncSosEvaluationQueue()
@@ -415,7 +460,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       cancelled = true;
       window.clearTimeout(timerId);
     };
-  }, [isVerifiedForSos, evalBatchState, loadTickets]);
+  }, [isVerifiedForSos, personalDailyQuota, evalBatchState, loadTickets]);
 
   useEffect(() => {
     const timersMap = followUpTimersRef.current;
@@ -515,8 +560,8 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
       setFeedbackBanner({
         type: 'success',
         text: isUr
-          ? `یہ SOS ٹکٹ فوراً آپ کے نام لاک کر کے "میری لاک چیٹس" میں منتقل کر دیا گیا ہے۔ اب آپ جواب دے سکتے ہیں اور حل ہونے پر "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" دبا سکتے ہیں۔`
-          : `SOS ticket locked to you and moved to "My Locked". You can now reply and click "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" once resolved.`,
+          ? `یہ SOS ٹکٹ فوراً آپ کے نام لاک کر کے "میری لاک چیٹس" میں منتقل کر دیا گیا ہے۔ اب آپ جواب دے سکتے ہیں اور حل ہونے پر "Mark as Solved (+Rs. ${effectiveSosRewardRate})" دبا سکتے ہیں۔`
+          : `SOS ticket locked to you and moved to "My Locked". You can now reply and click "Mark as Solved (+Rs. ${effectiveSosRewardRate})" once resolved.`,
       });
     } catch (err: any) {
       setFeedbackBanner({
@@ -731,25 +776,29 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     }
   };
 
-  // Filtered tickets for Staff SOS Queue
+  // Filtered tickets for Staff SOS Queue (strictly isolating personal daily quota tickets)
   const staffIdKey = normalizeParticipantKey(staffUser.id);
+  const visibleTickets = useMemo(
+    () => tickets.filter((t) => isTicketVisibleToStaff(t, staffUser)),
+    [tickets, staffUser]
+  );
   const filteredTickets = useMemo(() => {
-    return tickets.filter((t) => {
+    return visibleTickets.filter((t) => {
       const assignedKey = normalizeParticipantKey(t.assignedStaffId);
       if (sosFilter === 'unassigned') return t.status !== 'resolved' && !assignedKey;
       if (sosFilter === 'mine') return assignedKey === staffIdKey && t.status !== 'resolved';
       if (sosFilter === 'solved') return t.status === 'resolved';
       return true;
     });
-  }, [tickets, sosFilter, staffIdKey]);
+  }, [visibleTickets, sosFilter, staffIdKey]);
 
-  const unassignedCount = tickets.filter(
+  const unassignedCount = visibleTickets.filter(
     (t) => t.status !== 'resolved' && !normalizeParticipantKey(t.assignedStaffId)
   ).length;
-  const myLockedOpenCount = tickets.filter(
+  const myLockedOpenCount = visibleTickets.filter(
     (t) => normalizeParticipantKey(t.assignedStaffId) === staffIdKey && t.status !== 'resolved'
   ).length;
-  const totalSolvedInQueue = tickets.filter((t) => t.status === 'resolved').length;
+  const totalSolvedInQueue = visibleTickets.filter((t) => t.status === 'resolved').length;
 
   // Invite stats derived from referrals
   const inviteMetrics = useMemo(() => {
@@ -798,12 +847,57 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
     ? evaluateStaffTicketAccess(selectedTicket, staffUser)
     : null;
   const selectedSolvedEligibility = selectedTicket
-    ? evaluateSosSolvedBonusEligibility(selectedTicket, staffUser.id)
+    ? evaluateSosSolvedBonusEligibility(selectedTicket, staffUser.id, effectiveSosRewardRate)
     : null;
   const selectedMessages = selectedTicket ? normalizeTicketMessages(selectedTicket) : [];
 
+  if (staffBlocked) {
+    return (
+      <div
+        data-testid="staff-blocked-screen"
+        className="rounded-3xl border-2 border-rose-500/60 bg-rose-950/55 p-8 text-center space-y-3 shadow-2xl"
+      >
+        <AlertCircle className="h-10 w-10 text-rose-400 mx-auto" />
+        <h2 className="text-xl font-black text-rose-200 font-serif">
+          {isUr ? 'آپ کا اسٹاف اکاؤنٹ بلاک ہے' : 'Your Staff Account Is Blocked'}
+        </h2>
+        <p className="text-xs text-rose-100/90 max-w-md mx-auto leading-relaxed">
+          {isUr
+            ? 'فارم ایڈمن نے آپ کی اسٹاف پینل تک رسائی بند کر دی ہے۔'
+            : 'The Farm Admin has locked your access to the Staff Panel.'}
+          {effectiveStaffUser.statusReason ? ` (${effectiveStaffUser.statusReason})` : ''}
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 pb-10">
+      {/* Prominent Suspended Banner */}
+      {staffSuspended && (
+        <div
+          data-testid="staff-suspended-banner"
+          className="rounded-2xl border-2 border-amber-400/60 bg-amber-950/75 px-4 py-3.5 text-xs text-amber-100 flex items-start gap-3 shadow-xl"
+        >
+          <AlertCircle className="h-5 w-5 shrink-0 text-amber-300 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-black text-sm text-amber-200">
+              {isUr ? 'آپ کی آئی ڈی معطل ہے (Your ID is suspended)' : 'Your ID is suspended'}
+            </p>
+            <p className="leading-relaxed text-amber-100/90">
+              {isUr
+                ? 'آپ اس وقت نئے SOS ٹکٹس وصول یا حل نہیں کر سکتے۔ براہِ کرم ایڈمن سے رابطہ کریں۔'
+                : 'You are temporarily stopped from receiving, locking, or solving new SOS tickets. Please contact Admin for more details.'}
+              {effectiveStaffUser.statusReason ? (
+                <span className="block font-semibold text-amber-200 mt-1">
+                  {isUr ? 'وجہ: ' : 'Reason: '}
+                  {effectiveStaffUser.statusReason}
+                </span>
+              ) : null}
+            </p>
+          </div>
+        </div>
+      )}
       {/* Staff Identity Header */}
       <div className="rounded-3xl border border-[#d4af37]/40 bg-gradient-to-br from-[#0a2618] via-[#0d3320] to-[#051a10] p-5 sm:p-6 shadow-2xl">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -962,8 +1056,11 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                   </h3>
                 </div>
               </div>
-              <span className="rounded-full border border-emerald-400/45 bg-emerald-950/70 px-2.5 py-1 text-[11px] font-black text-emerald-300">
-                Rs. {STAFF_SOS_SOLVED_BONUS_PKR} / {isUr ? 'حل شدہ SOS' : 'Solved SOS'}
+              <span
+                data-testid="staff-live-sos-rate-badge"
+                className="rounded-full border border-emerald-400/45 bg-emerald-950/70 px-2.5 py-1 text-[11px] font-black text-emerald-300"
+              >
+                Rs. {effectiveSosRewardRate} / {isUr ? 'حل شدہ SOS' : 'Solved SOS'}
               </span>
             </div>
 
@@ -996,8 +1093,15 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
 
             <p className="text-[11px] text-[#f4efe6]/65 leading-relaxed">
               {isUr
-                ? `"Open" دباتے ہی SOS ٹکٹ فوراً آپ کے نام لاک ہو کر "میری لاک چیٹس" میں آ جاتا ہے، اور "Solved" کرنے پر Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} صرف ایک بار اس والٹ میں شامل ہوتے ہیں۔`
-                : `Clicking Open immediately locks an unassigned SOS ticket to you under "My Locked". Marking your locked issue Solved credits Rs. ${STAFF_SOS_SOLVED_BONUS_PKR} strictly once to this wallet.`}
+                ? `"Open" دباتے ہی SOS ٹکٹ فوراً آپ کے نام لاک ہو کر "میری لاک چیٹس" میں آ جاتا ہے، اور "Solved" کرنے پر Rs. ${effectiveSosRewardRate} صرف ایک بار اس والٹ میں شامل ہوتے ہیں۔`
+                : `Clicking Open immediately locks an unassigned SOS ticket to you under "My Locked". Marking your locked issue Solved credits Rs. ${effectiveSosRewardRate} strictly once to this wallet.`}
+              {personalDailyQuota > 0 && (
+                <span className="block text-sky-300/90 font-semibold mt-1">
+                  {isUr
+                    ? `ذاتی یومیہ SOS کوٹہ: ${personalDailyQuota} ٹکٹس/دن (11:00–23:00 PKT)`
+                    : `Personal daily SOS quota: ${personalDailyQuota} tickets/day (11:00–23:00 PKT)`}
+                </span>
+              )}
             </p>
           </div>
         </div>
@@ -1174,8 +1278,39 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
         </div>
       )}
 
-      {/* TAB 1: MANDATORY FACE VERIFICATION GATE OR VERIFIED MESSENGER SOS QUEUE */}
-      {activeTab === 'sos' && !isVerifiedForSos && (
+      {/* TAB 1: SUSPENDED NOTICE, MANDATORY FACE VERIFICATION GATE, OR VERIFIED MESSENGER SOS QUEUE */}
+      {activeTab === 'sos' && staffSuspended && (
+        <div
+          data-testid="staff-sos-suspended-lock"
+          className="rounded-3xl border-2 border-amber-400/50 bg-amber-950/40 p-8 text-center space-y-3"
+        >
+          <Lock className="h-9 w-9 text-amber-300 mx-auto" />
+          <h3 className="text-lg font-black text-amber-200">
+            {isUr ? 'آپ کی آئی ڈی معطل ہے' : 'Your ID is suspended'}
+          </h3>
+          <p className="text-xs text-amber-100/85 max-w-md mx-auto leading-relaxed">
+            {isUr
+              ? 'جب تک ایڈمن آپ کا اکاؤنٹ دوبارہ فعال نہیں کرتا، SOS قطار عارضی طور پر بند ہے۔'
+              : 'Access to receive, lock, or solve SOS tickets is paused until Admin reactivates your account.'}
+            {effectiveStaffUser.statusReason ? (
+              <span className="block font-semibold text-amber-200 mt-1.5">
+                {isUr ? 'وجہ: ' : 'Note: '}
+                {effectiveStaffUser.statusReason}
+              </span>
+            ) : null}
+          </p>
+          <button
+            type="button"
+            onClick={() => setActiveTab('contact_admin')}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#d4af37] to-[#f3df88] px-4 py-2 text-xs font-black text-[#051a10] cursor-pointer"
+          >
+            <ShieldCheck className="h-4 w-4" />
+            <span>{isUr ? 'ایڈمن سے رابطہ کریں' : 'Contact Admin'}</span>
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'sos' && !staffSuspended && !isVerifiedForSos && (
         verificationLoaded || walletSyncStatus !== 'syncing' ? (
           <StaffFaceVerificationGate
             staffUser={effectiveStaffUser}
@@ -1204,7 +1339,7 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  { id: 'all', label: isUr ? `سب (${tickets.length})` : `All (${tickets.length})` },
+                  { id: 'all', label: isUr ? `سب (${visibleTickets.length})` : `All (${visibleTickets.length})` },
                   {
                     id: 'unassigned',
                     label: isUr ? `نئے / کھلے (${unassignedCount})` : `Unassigned (${unassignedCount})`,
@@ -1280,8 +1415,8 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                       <span>
                         {selectedTicket.sosBonusPaid
                           ? isUr
-                            ? `حل شدہ • +Rs. ${selectedTicket.sosBonusAmountPkr || STAFF_SOS_SOLVED_BONUS_PKR} ادا شدہ`
-                            : `Solved • +Rs. ${selectedTicket.sosBonusAmountPkr || STAFF_SOS_SOLVED_BONUS_PKR} Credited`
+                            ? `حل شدہ • +Rs. ${selectedTicket.sosBonusAmountPkr || effectiveSosRewardRate} ادا شدہ`
+                            : `Solved • +Rs. ${selectedTicket.sosBonusAmountPkr || effectiveSosRewardRate} Credited`
                           : isUr
                           ? 'حل شدہ'
                           : 'Solved'}
@@ -1302,8 +1437,8 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                       )}
                       <span>
                         {isUr
-                          ? `حل شدہ نشان زد کریں (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})`
-                          : `Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})`}
+                          ? `حل شدہ نشان زد کریں (+Rs. ${effectiveSosRewardRate})`
+                          : `Mark as Solved (+Rs. ${effectiveSosRewardRate})`}
                       </span>
                     </button>
                   ) : null}
@@ -1348,8 +1483,8 @@ export const StaffPortal: React.FC<StaffPortalProps> = ({
                         ? `یہ SOS چیٹ ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'اسٹاف'} نے حل کر دی ہے۔`
                         : `Solved by ${selectedTicket.solvedByStaffName || selectedTicket.assignedStaffName || 'Staff'}.`
                       : isUr
-                      ? `یہ نجی SOS چیٹ صرف آپ کے نام لاک ہے۔ مکمل حل پر "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" دبائیں۔`
-                      : `Isolated Chat Locked to You — other staff cannot open or reply. Tap "Mark as Solved (+Rs. ${STAFF_SOS_SOLVED_BONUS_PKR})" once resolved.`}
+                      ? `یہ نجی SOS چیٹ صرف آپ کے نام لاک ہے۔ مکمل حل پر "Mark as Solved (+Rs. ${effectiveSosRewardRate})" دبائیں۔`
+                      : `Isolated Chat Locked to You — other staff cannot open or reply. Tap "Mark as Solved (+Rs. ${effectiveSosRewardRate})" once resolved.`}
                   </span>
                 </div>
               </div>
