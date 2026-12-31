@@ -19,8 +19,10 @@ interface YieldChartProps {
 }
 
 function formatCalendarShort(dateStr: string, isUr: boolean): string {
-  const parsed = new Date(`${dateStr.slice(0, 10)}T12:00:00.000Z`);
-  if (Number.isNaN(parsed.getTime())) return dateStr;
+  const safe = String(dateStr || '');
+  if (!safe) return '—';
+  const parsed = new Date(`${safe.slice(0, 10)}T12:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return safe;
   return parsed.toLocaleDateString(isUr ? 'ur-PK' : 'en-US', {
     month: 'short',
     day: 'numeric',
@@ -29,8 +31,10 @@ function formatCalendarShort(dateStr: string, isUr: boolean): string {
 }
 
 function formatCalendarFull(dateStr: string, isUr: boolean): string {
-  const parsed = new Date(`${dateStr.slice(0, 10)}T12:00:00.000Z`);
-  if (Number.isNaN(parsed.getTime())) return dateStr;
+  const safe = String(dateStr || '');
+  if (!safe) return '—';
+  const parsed = new Date(`${safe.slice(0, 10)}T12:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return safe;
   return parsed.toLocaleDateString(isUr ? 'ur-PK' : 'en-US', {
     weekday: 'short',
     month: 'short',
@@ -49,22 +53,26 @@ export const YieldChart: React.FC<YieldChartProps> = ({
   const [rangeDays, setRangeDays] = useState<7 | 14 | 30>(14);
   const [selectedDateKey, setSelectedDateKey] = useState<string | null>(null);
 
+  const safeCollections = Array.isArray(collections) ? collections : [];
+  const safeAssigned = Array.isArray(assignedShedIds) ? assignedShedIds : [];
+
   const perf = useMemo(
-    () => buildUserDateWisePerformance(collections, assignedShedIds, rangeDays),
-    [collections, assignedShedIds, rangeDays]
+    () => buildUserDateWisePerformance(safeCollections, safeAssigned, rangeDays),
+    [safeCollections, safeAssigned, rangeDays]
   );
 
-  const hasData = perf.chronologicalPoints.length > 0;
+  const safePoints = Array.isArray(perf?.chronologicalPoints) ? perf.chronologicalPoints : [];
+  const hasData = safePoints.length > 0;
   const activePoint: UserDateWisePoint | null = useMemo(() => {
     if (!hasData) return null;
     if (selectedDateKey) {
-      const match = perf.chronologicalPoints.find((p) => p.date === selectedDateKey);
+      const match = safePoints.find((p) => p?.date === selectedDateKey);
       if (match) return match;
     }
-    return perf.chronologicalPoints[perf.chronologicalPoints.length - 1] || null;
-  }, [hasData, perf.chronologicalPoints, selectedDateKey]);
+    return safePoints[safePoints.length - 1] || null;
+  }, [hasData, safePoints, selectedDateKey]);
 
-  const maxBarScale = Math.max(perf.maxAbsAmountPkr, 1);
+  const maxBarScale = Math.max(Number(perf?.maxAbsAmountPkr) || 0, 1);
 
   return (
     <div className="rounded-3xl border border-[#d4af37]/30 bg-[#0a2618]/90 p-5 sm:p-6 shadow-xl backdrop-blur-sm space-y-4">

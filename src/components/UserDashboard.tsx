@@ -104,19 +104,19 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
   const balanceDisplay = formatWalletBalanceDisplay({
-    balance: user.walletBalance,
+    balance: Number(user?.walletBalance) || 0,
     syncStatus: walletSyncStatus,
     lang,
   });
 
   // Ongoing Mudarabah active packages (no 90-day expiry cap):
   const now = new Date();
-  const allUserPackages = user.packages || [];
+  const allUserPackages = Array.isArray(user?.packages) ? user.packages.filter(Boolean) : [];
 
   // Live active hens from ongoing active packages (preserves legacy activeHens when packages array is empty):
   const liveActiveHens = allUserPackages.length > 0
     ? calculateActiveHens(allUserPackages, now)
-    : user.activeHens;
+    : Math.max(0, Number(user?.activeHens) || 0);
 
   const userLocked = isUserLocked(user);
 
@@ -136,10 +136,10 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     Promise.all([apiGetSheds(false), apiGetDailyFarmRecords(45, false)])
       .then(([cachedSheds, records]) => {
         if (!cancelled) {
-          if (cachedSheds.length > 0) {
+          if (Array.isArray(cachedSheds) && cachedSheds.length > 0) {
             setSheds(cachedSheds);
           }
-          setDailyFarmRecords(records || []);
+          setDailyFarmRecords(Array.isArray(records) ? records : []);
         }
       })
       .catch((err) => {
@@ -202,8 +202,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
   // Requirement 4: DIRECT SINGLE STICKY MEDICAL ALERT (Admin Triggered, No Duplicates)
   // Deduplicate: Find exactly ONE active sickness alert for the user
-  const activeSicknessAlert = alerts.find(
-    (a) => a.type === 'sickness' && !a.resolved && !a.medicalFeePaid
+  const safeAlerts = Array.isArray(alerts) ? alerts : [];
+  const activeSicknessAlert = safeAlerts.find(
+    (a) => a && a.type === 'sickness' && !a.resolved && !a.medicalFeePaid
   );
   const hasUnpaidMedical = !!activeSicknessAlert;
 
@@ -357,8 +358,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   {isUr ? 'مضاربہ 50/50 حصہ' : '50/50 Mudarabah Share'}
                 </span>
                 <span className="font-black text-emerald-300 font-mono">
-                  {latestShare.hasEntry
-                    ? `Rs. ${latestShare.walletCreditPkr.toLocaleString()}`
+                  {latestShare?.hasEntry
+                    ? `Rs. ${(Number(latestShare?.walletCreditPkr) || 0).toLocaleString()}`
                     : isUr
                     ? 'رپورٹ زیرِ انتظار'
                     : 'Pending Report'}
@@ -831,13 +832,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
             </div>
             <div className="text-lg sm:text-2xl lg:text-3xl font-black text-[#051a10] font-mono tracking-tight">
-              {latestShare.hasEntry ? (
-                latestShare.outcome === 'loss' && latestShare.lossNotePkr > 0 ? (
+              {latestShare?.hasEntry ? (
+                latestShare?.outcome === 'loss' && (Number(latestShare?.lossNotePkr) || 0) > 0 ? (
                   <span className="text-rose-950">
-                    -Rs. {latestShare.lossNotePkr.toLocaleString()}
+                    -Rs. {(Number(latestShare?.lossNotePkr) || 0).toLocaleString()}
                   </span>
                 ) : (
-                  `Rs. ${latestShare.walletCreditPkr.toLocaleString()}`
+                  `Rs. ${(Number(latestShare?.walletCreditPkr) || 0).toLocaleString()}`
                 )
               ) : (
                 <span className="text-sm sm:text-lg font-black text-[#051a10]">

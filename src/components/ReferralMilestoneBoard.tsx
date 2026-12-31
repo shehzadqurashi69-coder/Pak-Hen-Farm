@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { UserAccount } from '../types/farm';
+import { UserAccount, PurchasedPackage } from '../types/farm';
 import {
   MILESTONE_TARGETS,
   evaluateReferralMilestones,
@@ -13,6 +13,7 @@ import {
 } from '../services/api';
 import { setCurrentUser } from '../services/storage';
 import { t } from '../utils/translations';
+import { safeArray, safeCopyText, safeMoney, safeNumber } from '../utils/safeFormat';
 import {
   Trophy,
   Target,
@@ -48,21 +49,21 @@ export const ReferralMilestoneBoard: React.FC<ReferralMilestoneBoardProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
 
-  const [referrals, setReferrals] = useState<UserAccount[]>(referralsOverride || []);
+  const [referrals, setReferrals] = useState<UserAccount[]>(safeArray<UserAccount>(referralsOverride));
   const [copied, setCopied] = useState(false);
   const [claimingTargetId, setClaimingTargetId] = useState<string | null>(null);
   const [claimBanner, setClaimBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     if (referralsOverride) {
-      setReferrals(referralsOverride);
+      setReferrals(safeArray<UserAccount>(referralsOverride));
       return;
     }
     if (!user?.referralCode) return;
     let cancelled = false;
     apiGetMyReferrals(user.referralCode, false)
       .then((list) => {
-        if (!cancelled) setReferrals(list);
+        if (!cancelled) setReferrals(safeArray<UserAccount>(list));
       })
       .catch((err) => {
         if (!cancelled) {
@@ -74,22 +75,23 @@ export const ReferralMilestoneBoard: React.FC<ReferralMilestoneBoardProps> = ({
     };
   }, [user?.referralCode, referralsOverride, lang]);
 
-  const referralUrl = `${window.location.origin}/?ref=${user.referralCode}`;
-  const claimedTargets = user.claimedMilestoneTargets || [];
+  const referralUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/?ref=${user?.referralCode || ''}`;
+  const claimedTargets = safeArray<string>(user?.claimedMilestoneTargets);
   const evaluation = evaluateReferralMilestones(referrals, claimedTargets);
   const invitePlan = resolveEffectiveInviteCommissionPlan(user);
 
   // Total 10%/15% direct commissions earned from approved referrals
   const directCommissionTotal = referrals.reduce((acc, refUser) => {
-    const pkgs = refUser.packages || [];
+    const pkgs = safeArray<PurchasedPackage>(refUser?.packages);
     return (
       acc +
       pkgs.reduce((sum, p) => {
-        const price = Number(p.purchasePrice) || 0;
+        const price = safeNumber(p?.purchasePrice, 0);
+        const hens = safeNumber(p?.hens, 0);
         const rate =
-          (price === 4000 || p.hens === 5) && evaluation.unlockedCommissionRateC === 15
+          (price === 4000 || hens === 5) && evaluation.unlockedCommissionRateC === 15
             ? 15
-            : (price === 8000 || p.hens === 10) && evaluation.unlockedCommissionRateD === 15
+            : (price === 8000 || hens === 10) && evaluation.unlockedCommissionRateD === 15
             ? 15
             : 10;
         return sum + Math.round((price * rate) / 100);
@@ -97,10 +99,10 @@ export const ReferralMilestoneBoard: React.FC<ReferralMilestoneBoardProps> = ({
     );
   }, 0);
 
-  const totalMilestoneBonusCredited = Number(user.milestoneBonusesEarned) || 0;
+  const totalMilestoneBonusCredited = safeNumber(user?.milestoneBonusesEarned, 0);
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(referralUrl);
+    void safeCopyText(referralUrl);
     setCopied(true);
     setTimeout(() => setCopied(false), 2500);
   };
@@ -254,7 +256,7 @@ export const ReferralMilestoneBoard: React.FC<ReferralMilestoneBoardProps> = ({
                 <Award className="h-3 w-3" />
               )}
               <span>
-                {isUr ? `بونس حاصل کریں (Rs.${target.bonusAmountPkr})` : `Claim Rs. ${target.bonusAmountPkr.toLocaleString()}`}
+                {isUr ? `بونس حاصل کریں (Rs.${safeMoney(target?.bonusAmountPkr)})` : `Claim Rs. ${safeMoney(target?.bonusAmountPkr)}`}
               </span>
             </button>
           ) : (

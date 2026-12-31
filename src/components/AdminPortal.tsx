@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   UserAccount,
+  PurchasedPackage,
   HenOrder,
   WithdrawalRequest,
   GlobalFarmStats,
@@ -32,6 +33,8 @@ import {
   apiUpdateStats,
   apiSyncGlobalStatsFromSheds,
   apiGetAdminUsers,
+  apiGetAdminUsersWithDiagnostics,
+  type AdminUsersDiscoveryResult,
   apiGetSheds,
   apiGetAdminMedicalPayments,
   apiGetPaymentMethods,
@@ -118,6 +121,8 @@ import {
 } from '../utils/farmRules';
 import { useKeyedActionLock } from '../utils/actionLock';
 import { t } from '../utils/translations';
+import { ViewErrorBoundary } from './ViewErrorBoundary';
+import { normalizeAdminUsers, normalizePackagesList, safeArray, safeDateString, safeDateTimeString, safeLower, safeMoney, safeNumber } from '../utils/safeFormat';
 import {
   ShieldCheck,
   CheckCircle2,
@@ -217,6 +222,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
     lastUpdated: new Date().toISOString(),
   });
   const [usersList, setUsersList] = useState<UserAccount[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [usersFetchError, setUsersFetchError] = useState<string | null>(null);
+  const [usersDiagnostics, setUsersDiagnostics] = useState<AdminUsersDiscoveryResult | null>(null);
+  const [includeSyntheticUsers, setIncludeSyntheticUsers] = useState(false);
   const [staffMembers, setStaffMembers] = useState<UserAccount[]>([]);
   const [staffVerifications, setStaffVerifications] = useState<StaffVerificationRecord[]>([]);
   const [staffChatThreads, setStaffChatThreads] = useState<AdminStaffChatThread[]>([]);
@@ -404,10 +413,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           case 'capital_exits': {
             const [liveExits, liveUsers] = await Promise.all([
               apiGetAdminCapitalExits(120, forceRefresh),
-              apiGetAdminUsers(200, forceRefresh),
+              apiGetAdminUsers(500, forceRefresh),
             ]);
-            setCapitalExits(liveExits);
-            setUsersList(liveUsers);
+            setCapitalExits(safeArray<CapitalExitRequest>(liveExits));
+            setUsersList(normalizeAdminUsers<UserAccount>(liveUsers));
             break;
           }
           case 'payment_methods': {
@@ -497,7 +506,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
               apiGetMudarabahReserve(forceRefresh),
               apiGetMudarabahPeriods(40, forceRefresh),
               apiGetAdminCapitalExits(100, forceRefresh),
-              apiGetAdminUsers(200, forceRefresh),
+              apiGetAdminUsers(500, forceRefresh),
               apiGetDailyFarmRecords(45, forceRefresh),
               apiGetAdminWithdrawals(120, forceRefresh),
               apiGetAdminOrders(120, forceRefresh),
@@ -505,10 +514,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             setMudarabahReserve(liveReserve);
             setMudarabahPeriods(livePeriods);
             setCapitalExits(liveExits);
-            setUsersList(liveUsers);
-            setDailyFarmRecords(liveDailyRecords);
-            setWithdrawals(liveWithdrawals);
-            setOrders(liveOrders);
+            setUsersList(normalizeAdminUsers<UserAccount>(liveUsers));
+            setDailyFarmRecords(safeArray<DailyFarmRecord>(liveDailyRecords));
+            setWithdrawals(safeArray<WithdrawalRequest>(liveWithdrawals));
+            setOrders(safeArray<HenOrder>(liveOrders));
             break;
           }
           case 'manage_staff': {
@@ -547,8 +556,25 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             break;
           }
           case 'users': {
-            const liveUsers = await apiGetAdminUsers(150, forceRefresh);
-            setUsersList(liveUsers);
+            setUsersLoading(true);
+            setUsersFetchError(null);
+            try {
+              const diag = await apiGetAdminUsersWithDiagnostics(500, {
+                includeSynthetic: includeSyntheticUsers,
+                forceRefresh,
+              });
+              setUsersDiagnostics(diag);
+              setUsersList(normalizeAdminUsers<UserAccount>(diag.users));
+              if (diag.lastError) {
+                const prefix = diag.permissionDenied ? 'Permission denied reading users: ' : '';
+                const errText = `${prefix}${diag.lastError}`;
+                console.error('[AdminPortal Users]', errText, diag.sourcesChecked);
+                setUsersFetchError(errText);
+                setTabError(errText);
+              }
+            } finally {
+              setUsersLoading(false);
+            }
             break;
           }
           case 'stats': {
@@ -556,10 +582,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
               apiGetStats(forceRefresh),
               apiGetSheds(forceRefresh),
             ]);
-            setGlobalStats(liveStats);
-            setTotalCollectedInput(String(liveStats.totalCollected || 0));
-            setCrackedInput(String(liveStats.cracked || 0));
-            setSheds(liveSheds);
+            const safeStats: GlobalFarmStats = liveStats || {
+              totalCollected: 0,
+              cracked: 0,
+              netFresh: 0,
+              lastUpdated: new Date().toISOString(),
+            };
+            setGlobalStats(safeStats);
+            setTotalCollectedInput(String(safeNumber(safeStats.totalCollected, 0)));
+            setCrackedInput(String(safeNumber(safeStats.cracked, 0)));
+            setSheds(safeArray<FarmShed>(liveSheds));
             break;
           }
         }
@@ -567,7 +599,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       } catch (err: any) {
         console.error(`Error loading admin tab [${tab}]:`, err);
         const friendly = getFriendlyErrorMessage(err, lang);
-        setTabError(friendly);
+        const rawCode = err?.code ? `[${String(err.code)}] ` : '';
+        const rawMessage = err?.message ? String(err.message) : '';
+        const detailed =
+          rawMessage && !friendly.includes(rawMessage)
+            ? `${friendly} (${rawCode}${rawMessage})`
+            : rawCode
+            ? `${rawCode}${friendly}`
+            : friendly;
+        setTabError(detailed);
+        if (tab === 'users') {
+          setUsersFetchError(detailed);
+        }
         if (tab === 'staff_inbox') {
           setStaffChatsError(friendly);
         }
@@ -577,7 +620,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         setIsRefreshingTab(false);
       }
     },
-    [lang]
+    [lang, includeSyntheticUsers]
   );
 
   // Load ONLY the currently active tab on mount and on tab switches (reusing cache automatically)
@@ -1306,15 +1349,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
   // 3. Remove Fake Demo Users & Keep Only Real Registered Users (Requirement 3)
   const handleCleanFakeUsers = () => {
     cleanFakeUsers();
-    setUsersList((prev) =>
-      prev.filter(
-        (user) =>
-          user.email &&
-          !user.email.toLowerCase().includes('ai-studio-dummy') &&
-          !user.email.toLowerCase().includes('dummy') &&
-          !user.email.toLowerCase().includes('testmember99@')
-      )
-    );
+    setUsersList((prev) => normalizeAdminUsers<UserAccount>(prev));
     setUserActionMessage(
       isUr
         ? 'جعلی اور ڈمی صارفین کامیابی سے صاف کر دیے گئے۔ صرف حقیقی رجسٹرڈ سرمایہ کار باقی ہیں۔'
@@ -1457,16 +1492,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
   // Shed Management Handlers - Independent 5-Shed Tracking (Shed-101 to Shed-105)
   const nowShedCalc = new Date();
+  const safeShedsList = safeArray<FarmShed>(sheds);
+  const safeUsersForSheds = safeArray<UserAccount>(usersList).map((u) => ({
+    ...u,
+    packages: normalizePackagesList<PurchasedPackage>(u?.packages),
+  }));
   const shedHensSumMap: Record<string, number> = {};
   for (const baseShed of INITIAL_SHEDS) {
-    shedHensSumMap[baseShed.id] = calculateShedDynamicSum(baseShed.id, usersList, nowShedCalc);
+    shedHensSumMap[baseShed.id] = calculateShedDynamicSum(baseShed.id, safeUsersForSheds, nowShedCalc);
   }
-  const normalizedSheds = mergeAllSheds(sheds, shedHensSumMap).map((merged) => {
-    const rawMatch = sheds.find((s) => s.id === merged.id);
-    const liveHens = Math.max(merged.totalHens || 0, rawMatch?.totalHens || 0);
+  const normalizedSheds = mergeAllSheds(safeShedsList, shedHensSumMap).map((merged) => {
+    const rawMatch = safeShedsList.find((s) => s.id === merged.id);
+    const liveHens = Math.max(safeNumber(merged?.totalHens, 0), safeNumber(rawMatch?.totalHens, 0));
     const cracked = getShedCrackedEggsCount({ ...merged, totalHens: liveHens });
     const dailyEggs =
-      typeof rawMatch?.dailyEggCollection === 'number'
+      typeof rawMatch?.dailyEggCollection === 'number' && Number.isFinite(rawMatch.dailyEggCollection)
         ? rawMatch.dailyEggCollection
         : liveHens;
     return {
@@ -1659,7 +1699,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
   // Merged real-time Admin Alerts (persisted alerts + backfill hydration for pre-existing active capital exit notices)
   const usersByIdMap = new Map<string, UserAccount>();
-  for (const u of usersList) {
+  for (const u of safeUsersForSheds) {
     if (u && u.id) usersByIdMap.set(u.id, u);
   }
   const mergedAdminAlerts = mergeAndHydrateAdminNotifications(
@@ -1728,16 +1768,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
     }
   };
 
-  // Filtered users for Users Directory
-  const filteredUsers = usersList.filter((u) => {
+  // Filtered users for Users Directory (null-safe against incomplete Firestore docs)
+  const safeUsersList = safeArray<UserAccount>(usersList);
+  const filteredUsers = safeUsersList.filter((u) => {
     if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
     return (
-      u.fullName.toLowerCase().includes(q) ||
-      u.email.toLowerCase().includes(q) ||
-      u.id.toLowerCase().includes(q) ||
-      u.phone.includes(q) ||
-      u.easypaisaNumber.includes(q)
+      safeLower(u?.fullName).includes(q) ||
+      safeLower(u?.email).includes(q) ||
+      safeLower(u?.id).includes(q) ||
+      String(u?.phone ?? '').includes(q) ||
+      String(u?.easypaisaNumber ?? '').includes(q)
     );
   });
 
@@ -1768,7 +1809,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           </p>
           <div className="flex items-center justify-between gap-2 pt-1">
             <span className="font-mono text-[10px] text-[#f3df88]/75">
-              {liveAlertToast.referenceId} • Rs. {liveAlertToast.amountPkr.toLocaleString()}
+              {liveAlertToast.referenceId} • Rs. {safeMoney(liveAlertToast?.amountPkr)}
             </span>
             <button
               type="button"
@@ -1864,19 +1905,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                   <span className="font-mono text-[#f3df88]/80">
                     ({latestUnread.userPhone || latestUnread.userEmail} • ID: {latestUnread.userId})
                   </span>{' '}
-                  — <strong className="text-amber-300 font-mono">Rs. {latestUnread.amountPkr.toLocaleString()}</strong>
+                  — <strong className="text-amber-300 font-mono">Rs. {safeMoney(latestUnread?.amountPkr)}</strong>
                   {' • '}
                   <span className="font-mono">{latestUnread.referenceId}</span>
                   {latestUnread.noticeEndsAt && (
                     <span className="font-mono text-[#f4efe6]/70">
                       {' • '}
                       {isUr ? 'میچورٹی:' : 'Maturity:'}{' '}
-                      {new Date(latestUnread.noticeEndsAt).toLocaleDateString()}
+                      {safeDateString(latestUnread.noticeEndsAt)}
                     </span>
                   )}
                   <span className="font-mono text-[#f4efe6]/55">
                     {' • '}
-                    {new Date(latestUnread.createdAt).toLocaleString()}
+                    {safeDateTimeString(latestUnread.createdAt)}
                   </span>
                 </p>
               </div>
@@ -1993,7 +2034,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                           {alert.referenceId}
                         </span>
                         <span className="font-mono font-black text-amber-300">
-                          Rs. {alert.amountPkr.toLocaleString()}
+                          Rs. {safeMoney(alert?.amountPkr)}
                         </span>
                       </div>
                       <div className="text-[#f4efe6] font-semibold">
@@ -2005,12 +2046,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                       <div className="text-[11px] font-mono text-[#f4efe6]/55 flex flex-wrap gap-x-3 gap-y-0.5">
                         <span>
                           {isUr ? 'وقت:' : 'Submitted:'}{' '}
-                          {new Date(alert.createdAt).toLocaleString()}
+                          {safeDateTimeString(alert.createdAt)}
                         </span>
                         {alert.noticeEndsAt && (
                           <span className="text-[#f3df88]/80">
                             {isUr ? 'میچورٹی:' : 'Maturity:'}{' '}
-                            {new Date(alert.noticeEndsAt).toLocaleDateString()}
+                            {safeDateString(alert.noticeEndsAt)}
                           </span>
                         )}
                         {alert.shedIds && alert.shedIds.length > 0 && (
@@ -2143,7 +2184,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
           {/* TOTAL USERS STATISTICS BOX WITH LAZY DRILL-DOWN */}
           <div
-            onClick={() => setActiveTab('users')}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setActiveTab('users');
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setActiveTab('users');
+              }
+            }}
             role="button"
             tabIndex={0}
             className={`rounded-2xl border p-3.5 space-y-1 cursor-pointer transition-all duration-200 group active:scale-95 shadow-md ${
@@ -2161,7 +2212,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             </div>
             <div className="text-lg sm:text-xl font-black text-white group-hover:text-[#f3df88] transition-colors">
               {loadedTabs.users
-                ? `${usersList.length} ${isUr ? 'صارفین' : 'Users'}`
+                ? `${safeUsersForSheds.length} ${isUr ? 'صارفین' : 'Users'}`
                 : isUr
                 ? 'لوڈ کریں →'
                 : 'View Users →'}
@@ -2176,7 +2227,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       {/* Admin Tabs (Balanced 3-Row Dedicated Control Tabs) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 rounded-2xl bg-[#0a2618] p-1.5 border border-[#d4af37]/30">
         <button
-          onClick={() => setActiveTab('orders')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('orders');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'orders'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2192,7 +2247,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('withdrawals')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('withdrawals');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'withdrawals'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2209,7 +2268,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
         {/* Dedicated Capital Exit Notices Tab */}
         <button
-          onClick={() => setActiveTab('capital_exits')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('capital_exits');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'capital_exits'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2229,7 +2292,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
         {/* Dynamic Payment Methods Management Tab (Admin Controlled Accounts) */}
         <button
-          onClick={() => setActiveTab('payment_methods')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('payment_methods');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'payment_methods'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2247,7 +2314,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
         {/* Ads Banner Management Tab (Requirement 1: Admin Panel Ads System) */}
         <button
-          onClick={() => setActiveTab('banners')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('banners');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'banners'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2265,7 +2336,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
         {/* Farm Profile & Smart Cache Tab */}
         <button
-          onClick={() => setActiveTab('farm_profile')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('farm_profile');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'farm_profile'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2280,7 +2355,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
         {/* Dedicated Admin SOS Inbox Tab */}
         <button
-          onClick={() => setActiveTab('sos_inbox')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('sos_inbox');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'sos_inbox'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2304,7 +2383,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
         {/* Medical Approvals Tab */}
         <button
-          onClick={() => setActiveTab('medical')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('medical');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'medical'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2323,7 +2406,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('sheds')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('sheds');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'sheds'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2340,7 +2427,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('daily_farm_entry')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('daily_farm_entry');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'daily_farm_entry'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2354,7 +2445,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('transparency_ledger')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('transparency_ledger');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'transparency_ledger'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2368,7 +2463,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('manage_staff')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('manage_staff');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'manage_staff'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2387,8 +2486,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
+          type="button"
           data-testid="admin-tab-staff-verification"
-          onClick={() => setActiveTab('staff_verification')}
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('staff_verification');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'staff_verification'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2407,8 +2510,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
+          type="button"
           data-testid="admin-tab-staff-inbox"
-          onClick={() => setActiveTab('staff_inbox')}
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('staff_inbox');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'staff_inbox'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2427,8 +2534,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
+          type="button"
           data-testid="admin-tab-agency-requests"
-          onClick={() => setActiveTab('agency_requests')}
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('agency_requests');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'agency_requests'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2447,7 +2558,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('users')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setActiveTab('users');
+          }}
           className={`relative rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'users'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2461,7 +2577,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
 
         <button
-          onClick={() => setActiveTab('stats')}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('stats');
+          }}
           className={`rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'stats'
               ? 'bg-[#d4af37] text-[#051a10] shadow-md shadow-[#d4af37]/25'
@@ -2472,6 +2592,32 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         </button>
       </div>
 
+      <ViewErrorBoundary
+        viewName={
+          activeTab === 'users'
+            ? 'Users'
+            : activeTab === 'stats'
+            ? 'Estimated Earnings'
+            : activeTab === 'daily_farm_entry'
+            ? 'Daily Farm Entry'
+            : activeTab === 'manage_staff'
+            ? 'Manage Staff'
+            : activeTab === 'transparency_ledger'
+            ? 'Transparency Ledger'
+            : activeTab === 'orders'
+            ? 'Orders'
+            : activeTab === 'withdrawals'
+            ? 'Withdrawals'
+            : activeTab
+        }
+        lang={lang}
+        resetKey={activeTab}
+        onBack={activeTab !== 'orders' ? () => setActiveTab('orders') : undefined}
+        backLabel={isUr ? 'آرڈرز پر واپس جائیں' : 'Back to Orders'}
+        onRetry={() => {
+          void loadTabData(activeTab, true);
+        }}
+      >
       {/* TAB: MANAGE STAFF (ADMIN REGISTRATION + LEADERBOARD + TWO WALLETS OVERVIEW) */}
       {activeTab === 'manage_staff' && (
         <AdminManageStaffPanel
@@ -2643,13 +2789,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
       {/* TAB: USER MANAGEMENT (REQUIREMENT 3: Ban, Suspend, Search) */}
       {activeTab === 'users' && (
+        <ViewErrorBoundary
+          viewName="User Management"
+          lang={lang}
+          resetKey={`users-${safeUsersList.length}-${usersDiagnostics?.sourcesChecked?.length || 0}`}
+          onBack={() => setActiveTab('orders')}
+          backLabel={isUr ? 'آرڈرز پر واپس جائیں' : 'Back to Orders'}
+          onRetry={() => {
+            void loadTabData('users', true);
+          }}
+        >
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#0a2618]/90 p-4 rounded-3xl border border-[#d4af37]/30">
             <div>
               <div className="flex items-center gap-2">
                 <Users className="h-5 w-5 text-[#d4af37]" />
                 <h3 className="text-base font-extrabold text-[#f4efe6]">
-                  {strings.adminNavUserManagement} ({usersList.length})
+                  {strings.adminNavUserManagement} ({safeUsersList.length})
                 </h3>
               </div>
               <p className="text-xs text-[#f4efe6]/60 mt-0.5">
@@ -2657,8 +2813,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
               </p>
             </div>
 
-            {/* Search filter input, Clean Dummy Users & Broadcast button */}
+            {/* Refresh, Search filter input, Clean Dummy Users & Broadcast button */}
             <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+              <button
+                type="button"
+                onClick={() => {
+                  void loadTabData('users', true);
+                }}
+                disabled={usersLoading || isRefreshingTab}
+                className="admin-btn text-xs font-bold whitespace-nowrap disabled:opacity-50"
+                title="Refresh registered users from Firestore"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 text-[#d4af37] ${usersLoading || isRefreshingTab ? 'animate-spin' : ''}`} />
+                <span>{isUr ? 'ریفریش' : 'Refresh'}</span>
+              </button>
+
               <button
                 type="button"
                 onClick={handleCleanFakeUsers}
@@ -2691,6 +2860,96 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             </div>
           </div>
 
+          {/* Diagnostic Line: Collections Read, Counts Returned & Synthetic Toggle */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/85 px-4 py-2.5 text-[11px] text-[#f4efe6]/75">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
+              <span className="font-bold text-[#f3df88]">
+                {isUr ? 'ذریعہ:' : 'Source:'}
+              </span>
+              {usersDiagnostics && usersDiagnostics.sourcesChecked.length > 0 ? (
+                usersDiagnostics.sourcesChecked.map((src) => (
+                  <span
+                    key={src.collection}
+                    className={`rounded-md px-2 py-0.5 border ${
+                      src.error
+                        ? 'border-rose-500/40 bg-rose-950/50 text-rose-200'
+                        : src.count > 0
+                        ? 'border-emerald-500/40 bg-emerald-950/50 text-emerald-200'
+                        : 'border-white/10 bg-white/5 text-[#f4efe6]/60'
+                    }`}
+                    title={src.error || `${src.collection}: ${src.count} docs`}
+                  >
+                    {src.collection}: {src.count}
+                    {src.error ? ' (err)' : ''}
+                  </span>
+                ))
+              ) : (
+                <span>users ({safeUsersList.length})</span>
+              )}
+              {usersDiagnostics && usersDiagnostics.syntheticExcludedCount > 0 && (
+                <span className="text-amber-300/90">
+                  • {usersDiagnostics.syntheticExcludedCount} synthetic hidden
+                </span>
+              )}
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#f3df88]/90 cursor-pointer shrink-0 select-none">
+              <input
+                type="checkbox"
+                checked={includeSyntheticUsers}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setIncludeSyntheticUsers(next);
+                  setUsersLoading(true);
+                  setUsersFetchError(null);
+                  void apiGetAdminUsersWithDiagnostics(500, {
+                    includeSynthetic: next,
+                    forceRefresh: true,
+                  })
+                    .then((diag) => {
+                      setUsersDiagnostics(diag);
+                      setUsersList(normalizeAdminUsers<UserAccount>(diag.users));
+                      if (diag.lastError) {
+                        setUsersFetchError(diag.lastError);
+                      }
+                    })
+                    .catch((err: any) => {
+                      console.error('[AdminPortal Users toggle]', err);
+                      setUsersFetchError(err?.message || 'Failed to reload users');
+                    })
+                    .finally(() => setUsersLoading(false));
+                }}
+                className="accent-[#d4af37] rounded cursor-pointer"
+              />
+              <span>{isUr ? 'ٹیسٹ/ڈمی اکاؤنٹس دکھائیں' : 'Include test/dummy accounts'}</span>
+            </label>
+          </div>
+
+          {/* Visible Firestore Fetch Error Inside Users Panel */}
+          {usersFetchError && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-rose-500/50 bg-rose-950/75 p-4 text-xs text-rose-100 shadow-lg">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-bold text-rose-200">
+                    {isUr ? 'Firestore سے صارفین لوڈ کرنے میں خرابی' : 'Failed to load users from Firestore'}
+                  </div>
+                  <div className="font-mono text-[11px] break-words text-rose-100/90">
+                    {usersFetchError}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void loadTabData('users', true);
+                }}
+                className="shrink-0 rounded-xl border border-rose-400/50 bg-rose-900/60 px-3 py-1.5 text-xs font-bold text-rose-100 hover:bg-rose-800/70 cursor-pointer"
+              >
+                {isUr ? 'دوبارہ کوشش کریں' : 'Retry'}
+              </button>
+            </div>
+          )}
+
           {/* User Status Action Toast */}
           {userActionMessage && (
             <div className="flex items-center gap-2 rounded-2xl border border-emerald-500/50 bg-emerald-950/80 p-3.5 text-xs sm:text-sm font-semibold text-emerald-200">
@@ -2699,20 +2958,35 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             </div>
           )}
 
-          {usersList.length === 0 ? (
-            <div className="rounded-3xl border border-[#d4af37]/20 bg-[#0a2618]/60 p-8 text-center text-xs text-[#f4efe6]/50">
-              {isUr ? 'کوئی صارف رجسٹر نہیں ہوا (ڈیٹا بیس خالی ہے)۔' : 'No registered users in the database yet.'}
+          {usersLoading && safeUsersList.length === 0 ? (
+            <div className="rounded-3xl border border-[#d4af37]/20 bg-[#0a2618]/60 p-8 text-center text-xs text-[#f3df88]/80 flex items-center justify-center gap-2">
+              <RefreshCw className="h-4 w-4 animate-spin text-[#d4af37]" />
+              <span>{isUr ? 'رجسٹرڈ صارفین لوڈ ہو رہے ہیں...' : 'Loading registered users from Firestore...'}</span>
             </div>
-          ) : (
+          ) : !usersFetchError && safeUsersList.length === 0 ? (
+            <div className="rounded-3xl border border-[#d4af37]/20 bg-[#0a2618]/60 p-8 text-center text-xs text-[#f4efe6]/50 space-y-2">
+              <div>{isUr ? 'کوئی صارف رجسٹر نہیں ہوا (ڈیٹا بیس خالی ہے)۔' : 'No registered users in the database yet.'}</div>
+              <button
+                type="button"
+                onClick={() => {
+                  void loadTabData('users', true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#051a10] px-3 py-1.5 text-xs font-bold text-[#f3df88] hover:border-[#d4af37] cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{isUr ? 'دوبارہ چیک کریں' : 'Reload from Firestore'}</span>
+              </button>
+            </div>
+          ) : safeUsersList.length === 0 ? null : (
             <div className="space-y-3">
-              {filteredUsers.map((u) => {
-                const isBanned = u.status === 'banned';
-                const isSuspended = u.status === 'suspended';
-                const isUpdating = updatingUserId === u.id;
+              {filteredUsers.map((u, idx) => {
+                const isBanned = u?.status === 'banned';
+                const isSuspended = u?.status === 'suspended';
+                const isUpdating = updatingUserId === u?.id;
 
                 return (
                   <div
-                    key={u.id}
+                    key={u?.id || `user-${idx}`}
                     className={`rounded-3xl border p-5 shadow-xl space-y-3 transition-all ${
                       isBanned
                         ? 'border-rose-500/50 bg-gradient-to-br from-rose-950/30 via-[#0a2618] to-[#051a10]'
@@ -2724,17 +2998,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#d4af37]/20 pb-3">
                       <div className="space-y-0.5">
                         <div className="flex items-center gap-2">
-                          <span className="text-base font-bold text-[#f4efe6]">{u.fullName}</span>
+                          <span className="text-base font-bold text-[#f4efe6]">{u?.fullName || 'Unnamed User'}</span>
                           <span
                             className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
-                              u.role === 'admin'
+                              u?.role === 'admin'
                                 ? 'bg-[#d4af37] text-[#051a10]'
-                                : u.role === 'staff'
+                                : u?.role === 'staff'
                                 ? 'bg-emerald-500 text-[#051a10]'
                                 : 'bg-[#051a10] text-[#f3df88] border border-[#d4af37]/30'
                             }`}
                           >
-                            {u.role}
+                            {u?.role || 'user'}
                           </span>
 
                           {/* Account Status Badge */}
@@ -2757,7 +3031,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                           </span>
                         </div>
                         <div className="flex items-center gap-2 text-xs font-mono text-[#d4af37]">
-                          <span>User ID: {u.id}</span>
+                          <span>User ID: {u?.id || '—'}</span>
                         </div>
                       </div>
 
@@ -2766,14 +3040,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                           <span className="text-[10px] text-[#f4efe6]/60 uppercase block">Active Hens</span>
                           <span className="text-sm font-black text-[#d4af37] flex items-center justify-end gap-1">
                             <Feather className="h-3.5 w-3.5" />
-                            {u.activeHens}
+                            {safeNumber(u?.activeHens, 0)}
                           </span>
                         </div>
                         <div className="text-right border-l border-[#d4af37]/20 pl-3">
-                          <span className="text-[10px] text-[#f4efe6]/60 uppercase block">Wallet Balance</span>
-                          <span className="text-sm font-black text-emerald-400">
-                            Rs. {u.walletBalance.toLocaleString()}
+                          <span className="text-[10px] text-[#f4efe6]/60 uppercase block">
+                            {u?.role === 'staff' ? 'Staff / Wallet' : 'Wallet Balance'}
                           </span>
+                          <span className="text-sm font-black text-emerald-400">
+                            Rs. {safeMoney(u?.walletBalance)}
+                          </span>
+                          {u?.role === 'staff' && (
+                            <span className="text-[10px] text-[#f3df88]/80 font-mono block">
+                              Inv: {safeMoney(u?.staffInviteWalletBalance)} • SOS: {safeMoney(u?.staffSosWalletBalance)}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -2781,36 +3062,36 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-[#f4efe6]/80 pt-1">
                       <div className="flex items-center gap-1.5">
                         <Mail className="h-3.5 w-3.5 text-[#d4af37] shrink-0" />
-                        <span className="truncate">{u.email}</span>
+                        <span className="truncate">{u?.email || '—'}</span>
                       </div>
 
                       <div className="flex items-center gap-1.5">
                         <Phone className="h-3.5 w-3.5 text-[#d4af37] shrink-0" />
-                        <span>{u.phone}</span>
+                        <span>{u?.phone || '—'}</span>
                       </div>
 
                       <div className="flex items-center gap-1.5">
                         <CreditCard className="h-3.5 w-3.5 text-[#d4af37] shrink-0" />
                         <span>
-                          EP: {u.easypaisaTitle} ({u.easypaisaNumber})
+                          EP: {u?.easypaisaTitle || '—'} ({u?.easypaisaNumber || '—'})
                         </span>
                       </div>
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between text-[11px] text-[#f4efe6]/50 pt-2 border-t border-white/5 gap-2">
                       <span>
-                        Referral Code: <span className="font-mono text-[#f3df88]">{u.referralCode}</span>
+                        Referral Code: <span className="font-mono text-[#f3df88]">{u?.referralCode || '—'}</span>
                       </span>
                       <span>
-                        Registered: {new Date(u.createdAt).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                        Registered: {safeDateString(u?.createdAt, isUr ? 'ur-PK' : 'en-US')}
                       </span>
                     </div>
 
                     {/* Admin Action Bar (Requirement 3: Apply Ban or Suspend status) */}
-                    {u.role !== 'admin' && (
+                    {u?.role !== 'admin' && (
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-white/10">
                         <div className="text-[11px] text-[#f4efe6]/70">
-                          {u.statusReason && (
+                          {u?.statusReason && (
                             <span>
                               {isUr ? 'نوٹ / وجہ:' : 'Note:'} <span className="text-amber-300 font-mono">{u.statusReason}</span>
                             </span>
@@ -2819,7 +3100,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
                         <div className="flex items-center gap-2 flex-wrap">
                           {/* Reset Personal Payout Account Lock (One User = One Personal Account Governance) */}
-                          {u.lockedPayoutAccountNumber && (
+                          {u?.lockedPayoutAccountNumber && u?.id && (
                             <button
                               type="button"
                               onClick={async () => {
@@ -2845,8 +3126,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                                   );
                                   setUserActionMessage(
                                     isUr
-                                      ? `${u.fullName} کا ذاتی پے آؤٹ اکاؤنٹ لاک ری سیٹ کر دیا گیا ہے۔`
-                                      : `Personal payout account lock reset for ${u.fullName}.`
+                                      ? `${u?.fullName || u?.id} کا ذاتی پے آؤٹ اکاؤنٹ لاک ری سیٹ کر دیا گیا ہے۔`
+                                      : `Personal payout account lock reset for ${u?.fullName || u?.id}.`
                                   );
                                 } catch (err: any) {
                                   setTabError(getFriendlyErrorMessage(err, lang));
@@ -2931,6 +3212,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
             </div>
           )}
         </div>
+        </ViewErrorBoundary>
       )}
 
       {/* TAB 1: ORDER APPROVALS (TIDs & PROOF SLIPS) */}
@@ -3059,7 +3341,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                       <div>
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-base font-extrabold text-[#d4af37]">
-                            Rs. {ord.amount.toLocaleString()} ({ord.hensCount} {isUr ? 'مرغیاں' : 'Hens'})
+                            Rs. {safeMoney(ord?.amount)} ({safeNumber(ord?.hensCount, 0)} {isUr ? 'مرغیاں' : 'Hens'})
                           </span>
                           <span className="rounded-lg bg-[#051a10] border border-[#d4af37]/30 px-2 py-0.5 font-mono text-xs text-[#f3df88]">
                             TID: {ord.tid}
@@ -3225,7 +3507,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-base font-extrabold text-[#d4af37]">
-                          Rs. {w.amount.toLocaleString()}
+                          Rs. {safeMoney(w?.amount)}
                         </span>
                         {w.walletType === 'staff_combined' ? (
                           <span className="rounded-full border border-[#d4af37]/50 bg-[#d4af37]/15 px-2.5 py-0.5 text-[10px] font-black text-[#f3df88]">
@@ -4806,7 +5088,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                           {isUr ? 'کل میڈیکل فیس' : 'Total Medical Fee'}
                         </div>
                         <div className="text-sm font-black text-[#d4af37] mt-0.5">
-                          Rs. {med.amount.toLocaleString()}
+                          Rs. {safeMoney(med?.amount)}
                         </div>
                       </div>
 
@@ -4895,7 +5177,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
         const previewMortality = Math.max(0, parseInt(mortalityDeathsInput, 10) || 0);
 
         // Build live per-investor proportional distribution list strictly for selectedShedId
-        const shedInvestors = usersList
+        const shedInvestors = safeUsersForSheds
           .map((u) => {
             const byShed = getUserActiveHensByShed(u, nowShedCalc);
             const hensInShed = byShed[selectedShedId] || 0;
@@ -5479,17 +5761,17 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                   </thead>
                   <tbody className="divide-y divide-white/5 font-mono">
                     {normalizedSheds.map((s) => {
-                      const sCracked = getShedCrackedEggsCount(s);
-                      const sEggs = Number(s.dailyEggCollection) || Number(s.totalHens) || 0;
+                      const sCracked = safeNumber(getShedCrackedEggsCount(s), 0);
+                      const sEggs = Math.max(0, safeNumber(s?.dailyEggCollection, safeNumber(s?.totalHens, 0)));
                       const sFresh = Math.max(0, sEggs - sCracked);
                       return (
                         <tr key={s.id} className="hover:bg-white/5">
                           <td className="py-2 pr-3 font-black text-[#f3df88]">{s.id}</td>
-                          <td className="py-2 px-2 text-[#f4efe6]">{(s.totalHens || 0).toLocaleString()}</td>
-                          <td className="py-2 px-2 text-[#d4af37] font-bold">{sEggs.toLocaleString()}</td>
-                          <td className="py-2 px-2 text-amber-300">{sCracked.toLocaleString()}</td>
-                          <td className="py-2 px-2 text-emerald-300 font-bold">{sFresh.toLocaleString()}</td>
-                          <td className="py-2 pl-2 text-right text-rose-300">{(s.mortalityCount || 0).toLocaleString()}</td>
+                          <td className="py-2 px-2 text-[#f4efe6]">{safeMoney(s?.totalHens)}</td>
+                          <td className="py-2 px-2 text-[#d4af37] font-bold">{safeMoney(sEggs)}</td>
+                          <td className="py-2 px-2 text-amber-300">{safeMoney(sCracked)}</td>
+                          <td className="py-2 px-2 text-emerald-300 font-bold">{safeMoney(sFresh)}</td>
+                          <td className="py-2 pl-2 text-right text-rose-300">{safeMoney(s?.mortalityCount)}</td>
                         </tr>
                       );
                     })}
@@ -5566,6 +5848,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
           </div>
         );
       })()}
+      </ViewErrorBoundary>
 
       {/* Requirement 4: Send Official Message Modal */}
       {messageModalTarget && (
@@ -5749,7 +6032,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                     {isUr ? 'رقم کی واپسی و مستردگی' : 'Reject & Refund Withdrawal'}
                   </h3>
                   <p className="text-xs text-amber-300/70 font-mono">
-                    Rs. {rejectWithdrawalTarget.amount.toLocaleString()} • {rejectWithdrawalTarget.userName}
+                    Rs. {safeMoney(rejectWithdrawalTarget?.amount)} • {rejectWithdrawalTarget?.userName || '—'}
                   </p>
                 </div>
               </div>
@@ -5768,8 +6051,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
               </p>
               <p>
                 {isUr
-                  ? `مسترد کرنے پر Rs. ${rejectWithdrawalTarget.amount.toLocaleString()} فوراً صارف کے والیٹ میں واپس کریڈٹ کر دیے جائیں گے۔`
-                  : `Rejecting this request will immediately credit Rs. ${rejectWithdrawalTarget.amount.toLocaleString()} back to ${rejectWithdrawalTarget.userName}'s wallet balance.`}
+                  ? `مسترد کرنے پر Rs. ${safeMoney(rejectWithdrawalTarget?.amount)} فوراً صارف کے والیٹ میں واپس کریڈٹ کر دیے جائیں گے۔`
+                  : `Rejecting this request will immediately credit Rs. ${safeMoney(rejectWithdrawalTarget?.amount)} back to ${rejectWithdrawalTarget?.userName || 'the user'}'s wallet balance.`}
               </p>
             </div>
 
@@ -5835,7 +6118,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                     {isUr ? 'ادائیگی مکمل قرار دیں' : 'Mark Withdrawal as Paid'}
                   </h3>
                   <p className="text-xs text-emerald-300/70 font-mono">
-                    Rs. {markPaidTarget.amount.toLocaleString()} • {markPaidTarget.userName}
+                    Rs. {safeMoney(markPaidTarget?.amount)} • {markPaidTarget?.userName || '—'}
                   </p>
                 </div>
               </div>
@@ -5849,8 +6132,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
 
             <p className="text-xs text-[#f4efe6]/80 leading-relaxed">
               {isUr
-                ? `صارف کے اکاؤنٹ (${markPaidTarget.easypaisaNumber}) پر رقم روانہ کر دی گئی ہے۔ کیا آپ اسٹیٹس "Paid" کرنا چاہتے ہیں؟`
-                : `Confirm that Rs. ${markPaidTarget.amount.toLocaleString()} has been sent to ${markPaidTarget.easypaisaTitle} (${markPaidTarget.easypaisaNumber}).`}
+                ? `صارف کے اکاؤنٹ (${markPaidTarget?.easypaisaNumber || '—'}) پر رقم روانہ کر دی گئی ہے۔ کیا آپ اسٹیٹس "Paid" کرنا چاہتے ہیں؟`
+                : `Confirm that Rs. ${safeMoney(markPaidTarget?.amount)} has been sent to ${markPaidTarget?.easypaisaTitle || '—'} (${markPaidTarget?.easypaisaNumber || '—'}).`}
             </p>
 
             <div>

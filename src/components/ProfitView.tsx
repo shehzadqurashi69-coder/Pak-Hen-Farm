@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   UserAccount,
   EggCollectionRecord,
@@ -7,6 +7,7 @@ import {
   MudarabahPeriodRecord,
   CapitalExitRequest,
   DailyFarmRecord,
+  PurchasedPackage,
 } from '../types/farm';
 import { getPackageExpiryDetails, isPackageActive } from '../utils/farmRules';
 import {
@@ -25,7 +26,9 @@ import {
 } from '../services/api';
 import { MudarabahAgreementModal } from './MudarabahAgreementModal';
 import { YieldChart } from './YieldChart';
+import { ViewErrorBoundary } from './ViewErrorBoundary';
 import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
+import { safeArray, safeDateString, safeDateTimeString, safeFixed, safeMoney, safeNumber } from '../utils/safeFormat';
 import {
   ArrowLeft,
   Egg,
@@ -67,9 +70,17 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
   onRefreshBalance,
 }) => {
   const isUr = lang === 'ur';
-  const now = new Date();
+  const now = useMemo(() => new Date(), []);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const balanceDisplay = formatWalletBalanceDisplay({
-    balance: user.walletBalance,
+    balance: safeNumber(user?.walletBalance, 0),
     syncStatus: walletSyncStatus,
     lang,
   });
@@ -98,28 +109,34 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
         apiGetDailyFarmRecords(45, forceRefresh),
       ]);
 
-      if (wdRes.status === 'fulfilled') setWithdrawals(wdRes.value || []);
-      if (ordRes.status === 'fulfilled') setOrders(ordRes.value || []);
-      if (periodRes.status === 'fulfilled') setMudarabahPeriods(periodRes.value || []);
-      if (exitRes.status === 'fulfilled') setCapitalExits(exitRes.value || []);
-      if (recordsRes.status === 'fulfilled') setAllDailyFarmRecords(recordsRes.value || []);
+      if (!isMountedRef.current) return;
+      if (wdRes.status === 'fulfilled') setWithdrawals(safeArray<WithdrawalRequest>(wdRes.value));
+      if (ordRes.status === 'fulfilled') setOrders(safeArray<HenOrder>(ordRes.value));
+      if (periodRes.status === 'fulfilled') setMudarabahPeriods(safeArray<MudarabahPeriodRecord>(periodRes.value));
+      if (exitRes.status === 'fulfilled') setCapitalExits(safeArray<CapitalExitRequest>(exitRes.value));
+      if (recordsRes.status === 'fulfilled') setAllDailyFarmRecords(safeArray<DailyFarmRecord>(recordsRes.value));
     } catch (err: any) {
-      setLedgerError(getFriendlyErrorMessage(err, lang));
+      if (isMountedRef.current) {
+        setLedgerError(getFriendlyErrorMessage(err, lang));
+      }
     } finally {
-      setLoadingLedger(false);
+      if (isMountedRef.current) {
+        setLoadingLedger(false);
+      }
     }
   };
 
   useEffect(() => {
-    loadTransparencyData(false);
+    void loadTransparencyData(false);
   }, [user?.id]);
 
-  const allUserPackages = user.packages || [];
+  const safeCollections = useMemo(() => safeArray<EggCollectionRecord>(collections), [collections]);
+  const allUserPackages = safeArray<PurchasedPackage>(user?.packages);
   const activePackages = allUserPackages.filter((p) => isPackageActive(p, now));
   const closedPackages = allUserPackages.filter((p) => !isPackageActive(p, now));
-  const assignedShedIds = useMemo(() => getUserAssignedShedIds(user, now), [user]);
+  const assignedShedIds = useMemo(() => safeArray<string>(getUserAssignedShedIds(user, now)), [user, now]);
   const latestFarmRecord = useMemo(() => {
-    const filtered = filterDailyFarmRecordsForUserSheds(allDailyFarmRecords, assignedShedIds);
+    const filtered = safeArray<DailyFarmRecord>(filterDailyFarmRecordsForUserSheds(allDailyFarmRecords, assignedShedIds));
     return filtered[0] || null;
   }, [allDailyFarmRecords, assignedShedIds]);
 
@@ -128,7 +145,7 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
       buildUserTransparencySummary(
         user,
         {
-          collections,
+          collections: safeCollections,
           withdrawals,
           orders,
           mudarabahPeriods,
@@ -137,12 +154,12 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
         },
         now
       ),
-    [user, collections, withdrawals, orders, mudarabahPeriods, capitalExits, latestFarmRecord]
+    [user, safeCollections, withdrawals, orders, mudarabahPeriods, capitalExits, latestFarmRecord, now]
   );
 
   const latestShare = useMemo(
-    () => resolveUserLatestFarmShare(user, collections, allDailyFarmRecords, now),
-    [user, collections, allDailyFarmRecords]
+    () => resolveUserLatestFarmShare(user, safeCollections, allDailyFarmRecords, now),
+    [user, safeCollections, allDailyFarmRecords, now]
   );
 
   return (
@@ -222,7 +239,7 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
               )}
             </div>
             <div className="text-3xl sm:text-5xl font-black font-mono tracking-tight text-[#051a10]">
-              Rs. {summary.activeCapitalPkr.toLocaleString()}{' '}
+              Rs. {safeMoney(summary?.activeCapitalPkr)}{' '}
               <span className="text-sm sm:text-lg font-bold text-[#143d24]">
                 {isUr ? 'فعال سرمایہ' : 'Active Capital'}
               </span>
@@ -240,20 +257,20 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                 {isUr ? 'فعال مرغیاں / پول حصہ:' : 'Active Flock / Pool Share:'}
               </span>
               <span className="text-base sm:text-lg font-black text-[#051a10]">
-                {summary.activeHens.toLocaleString()} {isUr ? 'مرغیاں' : 'Hens'} •{' '}
-                {summary.estimatedPoolSharePercent.toFixed(2)}%
+                {safeMoney(summary?.activeHens)} {isUr ? 'مرغیاں' : 'Hens'} •{' '}
+                {safeFixed(summary?.estimatedPoolSharePercent, 2)}%
               </span>
             </div>
             <div className="bg-[#051a10]/15 p-2.5 rounded-2xl border border-[#143d24]/20 text-center sm:text-right">
               <span className="text-[10px] font-bold uppercase text-[#143d24] block">
                 {isUr ? 'تازہ فارم حصہ' : 'Latest Farm Share'}
-                {latestShare.hasEntry && latestShare.date ? ` (${latestShare.date})` : ''}:
+                {latestShare?.hasEntry && latestShare?.date ? ` (${latestShare.date})` : ''}:
               </span>
               <span className="text-base sm:text-lg font-black text-[#051a10] font-mono">
-                {latestShare.hasEntry
-                  ? latestShare.outcome === 'loss' && latestShare.walletCreditPkr === 0
+                {latestShare?.hasEntry
+                  ? latestShare?.outcome === 'loss' && safeNumber(latestShare?.walletCreditPkr, 0) === 0
                     ? `Rs. 0 (${isUr ? 'نقصان دن' : 'Loss Day'})`
-                    : `Rs. ${latestShare.walletCreditPkr.toLocaleString()} (${latestShare.eggsShare} ${isUr ? 'انڈے' : 'Eggs'})`
+                    : `Rs. ${safeMoney(latestShare?.walletCreditPkr)} (${safeNumber(latestShare?.eggsShare, 0)} ${isUr ? 'انڈے' : 'Eggs'})`
                   : isUr
                   ? 'رپورٹ زیرِ انتظار'
                   : 'Pending Report'}
@@ -271,11 +288,11 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
             <span>{isUr ? 'میرا پول حصہ / مدت' : 'Share & Active Duration'}</span>
           </div>
           <div className="text-lg sm:text-xl font-black font-mono text-[#f4efe6]">
-            {summary.estimatedPoolSharePercent.toFixed(2)}%
+            {safeFixed(summary?.estimatedPoolSharePercent, 2)}%
           </div>
           <div className="text-[11px] text-[#f4efe6]/60">
-            {summary.activeDurationDays} {isUr ? 'فعال دن' : 'Active Days'} •{' '}
-            {isUr ? 'خالص سرمایہ:' : 'Net:'} Rs. {summary.netEffectiveCapitalPkr.toLocaleString()}
+            {safeNumber(summary?.activeDurationDays, 0)} {isUr ? 'فعال دن' : 'Active Days'} •{' '}
+            {isUr ? 'خالص سرمایہ:' : 'Net:'} Rs. {safeMoney(summary?.netEffectiveCapitalPkr)}
           </div>
         </div>
 
@@ -285,7 +302,7 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
             <span>{isUr ? 'کل حاصل منافع' : 'Cumulative Profits'}</span>
           </div>
           <div className="text-lg sm:text-xl font-black font-mono text-emerald-300">
-            +Rs. {(summary.totalDailyCollectionsProfitPkr + summary.totalMudarabahPeriodProfitPkr).toLocaleString()}
+            +Rs. {safeMoney(safeNumber(summary?.totalDailyCollectionsProfitPkr, 0) + safeNumber(summary?.totalMudarabahPeriodProfitPkr, 0))}
           </div>
           <div className="text-[11px] text-[#f4efe6]/60">
             {isUr ? 'والٹ بیلنس:' : 'Wallet:'}{' '}
@@ -309,11 +326,11 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
             <span>{isUr ? 'نکلوائی (ادا / زیرِ التواء)' : 'Withdrawals (Paid / Pend.)'}</span>
           </div>
           <div className="text-lg sm:text-xl font-black font-mono text-[#f3df88]">
-            Rs. {summary.paidWithdrawalsPkr.toLocaleString()}
+            Rs. {safeMoney(summary?.paidWithdrawalsPkr)}
           </div>
           <div className="text-[11px] text-[#f4efe6]/60">
-            {summary.pendingWithdrawalsCount > 0
-              ? `${isUr ? 'زیرِ التواء:' : 'Pending:'} Rs. ${summary.pendingWithdrawalsPkr.toLocaleString()}`
+            {safeNumber(summary?.pendingWithdrawalsCount, 0) > 0
+              ? `${isUr ? 'زیرِ التواء:' : 'Pending:'} Rs. ${safeMoney(summary?.pendingWithdrawalsPkr)}`
               : isUr
               ? 'کوئی زیرِ التواء نکلوائی نہیں'
               : '0 pending requests'}
@@ -326,11 +343,11 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
             <span>{isUr ? 'سرمایہ نقصان / ایگزٹ' : 'Loss Adj. / Capital Exit'}</span>
           </div>
           <div className="text-lg sm:text-xl font-black font-mono text-rose-300">
-            Rs. {summary.capitalLossAdjustmentsPkr.toLocaleString()}
+            Rs. {safeMoney(summary?.capitalLossAdjustmentsPkr)}
           </div>
           <div className="text-[11px] text-[#f4efe6]/60">
-            {summary.pendingCapitalExitsCount > 0
-              ? `${isUr ? '2 ماہ ایگزٹ:' : '2-Mo Exit:'} Rs. ${summary.pendingCapitalExitsPkr.toLocaleString()}`
+            {safeNumber(summary?.pendingCapitalExitsCount, 0) > 0
+              ? `${isUr ? '2 ماہ ایگزٹ:' : '2-Mo Exit:'} Rs. ${safeMoney(summary?.pendingCapitalExitsPkr)}`
               : isUr
               ? 'کوئی سرمایہ ایگزٹ نوٹس نہیں'
               : 'No active exit notice'}
@@ -339,7 +356,9 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
       </div>
 
       {/* Date-Wise Daily Profit & Performance Graph (Strictly Shed-Filtered) */}
-      <YieldChart collections={collections} assignedShedIds={assignedShedIds} lang={lang} />
+      <ViewErrorBoundary viewName="Performance Chart" lang={lang} compact>
+        <YieldChart collections={safeCollections} assignedShedIds={assignedShedIds} lang={lang} />
+      </ViewErrorBoundary>
 
       {ledgerError && (
         <div className="rounded-2xl border border-rose-500/45 bg-rose-950/75 px-4 py-3 text-xs text-rose-200 flex items-center gap-2">
@@ -411,18 +430,18 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-base font-black text-[#f3df88]">
-                          {pkg.hens} {isUr ? 'مرغیاں' : 'Hens'}
+                          {safeNumber(pkg?.hens, 0)} {isUr ? 'مرغیاں' : 'Hens'}
                         </span>
                         <span className="text-xs text-[#f4efe6]/70 font-mono">
-                          (Rs. {(Number(pkg.purchasePrice) || pkg.hens * 1000).toLocaleString()})
+                          (Rs. {safeMoney(safeNumber(pkg?.purchasePrice, safeNumber(pkg?.hens, 0) * 1000))})
                         </span>
                         <span className="px-2 py-0.5 rounded-md border border-[#d4af37]/40 bg-[#d4af37]/15 text-[#f3df88] font-mono font-bold text-[10px]">
-                          {pkg.shedId || 'Shed-101'}
+                          {pkg?.shedId || 'Shed-101'}
                         </span>
                       </div>
                       <div className="text-[11px] text-[#f4efe6]/50 mt-0.5">
                         {isUr ? 'ایکٹیویشن تاریخ:' : 'Activated:'}{' '}
-                        {details.purchaseDate.toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                        {safeDateString(details?.purchaseDate, isUr ? 'ur-PK' : 'en-US')}
                       </div>
                     </div>
 
@@ -594,24 +613,26 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                 <span>{isUr ? 'یومیہ انڈوں کی وصولی کا ریکارڈ' : 'Daily Egg Collection Records'}</span>
               </h4>
 
-              {collections.length === 0 ? (
+              {safeCollections.length === 0 ? (
                 <p className="text-xs text-[#f4efe6]/50 text-center py-6 rounded-2xl border border-[#d4af37]/15 bg-[#051a10]/50">
                   {isUr ? 'ابھی تک کوئی کلیکشن ریکارڈ نہیں ملا۔' : 'No egg collection records found yet.'}
                 </p>
               ) : (
                 <div className="space-y-2">
-                  {collections.slice(0, 20).map((col) => {
+                  {safeCollections.slice(0, 20).map((col, idx) => {
+                    const walletDed = safeNumber(col?.walletDeductionPkr, 0);
+                    const capDed = safeNumber(col?.capitalLossDeductionPkr, 0);
+                    const shedLoss = safeNumber(col?.shedLossDeduction, 0);
+                    const cashEarned = safeNumber(col?.cashEarned, 0);
+                    const hensRed = safeNumber(col?.hensReduced, 0);
                     const isLossDay =
-                      col.farmOutcome === 'loss' ||
-                      (Number(col.walletDeductionPkr) || 0) > 0 ||
-                      (Number(col.capitalLossDeductionPkr) || 0) > 0;
-                    const totalLoss = Math.max(
-                      Number(col.shedLossDeduction) || 0,
-                      (Number(col.walletDeductionPkr) || 0) + (Number(col.capitalLossDeductionPkr) || 0)
-                    );
+                      col?.farmOutcome === 'loss' ||
+                      walletDed > 0 ||
+                      capDed > 0;
+                    const totalLoss = Math.max(shedLoss, walletDed + capDed);
                     return (
                       <div
-                        key={col.id}
+                        key={col?.id || `pcol-${idx}`}
                         className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border p-3.5 text-xs ${
                           isLossDay
                             ? 'border-rose-500/35 bg-rose-950/20'
@@ -622,20 +643,20 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                           <div className="flex items-center gap-2 flex-wrap mb-1">
                             <span className={`font-bold ${isLossDay ? 'text-rose-300' : 'text-[#f3df88]'}`}>
                               {isLossDay
-                                ? `${col.eggsCollected} ${isUr ? 'انڈے' : 'Eggs'} (-Rs. ${totalLoss.toLocaleString()})`
-                                : `+${col.eggsCollected} ${isUr ? 'انڈے' : 'Eggs'} (+Rs. ${(col.cashEarned || 0).toLocaleString()})`}
+                                ? `${safeNumber(col?.eggsCollected, 0)} ${isUr ? 'انڈے' : 'Eggs'} (-Rs. ${safeMoney(totalLoss)})`
+                                : `+${safeNumber(col?.eggsCollected, 0)} ${isUr ? 'انڈے' : 'Eggs'} (+Rs. ${safeMoney(cashEarned)})`}
                             </span>
-                            {col.autoCredited && !isLossDay && (
+                            {col?.autoCredited && !isLossDay && (
                               <span className="px-2 py-0.5 rounded-full bg-[#d4af37]/20 text-[#f3df88] border border-[#d4af37]/40 text-[10px] font-bold">
                                 {isUr ? 'خودکار کریڈٹ' : 'Auto-Credited'}
                               </span>
                             )}
-                            {col.shedId && (
+                            {col?.shedId && (
                               <span className="px-2 py-0.5 rounded-md bg-[#0a2618] text-[#f3df88] border border-[#d4af37]/30 font-mono text-[10px] font-bold">
                                 {col.shedId}
                               </span>
                             )}
-                            {col.mudarabahBasis === 'actual_farm_record' && (
+                            {col?.mudarabahBasis === 'actual_farm_record' && (
                               <span
                                 className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
                                   isLossDay
@@ -643,39 +664,39 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                                     : 'bg-emerald-950/70 text-emerald-300 border-emerald-500/35'
                                 }`}
                               >
-                                50/50 Mudarabah ({col.dailyFarmRecordDate || col.date})
+                                50/50 Mudarabah ({col?.dailyFarmRecordDate || col?.date || '—'})
                               </span>
                             )}
-                            {(Number(col.walletDeductionPkr) || 0) > 0 && (
+                            {walletDed > 0 && (
                               <span className="px-2 py-0.5 rounded-full bg-rose-950 text-rose-200 border border-rose-500/45 text-[10px] font-bold font-mono">
-                                {isUr ? 'والٹ:' : 'Wallet:'} -Rs. {(col.walletDeductionPkr || 0).toLocaleString()}
+                                {isUr ? 'والٹ:' : 'Wallet:'} -Rs. {safeMoney(walletDed)}
                               </span>
                             )}
-                            {(Number(col.capitalLossDeductionPkr) || 0) > 0 && (
+                            {capDed > 0 && (
                               <span className="px-2 py-0.5 rounded-full bg-amber-950 text-amber-200 border border-amber-500/45 text-[10px] font-bold font-mono">
-                                {isUr ? 'سرمایہ:' : 'Capital:'} -Rs. {(col.capitalLossDeductionPkr || 0).toLocaleString()}
+                                {isUr ? 'سرمایہ:' : 'Capital:'} -Rs. {safeMoney(capDed)}
                               </span>
                             )}
-                            {(Number(col.hensReduced) || 0) > 0 && (
+                            {hensRed > 0 && (
                               <span className="px-2 py-0.5 rounded-full bg-rose-950 text-rose-200 border border-rose-400/50 text-[10px] font-bold font-mono">
-                                -{col.hensReduced} {isUr ? 'مرغیاں' : 'Hens'}
+                                -{hensRed} {isUr ? 'مرغیاں' : 'Hens'}
                               </span>
                             )}
-                            {!isLossDay && col.shedLossDeduction && col.shedLossDeduction > 0 ? (
+                            {!isLossDay && shedLoss > 0 ? (
                               <span className="px-2 py-0.5 rounded-full bg-rose-950 text-rose-300 border border-rose-500/40 text-[10px] font-bold">
-                                -Rs. {col.shedLossDeduction.toLocaleString()} {isUr ? 'نقصان حصہ' : 'Loss Share'}
+                                -Rs. {safeMoney(shedLoss)} {isUr ? 'نقصان حصہ' : 'Loss Share'}
                               </span>
                             ) : null}
                           </div>
                           <div className="text-[11px] text-[#f4efe6]/50">
-                            {new Date(col.timestamp).toLocaleString(isUr ? 'ur-PK' : 'en-US')} • {col.hensCount}{' '}
+                            {safeDateTimeString(col?.timestamp, isUr ? 'ur-PK' : 'en-US')} • {safeNumber(col?.hensCount, 0)}{' '}
                             {isUr ? 'مرغیاں' : 'Hens'}
-                            {typeof col.walletBalanceAfterPkr === 'number' && isLossDay && (
+                            {typeof col?.walletBalanceAfterPkr === 'number' && isLossDay && (
                               <span className="ml-2 font-mono text-rose-300/80">
                                 • {isUr ? 'والٹ بعد از کٹوتی:' : 'Wallet After:'}{' '}
                                 {col.walletBalanceAfterPkr < 0
-                                  ? `-Rs. ${Math.abs(col.walletBalanceAfterPkr).toLocaleString()}`
-                                  : `Rs. ${col.walletBalanceAfterPkr.toLocaleString()}`}
+                                  ? `-Rs. ${safeMoney(Math.abs(col.walletBalanceAfterPkr))}`
+                                  : `Rs. ${safeMoney(col.walletBalanceAfterPkr)}`}
                               </span>
                             )}
                           </div>
@@ -738,20 +759,20 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                         </span>
                       </div>
                       <div className="text-[11px] text-[#f4efe6]/60">
-                        {w.easypaisaTitle} • {w.easypaisaNumber} •{' '}
-                        {new Date(w.requestedAt).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                        {w?.easypaisaTitle || '—'} • {w?.easypaisaNumber || '—'} •{' '}
+                        {safeDateString(w?.requestedAt, isUr ? 'ur-PK' : 'en-US')}
                       </div>
                     </div>
                     <span
                       className={`self-start sm:self-center rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
-                        w.status === 'paid'
+                        w?.status === 'paid'
                           ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/40'
-                          : w.status === 'rejected'
+                          : w?.status === 'rejected'
                           ? 'bg-rose-950 text-rose-300 border border-rose-500/40'
                           : 'bg-amber-950 text-amber-300 border border-amber-500/40'
                       }`}
                     >
-                      {w.status}
+                      {w?.status || 'pending'}
                     </span>
                   </div>
                 ))}
@@ -770,35 +791,35 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
                 </p>
               ) : (
                 <div className="space-y-2">
-                  {capitalExits.map((ex) => (
+                  {capitalExits.map((ex, idx) => (
                     <div
-                      key={ex.id}
+                      key={ex?.id || `ex-${idx}`}
                       className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border border-sky-500/25 bg-[#051a10]/75 p-3.5 text-xs"
                     >
                       <div>
                         <div className="font-bold text-[#f4efe6] font-mono">
-                          Rs. {(Number(ex.requestedCapitalPkr) || 0).toLocaleString()}{' '}
+                          Rs. {safeMoney(ex?.requestedCapitalPkr)}{' '}
                           <span className="text-sky-300 text-[11px] font-sans">
-                            ({isUr ? 'تکمیل:' : 'Notice Ends:'} {(ex.noticeEndsAt || '').slice(0, 10)})
+                            ({isUr ? 'تکمیل:' : 'Notice Ends:'} {String(ex?.noticeEndsAt || '').slice(0, 10) || '—'})
                           </span>
                         </div>
                         <div className="text-[11px] text-[#f4efe6]/60">
-                          {ex.payoutGateway} • {ex.payoutAccountNumber}
-                          {ex.finalSettlementPkr !== undefined && (
-                            <> • {isUr ? 'حتمی ادائیگی:' : 'Settled:'} Rs. {ex.finalSettlementPkr.toLocaleString()}</>
+                          {ex?.payoutGateway || '—'} • {ex?.payoutAccountNumber || '—'}
+                          {ex?.finalSettlementPkr !== undefined && (
+                            <> • {isUr ? 'حتمی ادائیگی:' : 'Settled:'} Rs. {safeMoney(ex?.finalSettlementPkr)}</>
                           )}
                         </div>
                       </div>
                       <span
                         className={`self-start sm:self-center rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
-                          ex.status === 'settled'
+                          ex?.status === 'settled'
                             ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/40'
-                            : ex.status === 'cancelled'
+                            : ex?.status === 'cancelled'
                             ? 'bg-rose-950 text-rose-300 border border-rose-500/40'
                             : 'bg-sky-950 text-sky-300 border border-sky-500/40'
                         }`}
                       >
-                        {ex.status}
+                        {ex?.status || 'notice_active'}
                       </span>
                     </div>
                   ))}
@@ -811,43 +832,41 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
         {/* TAB 3: Unified Chronological Transactions Ledger */}
         {ledgerTab === 'transactions' && (
           <div className="space-y-2.5">
-            {summary.unifiedTransactions.length === 0 ? (
+            {safeArray(summary?.unifiedTransactions).length === 0 ? (
               <p className="text-xs text-[#f4efe6]/50 text-center py-6 rounded-2xl border border-[#d4af37]/15 bg-[#051a10]/50">
                 {isUr ? 'ابھی تک کوئی ٹرانزیکشن ریکارڈ موجود نہیں۔' : 'No transaction history recorded yet.'}
               </p>
             ) : (
-              summary.unifiedTransactions.slice(0, 40).map((tx) => (
+              safeArray(summary?.unifiedTransactions).slice(0, 40).map((tx: any, idx: number) => (
                 <div
-                  key={tx.id}
+                  key={tx?.id || `tx-${idx}`}
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border border-[#d4af37]/20 bg-[#051a10]/75 p-3.5 text-xs"
                 >
                   <div>
                     <div className="font-bold text-[#f4efe6]">
-                      {isUr ? tx.titleUr : tx.titleEn}
+                      {isUr ? tx?.titleUr : tx?.titleEn}
                     </div>
                     <div className="text-[11px] text-[#f4efe6]/60">
-                      {isUr ? tx.subtitleUr : tx.subtitleEn} •{' '}
-                      {tx.timestamp
-                        ? new Date(tx.timestamp).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')
-                        : '—'}
+                      {isUr ? tx?.subtitleUr : tx?.subtitleEn} •{' '}
+                      {safeDateString(tx?.timestamp, isUr ? 'ur-PK' : 'en-US')}
                     </div>
                   </div>
 
                   <div className="flex items-center gap-2.5 sm:justify-end">
                     <span
                       className={`font-mono font-black ${
-                        tx.amountPkr > 0
+                        safeNumber(tx?.amountPkr, 0) > 0
                           ? 'text-emerald-300'
-                          : tx.amountPkr < 0
+                          : safeNumber(tx?.amountPkr, 0) < 0
                           ? 'text-amber-300'
                           : 'text-[#f4efe6]/70'
                       }`}
                     >
-                      {tx.amountPkr > 0 ? '+' : tx.amountPkr < 0 ? '-' : ''}Rs.{' '}
-                      {Math.abs(tx.amountPkr).toLocaleString()}
+                      {safeNumber(tx?.amountPkr, 0) > 0 ? '+' : safeNumber(tx?.amountPkr, 0) < 0 ? '-' : ''}Rs.{' '}
+                      {safeMoney(Math.abs(safeNumber(tx?.amountPkr, 0)))}
                     </span>
                     <span className="rounded-md border border-[#d4af37]/25 bg-[#0a2618] px-2 py-0.5 text-[10px] font-bold uppercase text-[#f3df88]">
-                      {tx.status}
+                      {tx?.status || '—'}
                     </span>
                   </div>
                 </div>
@@ -858,15 +877,24 @@ export const ProfitView: React.FC<ProfitViewProps> = ({
       </div>
 
       {/* Mudarabah Agreement Modal */}
-      <MudarabahAgreementModal
-        isOpen={showAgreementModal}
-        onClose={() => setShowAgreementModal(false)}
-        user={user}
-        lang={lang}
-        onAccepted={(updatedUser) => {
-          if (onUserUpdated) onUserUpdated(updatedUser);
-        }}
-      />
+      {showAgreementModal && (
+        <ViewErrorBoundary
+          viewName="Mudarabah Agreement"
+          lang={lang}
+          compact
+          onBack={() => setShowAgreementModal(false)}
+        >
+          <MudarabahAgreementModal
+            isOpen={showAgreementModal}
+            onClose={() => setShowAgreementModal(false)}
+            user={user}
+            lang={lang}
+            onAccepted={(updatedUser) => {
+              if (onUserUpdated) onUserUpdated(updatedUser);
+            }}
+          />
+        </ViewErrorBoundary>
+      )}
     </div>
   );
 };

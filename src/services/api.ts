@@ -89,6 +89,8 @@ import {
   cloudGetUserWithdrawals,
   cloudGetAdminWithdrawals,
   cloudGetAdminUsers,
+  cloudGetAdminUsersWithDiagnostics,
+  type AdminUsersDiscoveryResult,
   cloudGetUserTickets,
   cloudGetStaffTickets,
   cloudGetAdminTickets,
@@ -160,6 +162,7 @@ import {
 import { validateMediaUploadFile } from '../utils/farmRules';
 import {
   CACHE_TTL_MS,
+  getCachedValue,
   getOrFetchCached,
   setCachedValue,
   invalidateCacheKey,
@@ -409,19 +412,38 @@ export async function cloudUpdateBanner(banner: FarmBanner): Promise<void> {
 
 // ---------------- USERS DIRECTORY & REFERRALS ----------------
 
+export type { AdminUsersDiscoveryResult };
+
+export async function apiGetAdminUsersWithDiagnostics(
+  limitCount: number = 500,
+  options?: { includeSynthetic?: boolean; forceRefresh?: boolean }
+): Promise<AdminUsersDiscoveryResult> {
+  const result = await cloudGetAdminUsersWithDiagnostics(limitCount, {
+    includeSynthetic: options?.includeSynthetic,
+  });
+  if (result.users.length > 0 && !options?.includeSynthetic) {
+    setCachedValue(CACHE_KEYS.adminUsers, result.users, CACHE_TTL_MS.adminUsers, { persist: false });
+  }
+  return result;
+}
+
 export async function apiGetAdminUsers(
-  limitCount: number = 150,
+  limitCount: number = 500,
   forceRefresh: boolean = false
 ): Promise<UserAccount[]> {
+  const cached = getCachedValue<UserAccount[]>(CACHE_KEYS.adminUsers, { allowStale: false });
+  if (Array.isArray(cached) && cached.length === 0) {
+    invalidateCacheKey(CACHE_KEYS.adminUsers);
+  }
   return await getOrFetchCached(
     CACHE_KEYS.adminUsers,
     () => cloudGetAdminUsers(limitCount),
-    { ttlMs: CACHE_TTL_MS.adminUsers, forceRefresh, persist: true }
+    { ttlMs: CACHE_TTL_MS.adminUsers, forceRefresh, persist: false, allowStaleFallback: false }
   );
 }
 
 export async function apiGetUsers(_adminUser?: UserAccount, forceRefresh: boolean = false): Promise<UserAccount[]> {
-  return await apiGetAdminUsers(150, forceRefresh);
+  return await apiGetAdminUsers(500, forceRefresh);
 }
 
 export async function apiGetMyReferrals(

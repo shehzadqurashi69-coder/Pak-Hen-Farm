@@ -132,14 +132,15 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
   );
 
   const filteredHistoryRecords = useMemo(() => {
+    const safeRecords = Array.isArray(records) ? records : [];
     const base =
       historyShedFilter === 'ALL'
-        ? records
-        : records.filter((r) => (r.shedId || '') === historyShedFilter);
+        ? safeRecords
+        : safeRecords.filter((r) => (r?.shedId || '') === historyShedFilter);
     return [...base].sort((a, b) => {
-      const dateDiff = String(b.recordDate || '').localeCompare(String(a.recordDate || ''));
+      const dateDiff = String(b?.recordDate || '').localeCompare(String(a?.recordDate || ''));
       if (dateDiff !== 0) return dateDiff;
-      return new Date(b.recordedAt || 0).getTime() - new Date(a.recordedAt || 0).getTime();
+      return new Date(b?.recordedAt || 0).getTime() - new Date(a?.recordedAt || 0).getTime();
     });
   }, [records, historyShedFilter]);
 
@@ -264,11 +265,12 @@ export const AdminDailyFarmRecordPanel: React.FC<AdminDailyFarmRecordPanelProps>
   };
 
   const latestRecord = useMemo(() => {
-    if (records.length === 0) return null;
-    const sorted = [...records].sort((a, b) => {
-      const dateDiff = String(b.recordDate || '').localeCompare(String(a.recordDate || ''));
+    const safeRecords = Array.isArray(records) ? records : [];
+    if (safeRecords.length === 0) return null;
+    const sorted = [...safeRecords].sort((a, b) => {
+      const dateDiff = String(b?.recordDate || '').localeCompare(String(a?.recordDate || ''));
       if (dateDiff !== 0) return dateDiff;
-      return new Date(b.recordedAt || 0).getTime() - new Date(a.recordedAt || 0).getTime();
+      return new Date(b?.recordedAt || 0).getTime() - new Date(a?.recordedAt || 0).getTime();
     });
     return sorted[0] || null;
   }, [records]);

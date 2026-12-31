@@ -61,6 +61,8 @@ import { ProfitView } from './components/ProfitView';
 import { AdminPortal } from './components/AdminPortal';
 import { StaffPortal } from './components/StaffPortal';
 import { AgencyView } from './components/AgencyView';
+import { ViewErrorBoundary } from './components/ViewErrorBoundary';
+import { safeArray } from './utils/safeFormat';
 import { AlertTriangle, X } from 'lucide-react';
 
 export default function App() {
@@ -103,6 +105,7 @@ export default function App() {
   const [walletSyncError, setWalletSyncError] = useState<string | null>(null);
   const [blockedLogoutNotice, setBlockedLogoutNotice] = useState<string | null>(null);
   const freshLoginUserIdRef = useRef<string | null>(null);
+  const lastSyncedUserIdRef = useRef<string | null>(null);
   const [isSoundMuted, setIsSoundMuted] = useState<boolean>(() => readFarmSoundMuted());
 
   // Natural 5-second real hen farm clucking sound once per session on app open (or first user interaction if autoplay is blocked)
@@ -201,20 +204,24 @@ export default function App() {
     // 2. Live authoritative user/staff balance fetch (runs independently — never displays stale localStorage balance)
     const isJustSignedIn = freshLoginUserIdRef.current === currentUser.id;
     freshLoginUserIdRef.current = null;
-    if (!isJustSignedIn) {
+    const isAlreadySyncedForUser = lastSyncedUserIdRef.current === currentUser.id;
+    if (!isJustSignedIn && !isAlreadySyncedForUser) {
       setWalletSyncStatus('syncing');
       setWalletSyncError(null);
     }
 
+    let didResolveProfileSync = false;
     apiGetUserById(currentUser.id, true)
       .then((freshUser) => {
         if (cancelled) return;
+        didResolveProfileSync = true;
         if (freshUser) {
+          lastSyncedUserIdRef.current = freshUser.id;
           setCurrentUserState(freshUser);
           setCurrentUser(freshUser);
           setWalletSyncStatus('synced');
           setWalletSyncError(null);
-        } else if (!isJustSignedIn) {
+        } else if (!isJustSignedIn && !isAlreadySyncedForUser) {
           setWalletSyncStatus('error');
           setWalletSyncError(
             lang === 'ur'
@@ -225,12 +232,18 @@ export default function App() {
       })
       .catch((err) => {
         if (cancelled) return;
+        didResolveProfileSync = true;
         const friendly = getFriendlyErrorMessage(err, lang);
         setWalletSyncError(friendly);
-        if (!isJustSignedIn) {
+        if (!isJustSignedIn && !isAlreadySyncedForUser) {
           setWalletSyncStatus('error');
         }
         reportDbError(err);
+      })
+      .finally(() => {
+        if (!cancelled && !didResolveProfileSync && !isJustSignedIn && !isAlreadySyncedForUser) {
+          setWalletSyncStatus('error');
+        }
       });
 
     // Staff portal skips investor-only stats, collections, and user alerts reads.
@@ -279,14 +292,14 @@ export default function App() {
         firstErr = firstErr || statsRes.reason;
       }
 
-      if (colsRes.status === 'fulfilled' && colsRes.value) {
-        setCollections(colsRes.value);
+      if (colsRes.status === 'fulfilled') {
+        setCollections(safeArray<EggCollectionRecord>(colsRes.value));
       } else if (colsRes.status === 'rejected') {
         firstErr = firstErr || colsRes.reason;
       }
 
-      if (alertsRes.status === 'fulfilled' && alertsRes.value) {
-        setUserAlerts(alertsRes.value);
+      if (alertsRes.status === 'fulfilled') {
+        setUserAlerts(safeArray<UserAlert>(alertsRes.value));
       } else if (alertsRes.status === 'rejected') {
         firstErr = firstErr || alertsRes.reason;
       }
@@ -377,14 +390,14 @@ export default function App() {
         firstErr = firstErr || statsRes.reason;
       }
 
-      if (colsRes.status === 'fulfilled' && colsRes.value) {
-        setCollections(colsRes.value);
+      if (colsRes.status === 'fulfilled') {
+        setCollections(safeArray<EggCollectionRecord>(colsRes.value));
       } else if (colsRes.status === 'rejected') {
         firstErr = firstErr || colsRes.reason;
       }
 
-      if (alertsRes.status === 'fulfilled' && alertsRes.value) {
-        setUserAlerts(alertsRes.value);
+      if (alertsRes.status === 'fulfilled') {
+        setUserAlerts(safeArray<UserAlert>(alertsRes.value));
       } else if (alertsRes.status === 'rejected') {
         firstErr = firstErr || alertsRes.reason;
       }
@@ -438,6 +451,7 @@ export default function App() {
     setWalletSyncError(null);
     setBlockedLogoutNotice(null);
     freshLoginUserIdRef.current = user.id;
+    lastSyncedUserIdRef.current = user.id;
     setWalletSyncStatus('synced');
     setCurrentUserState(user);
     setCurrentUser(user);
@@ -459,6 +473,7 @@ export default function App() {
   const handleLogout = () => {
     clearAllAppCache();
     freshLoginUserIdRef.current = null;
+    lastSyncedUserIdRef.current = null;
     setDbNotice(null);
     setWalletSyncError(null);
     setWalletSyncStatus('synced');
@@ -539,23 +554,68 @@ export default function App() {
       {/* Main Content Area with padding-bottom for sticky bottom bar */}
       <main className="flex-1 w-full max-w-5xl mx-auto px-3 sm:px-6 pt-5 pb-28 sm:pb-32">
         {currentUser.role === 'admin' ? (
-          <AdminPortal adminUser={currentUser} farmProfile={farmProfile} lang={lang} />
-        ) : currentUser.role === 'staff' ? (
-          <StaffPortal
-            staffUser={currentUser}
+          <ViewErrorBoundary
+            viewName="Admin Portal"
             lang={lang}
-            walletSyncStatus={walletSyncStatus}
-            isRefreshingBalance={isRefreshingBalance}
-            walletSyncError={walletSyncError}
-            onRefreshBalance={handleRefreshBalance}
-            onUserUpdated={(updatedUser) => {
-              setCurrentUserState(updatedUser);
-              setCurrentUser(updatedUser);
-              setWalletSyncStatus('synced');
-            }}
-          />
+            resetKey={currentUser.id}
+            onRetry={handleRefreshBalance}
+          >
+            <AdminPortal adminUser={currentUser} farmProfile={farmProfile} lang={lang} />
+          </ViewErrorBoundary>
+        ) : currentUser.role === 'staff' ? (
+          <ViewErrorBoundary
+            viewName="Staff Portal"
+            lang={lang}
+            resetKey={currentUser.id}
+            onRetry={handleRefreshBalance}
+          >
+            <StaffPortal
+              staffUser={currentUser}
+              lang={lang}
+              walletSyncStatus={walletSyncStatus}
+              isRefreshingBalance={isRefreshingBalance}
+              walletSyncError={walletSyncError}
+              onRefreshBalance={handleRefreshBalance}
+              onUserUpdated={(updatedUser) => {
+                setCurrentUserState(updatedUser);
+                setCurrentUser(updatedUser);
+                setWalletSyncStatus('synced');
+              }}
+            />
+          </ViewErrorBoundary>
         ) : (
-          <>
+          <ViewErrorBoundary
+            viewName={
+              activeScreen === 'wallet'
+                ? 'Wallet'
+                : activeScreen === 'profile'
+                ? 'My Profile'
+                : activeScreen === 'profit'
+                ? 'Est. Daily Income'
+                : activeScreen === 'packages'
+                ? 'Packages'
+                : activeScreen === 'withdraw'
+                ? 'Withdraw'
+                : activeScreen === 'invite'
+                ? 'Invite & Earn'
+                : activeScreen === 'agency'
+                ? 'Agency'
+                : activeScreen === 'help'
+                ? 'Help / SOS'
+                : activeScreen === 'terms'
+                ? 'Terms'
+                : activeScreen === 'notifications'
+                ? 'Notifications'
+                : 'Dashboard'
+            }
+            lang={lang}
+            resetKey={activeScreen}
+            onBack={activeScreen !== 'dashboard' ? () => setActiveScreen('dashboard') : undefined}
+            backLabel={lang === 'ur' ? 'ہوم پر واپس جائیں' : 'Back to Home'}
+            onRetry={() => {
+              void handleRefreshBalance();
+            }}
+          >
             {activeScreen === 'dashboard' && (
               <UserDashboard
                 user={currentUser}
@@ -724,7 +784,7 @@ export default function App() {
                 }}
               />
             )}
-          </>
+          </ViewErrorBoundary>
         )}
       </main>
 

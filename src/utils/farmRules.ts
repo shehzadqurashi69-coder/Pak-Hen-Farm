@@ -4,6 +4,7 @@
  */
 
 import { HenPackage, PurchasedPackage, UserAccount, FarmShed, UserAlert, ShedPerformancePoint, FarmBanner, FarmGalleryItem, FarmProfileSettings, PaymentAccount, ShedCollectionBreakdown, GlobalFarmStats, WithdrawalRequest } from '../types/farm';
+import { normalizePackagesList } from './safeFormat';
 
 export const EGG_PRICE_PKR = 30; // 1 Egg = Rs. 30
 export const MIN_WITHDRAWAL_EGGS = 10; // 10 Eggs = Rs. 300
@@ -413,8 +414,9 @@ export function evaluateReferralMilestones(
   const items: MilestoneProgressItem[] = MILESTONE_TARGETS.map((target) => {
     const qualifiedBuyerIds = new Set<string>();
     for (const refUser of safeReferrals) {
-      const pkgs = Array.isArray(refUser.packages) ? refUser.packages : [];
-      if (pkgs.some((pkg) => doesPackageMatchMilestone(pkg, target))) {
+      if (!refUser || !refUser.id) continue;
+      const pkgs = Array.isArray(refUser.packages) ? refUser.packages.filter(Boolean) : [];
+      if (pkgs.some((pkg) => pkg && doesPackageMatchMilestone(pkg, target))) {
         qualifiedBuyerIds.add(refUser.id);
       }
     }
@@ -592,9 +594,12 @@ export function getEarliestActivePackageStartIso(
  * (NO 90-day expiry or countdown).
  */
 export function getPackageExpiryDetails(pkg: PurchasedPackage, now: Date = new Date()): PackageExpiryDetails {
-  const purchaseDate = new Date(pkg.activatedAt || pkg.approvedAt || pkg.purchasedAt || now.toISOString());
-  const isExpired = pkg.active === false || (Number(pkg.hens) || 0) <= 0;
-  const elapsedMs = Math.max(0, now.getTime() - purchaseDate.getTime());
+  const safeNow = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const rawDate = pkg?.activatedAt || pkg?.approvedAt || pkg?.purchasedAt;
+  const parsedDate = rawDate ? new Date(rawDate) : safeNow;
+  const purchaseDate = Number.isNaN(parsedDate.getTime()) ? safeNow : parsedDate;
+  const isExpired = !pkg || pkg.active === false || (Number(pkg.hens) || 0) <= 0;
+  const elapsedMs = Math.max(0, safeNow.getTime() - purchaseDate.getTime());
   const daysElapsed = Math.floor(elapsedMs / (24 * 60 * 60 * 1000));
 
   return {
@@ -617,7 +622,7 @@ export function syncUserPackagesExpiry(
   user: UserAccount,
   now: Date = new Date()
 ): { updatedUser: UserAccount; hasExpiredChanges: boolean; expiredPackages: PurchasedPackage[]; activePackages: PurchasedPackage[] } {
-  if (!user.packages || user.packages.length === 0) {
+  if (!user || !Array.isArray(user.packages) || user.packages.length === 0) {
     return {
       updatedUser: user,
       hasExpiredChanges: false,
@@ -630,7 +635,7 @@ export function syncUserPackagesExpiry(
   const expiredPackages: PurchasedPackage[] = [];
   const activePackages: PurchasedPackage[] = [];
 
-  const updatedPackages = user.packages.map((pkg) => {
+  const updatedPackages = user.packages.filter(Boolean).map((pkg) => {
     const active = isPackageActive(pkg, now);
     const updatedPkg = { ...pkg, active };
     if (active) {
@@ -665,8 +670,8 @@ export function syncUserPackagesExpiry(
  * CRITICAL RULE: When a user buys a new package, it MUST ADD UP (total_hens = existing_hens + new_hens), NEVER overwrite.
  */
 export function calculateActiveHens(packages: PurchasedPackage[], now: Date = new Date()): number {
-  if (!packages || !Array.isArray(packages)) return 0;
-  return packages
+  const pkgs = normalizePackagesList<PurchasedPackage>(packages);
+  return pkgs
     .filter((pkg) => isPackageActive(pkg, now))
     .reduce((total, pkg) => {
       const count = Number(pkg?.hens);
@@ -1428,24 +1433,27 @@ export function calculateShedDynamicSum(
   users: Array<{ activeHens?: number; packages?: Array<{ shedId?: string; active?: boolean; hens?: number; expiresAt?: string; purchasedAt?: string; approvedAt?: string }> }>,
   now: Date = new Date()
 ): number {
-  return users.reduce((total, user) => {
-    const pkgs = user.packages || [];
+  const safeUsers = Array.isArray(users) ? users : [];
+  return safeUsers.reduce((total, user) => {
+    if (!user || typeof user !== 'object') return total;
+    const pkgs = normalizePackagesList<{ shedId?: string; active?: boolean; hens?: number; expiresAt?: string; purchasedAt?: string; approvedAt?: string }>(user.packages);
     let pkgHensInShed = 0;
     let totalPkgActiveHens = 0;
 
     for (const p of pkgs) {
-      if (isShedPackageCountable(p, now)) {
-        totalPkgActiveHens += p.hens || 0;
+      if (p && isShedPackageCountable(p, now)) {
+        const hens = Math.max(0, Number(p.hens) || 0);
+        totalPkgActiveHens += hens;
         const targetShed = p.shedId || 'Shed-101';
         if (targetShed === shedId) {
-          pkgHensInShed += p.hens || 0;
+          pkgHensInShed += hens;
         }
       }
     }
 
     // If user's activeHens is greater than active packages sum (or packages array is unpopulated),
     // assign the unallocated active hens to default primary shed (Shed-101)
-    const unallocatedHens = shedId === 'Shed-101' ? Math.max(0, (user.activeHens || 0) - totalPkgActiveHens) : 0;
+    const unallocatedHens = shedId === 'Shed-101' ? Math.max(0, (Number(user.activeHens) || 0) - totalPkgActiveHens) : 0;
 
     return total + pkgHensInShed + unallocatedHens;
   }, 0);
@@ -1521,12 +1529,13 @@ export function getUserActiveHensByShed(
   now: Date = new Date()
 ): Record<string, number> {
   const byShed: Record<string, number> = {};
-  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  if (!user || typeof user !== 'object') return byShed;
+  const pkgs = normalizePackagesList<PurchasedPackage>(user.packages);
 
   if (pkgs.length > 0) {
     let totalPkgActiveHens = 0;
     for (const p of pkgs) {
-      if (isShedPackageCountable(p, now)) {
+      if (p && isShedPackageCountable(p, now)) {
         const sId = p.shedId || 'Shed-101';
         const hens = Math.max(0, Number(p.hens) || 0);
         byShed[sId] = (byShed[sId] || 0) + hens;
@@ -1660,13 +1669,13 @@ export function calculateMultiShedCollectionYield(
  * Aggregates all 5 sheds (Shed-101 to Shed-105) into global farm production stats.
  */
 export function aggregateGlobalStatsFromSheds(sheds: FarmShed[]): GlobalFarmStats {
-  const allSheds = mergeAllSheds(sheds);
-  const totalActiveHens = allSheds.reduce((sum, s) => sum + Math.max(0, Number(s.totalHens) || 0), 0);
-  const totalCapacity = allSheds.reduce((sum, s) => sum + (Number(s.capacity) || SHED_CAPACITY), 0);
-  const totalCollected = allSheds.reduce((sum, s) => sum + (Number(s.dailyEggCollection) || Number(s.totalHens) || 0), 0);
-  const cracked = allSheds.reduce((sum, s) => sum + getShedCrackedEggsCount(s), 0);
+  const allSheds = mergeAllSheds(Array.isArray(sheds) ? sheds.filter(Boolean) : []);
+  const totalActiveHens = allSheds.reduce((sum, s) => sum + Math.max(0, Number(s?.totalHens) || 0), 0);
+  const totalCapacity = allSheds.reduce((sum, s) => sum + (Number(s?.capacity) || SHED_CAPACITY), 0);
+  const totalCollected = allSheds.reduce((sum, s) => sum + (Number(s?.dailyEggCollection) || Number(s?.totalHens) || 0), 0);
+  const cracked = allSheds.reduce((sum, s) => sum + (s ? getShedCrackedEggsCount(s) : 0), 0);
   const netFresh = Math.max(0, totalCollected - cracked);
-  const totalMortality = allSheds.reduce((sum, s) => sum + Math.max(0, Number(s.mortalityCount) || 0), 0);
+  const totalMortality = allSheds.reduce((sum, s) => sum + Math.max(0, Number(s?.mortalityCount) || 0), 0);
 
   return {
     totalCollected,

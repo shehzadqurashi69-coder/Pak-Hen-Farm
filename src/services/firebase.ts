@@ -158,6 +158,12 @@ import {
   getUserAssignedShedIds,
 } from '../utils/mudarabahRules';
 import {
+  DiscoveredUserBatch,
+  mergeDiscoveredAdminUsers,
+  normalizeAdminUsers,
+  normalizePackagesList,
+} from '../utils/safeFormat';
+import {
   buildAdminAlertFromCapitalExitSubmission,
   buildAdminAlertFromCapitalExitCancellation,
   buildAdminAlertFromWithdrawalSubmission,
@@ -596,17 +602,14 @@ export function subscribeToUsers(callback: (users: UserAccount[]) => void): Unsu
     (snapshot) => {
       const rawUsers: UserAccount[] = [];
       snapshot.forEach((d) => {
-        rawUsers.push(d.data() as UserAccount);
+        const data = d.data() as UserAccount;
+        rawUsers.push({
+          ...data,
+          id: data?.id || d.id,
+          packages: normalizePackagesList<PurchasedPackage>(data?.packages),
+        });
       });
-      // Requirement 3: Filter out dummy/fake studio users, keeping only real registered ones with valid emails/phones
-      const realUsers = rawUsers.filter(
-        (u) =>
-          u.email &&
-          !u.email.toLowerCase().includes('ai-studio-dummy') &&
-          !u.email.toLowerCase().includes('dummy') &&
-          !u.email.toLowerCase().includes('testmember99@')
-      );
-      realUsers.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const realUsers = normalizeAdminUsers<UserAccount>(rawUsers);
       try {
         localStorage.setItem('pakHenUsers', JSON.stringify(realUsers));
       } catch (e) {}
@@ -2540,7 +2543,14 @@ export async function cloudApplyShedMortality(
   // 1. Fetch all users to calculate dynamic sum of 90-day-active hens in THIS shed strictly
   const usersSnap = await getDocs(collection(db, 'users'));
   const allUsers: UserAccount[] = [];
-  usersSnap.forEach((d) => allUsers.push(d.data() as UserAccount));
+  usersSnap.forEach((d) => {
+    const data = d.data() as UserAccount;
+    allUsers.push({
+      ...data,
+      id: data?.id || d.id,
+      packages: normalizePackagesList<PurchasedPackage>(data?.packages),
+    });
+  });
 
   const shedLiveHens = calculateShedDynamicSum(shedId, allUsers, now);
   const currentTotal = Math.max(shedLiveHens, shedData.totalHens || 0);
@@ -2569,7 +2579,12 @@ export async function cloudApplyShedMortality(
   };
 
   for (const userDoc of usersSnap.docs) {
-    const userData = userDoc.data() as UserAccount;
+    const rawUserData = userDoc.data() as UserAccount;
+    const userData: UserAccount = {
+      ...rawUserData,
+      id: rawUserData?.id || userDoc.id,
+      packages: normalizePackagesList<PurchasedPackage>(rawUserData?.packages),
+    };
     const hensByShed = getUserActiveHensByShed(userData, now);
     const userHensInShed = hensByShed[shedId] || 0;
 
@@ -2709,9 +2724,9 @@ export async function cloudDeclareShedSickness(shedId: string, isSick: boolean):
     const usersSnap = await getDocs(collection(db, 'users'));
     for (const uDoc of usersSnap.docs) {
       const u = uDoc.data() as UserAccount;
-      const userHensInShed = (u.packages || []).reduce((acc, p) => {
-        const pShed = p.shedId || 'Shed-101';
-        return pShed === shedId && p.active && p.hens > 0 ? acc + p.hens : acc;
+      const userHensInShed = normalizePackagesList<PurchasedPackage>(u?.packages).reduce((acc, p) => {
+        const pShed = p?.shedId || 'Shed-101';
+        return pShed === shedId && p?.active && Number(p?.hens) > 0 ? acc + Number(p.hens) : acc;
       }, 0);
 
       if (userHensInShed > 0) {
@@ -3927,25 +3942,122 @@ export async function cloudGetAdminWithdrawals(limitCount = 100): Promise<Withdr
   return list;
 }
 
-export async function cloudGetAdminUsers(limitCount = 150): Promise<UserAccount[]> {
-  const usersRef = collection(db, 'users');
-  let snap;
-  try {
-    snap = await getDocs(query(usersRef, orderBy('createdAt', 'desc'), limit(limitCount)));
-  } catch {
-    snap = await getDocs(query(usersRef, limit(limitCount)));
+export interface AdminUsersDiscoveryResult {
+  users: UserAccount[];
+  primaryCollection: string;
+  sourcesChecked: Array<{
+    collection: string;
+    count: number;
+    error?: string;
+  }>;
+  syntheticExcludedCount: number;
+  includeSynthetic: boolean;
+  permissionDenied: boolean;
+  lastError?: string;
+}
+
+export async function cloudGetAdminUsersWithDiagnostics(
+  limitCount = 500,
+  options?: { includeSynthetic?: boolean }
+): Promise<AdminUsersDiscoveryResult> {
+  const maxDocs = Math.max(limitCount, 500);
+  const includeSynthetic = Boolean(options?.includeSynthetic);
+  const batches: DiscoveredUserBatch[] = [];
+  let permissionDenied = false;
+  let lastError: string | undefined;
+
+  const readCollectionSafe = async (collectionName: string, qLimit: number) => {
+    try {
+      const snap = await getDocs(query(collection(db, collectionName), limit(qLimit)));
+      const docs: Record<string, unknown>[] = [];
+      snap.forEach((d) => {
+        const data = (d.data() || {}) as Record<string, unknown>;
+        docs.push({
+          ...data,
+          id: (typeof data.id === 'string' && data.id.trim()) ? data.id : d.id,
+          packages: normalizePackagesList<PurchasedPackage>(data.packages),
+        });
+      });
+      batches.push({ collectionName, docs });
+      return docs.length;
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      const msg = String(err?.message || err || 'Unknown Firestore error');
+      const formatted = code ? `[${code}] ${msg}` : msg;
+      if (collectionName === 'users') {
+        lastError = formatted;
+        if (code.includes('permission-denied') || msg.toLowerCase().includes('permission')) {
+          permissionDenied = true;
+        }
+      }
+      console.error(`[AdminUsers] Error reading collection "${collectionName}":`, err);
+      batches.push({ collectionName, docs: [], error: formatted });
+      return 0;
+    }
+  };
+
+  // 1. Primary collection: `users` (no where / no orderBy so docs missing createdAt/role/status are kept)
+  const primaryCount = await readCollectionSafe('users', maxDocs);
+
+  // 2. If `users` returned 0 docs or failed, safely probe fallback collections & staff-role query
+  if (primaryCount === 0) {
+    try {
+      const staffSnap = await getDocs(
+        query(collection(db, 'users'), where('role', '==', 'staff'), limit(150))
+      );
+      const staffDocs: Record<string, unknown>[] = [];
+      staffSnap.forEach((d) => {
+        const data = (d.data() || {}) as Record<string, unknown>;
+        staffDocs.push({
+          ...data,
+          id: (typeof data.id === 'string' && data.id.trim()) ? data.id : d.id,
+          packages: normalizePackagesList<PurchasedPackage>(data.packages),
+        });
+      });
+      batches.push({ collectionName: 'users(role==staff)', docs: staffDocs });
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      const msg = String(err?.message || err || 'Unknown Firestore error');
+      batches.push({
+        collectionName: 'users(role==staff)',
+        docs: [],
+        error: code ? `[${code}] ${msg}` : msg,
+      });
+    }
+
+    await readCollectionSafe('profiles', maxDocs);
+    await readCollectionSafe('accounts', maxDocs);
   }
-  const rawUsers: UserAccount[] = [];
-  snap.forEach((d) => rawUsers.push(d.data() as UserAccount));
-  const realUsers = rawUsers.filter(
-    (u) =>
-      u.email &&
-      !u.email.toLowerCase().includes('ai-studio-dummy') &&
-      !u.email.toLowerCase().includes('dummy') &&
-      !u.email.toLowerCase().includes('testmember99@')
+
+  const merged = mergeDiscoveredAdminUsers<UserAccount & { uid?: string }>(batches, {
+    includeSynthetic,
+  });
+
+  console.info(
+    `[AdminUsers] Discovery complete: ${merged.users.length} unique user(s) | sources=${merged.sourcesChecked
+      .map((s) => `${s.collection}:${s.count}${s.error ? '(err)' : ''}`)
+      .join(', ')} | hiddenSynthetic=${merged.syntheticExcludedCount}`
   );
-  realUsers.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  return realUsers;
+
+  return {
+    users: merged.users,
+    primaryCollection: 'users',
+    sourcesChecked: merged.sourcesChecked,
+    syntheticExcludedCount: merged.syntheticExcludedCount,
+    includeSynthetic,
+    permissionDenied,
+    lastError,
+  };
+}
+
+export async function cloudGetAdminUsers(limitCount = 500): Promise<UserAccount[]> {
+  const res = await cloudGetAdminUsersWithDiagnostics(limitCount, { includeSynthetic: false });
+  if (res.users.length === 0 && res.lastError) {
+    const err: any = new Error(res.lastError);
+    if (res.permissionDenied) err.code = 'permission-denied';
+    throw err;
+  }
+  return res.users;
 }
 
 export async function cloudGetUserTickets(userId: string, limitCount = 50): Promise<SupportTicket[]> {
@@ -4133,13 +4245,14 @@ export async function cloudSaveDailyFarmRecord(
     const allUsers: UserAccount[] = [];
     const usersById = new Map<string, UserAccount>();
     usersSnap.forEach((uDoc) => {
-      const uData = uDoc.data() as UserAccount;
+      const rawData = uDoc.data() as UserAccount;
+      const uData: UserAccount = {
+        ...rawData,
+        id: rawData?.id || uDoc.id,
+        packages: normalizePackagesList<PurchasedPackage>(rawData?.packages),
+      };
       allUsers.push(uData);
-      if (uData?.id) {
-        usersById.set(uData.id, uData);
-      } else {
-        usersById.set(uDoc.id, { ...uData, id: uDoc.id });
-      }
+      usersById.set(uData.id, uData);
     });
 
     const draftRecord: DailyFarmRecord = {
@@ -4618,6 +4731,7 @@ export async function cloudGetStaffMembers(limitCount: number = 100): Promise<Us
     list.push({
       ...data,
       id: data.id || d.id,
+      packages: normalizePackagesList<PurchasedPackage>(data?.packages),
       staffActive: data.staffActive !== false && data.status !== 'suspended' && data.status !== 'banned',
       staffInviteWalletBalance: Number(data.staffInviteWalletBalance ?? 0),
       staffSosWalletBalance: Number(data.staffSosWalletBalance ?? 0),

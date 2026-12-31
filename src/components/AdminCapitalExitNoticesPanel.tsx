@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
   CapitalExitRequest,
+  PurchasedPackage,
   UserAccount,
 } from '../types/farm';
+import { normalizePackagesList } from '../utils/safeFormat';
 import {
   calculateCapitalExitNoticeSchedule,
   calculateCapitalExitSettlement,
@@ -85,7 +87,8 @@ export const AdminCapitalExitNoticesPanel: React.FC<AdminCapitalExitNoticesPanel
 
   const usersById = useMemo(() => {
     const map = new Map<string, UserAccount>();
-    for (const u of users || []) {
+    const safeUsers = Array.isArray(users) ? users : [];
+    for (const u of safeUsers) {
       if (u && u.id) map.set(u.id, u);
     }
     return map;
@@ -525,14 +528,15 @@ export const AdminCapitalExitNoticesPanel: React.FC<AdminCapitalExitNoticesPanel
         const isOpen = req.status === 'notice_active' || req.status === 'ready_for_settlement';
         const locked = isRowLocked(req.id);
 
+        const inspectedPkgs = normalizePackagesList<PurchasedPackage>(inspectedUser?.packages);
         const activeHens = inspectedUser
-          ? inspectedUser.packages && inspectedUser.packages.length > 0
-            ? calculateActiveHens(inspectedUser.packages, now)
+          ? inspectedPkgs.length > 0
+            ? calculateActiveHens(inspectedPkgs, now)
             : Math.max(0, Number(inspectedUser.activeHens) || 0)
           : req.userActiveHens || 0;
         const hensByShed = inspectedUser
           ? getUserActiveHensByShed(
-              { activeHens, packages: inspectedUser.packages || [] },
+              { activeHens, packages: inspectedPkgs },
               now
             )
           : {};

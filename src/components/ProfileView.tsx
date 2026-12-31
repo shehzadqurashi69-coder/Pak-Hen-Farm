@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { UserAccount } from '../types/farm';
+import { UserAccount, PurchasedPackage } from '../types/farm';
 import { t } from '../utils/translations';
 import { apiUpdateUserProfile } from '../services/api';
 import { setCurrentUser } from '../services/storage';
 import { PaymentLogo } from './PaymentLogos';
 import { getPackageExpiryDetails, calculateActiveHens, validateWithdrawalRecipient } from '../utils/farmRules';
 import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
+import { safeArray, safeCopyText, safeDateString, safeMoney, safeNumber } from '../utils/safeFormat';
 import {
   User,
   Mail,
@@ -48,44 +49,45 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
   const balanceDisplay = formatWalletBalanceDisplay({
-    balance: user.walletBalance,
+    balance: safeNumber(user?.walletBalance, 0),
     syncStatus: walletSyncStatus,
     lang,
   });
 
   const [copied, setCopied] = useState(false);
-  const referralUrl = `${window.location.origin}/?ref=${user.referralCode}`;
+  const referralUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/?ref=${user?.referralCode || ''}`;
 
+  const safePackages = safeArray<PurchasedPackage>(user?.packages);
   const liveActiveHens =
-    user.packages && user.packages.length > 0
-      ? calculateActiveHens(user.packages, new Date())
-      : Math.max(0, Number(user.activeHens) || 0);
+    safePackages.length > 0
+      ? calculateActiveHens(safePackages, new Date())
+      : Math.max(0, safeNumber(user?.activeHens, 0));
 
   // Payout / Account Settings State (never prefill phone number into Receiver Name)
-  const lockedAccountNumber = (user.lockedPayoutAccountNumber || '').trim();
+  const lockedAccountNumber = String(user?.lockedPayoutAccountNumber || '').trim();
   const isPersonalAccountLocked = lockedAccountNumber.length > 0;
-  const storedEpTitle = (user.lockedPayoutAccountTitle || user.easypaisaTitle || '').trim();
+  const storedEpTitle = String(user?.lockedPayoutAccountTitle || user?.easypaisaTitle || '').trim();
   const safeInitialTitle =
     storedEpTitle &&
     !/^\+?[\d\s\-()]{5,}$/.test(storedEpTitle) &&
-    storedEpTitle !== (lockedAccountNumber || user.easypaisaNumber || '').trim() &&
-    storedEpTitle !== (user.phone || '').trim()
+    storedEpTitle !== (lockedAccountNumber || String(user?.easypaisaNumber || '')).trim() &&
+    storedEpTitle !== String(user?.phone || '').trim()
       ? storedEpTitle
       : '';
   const [accountTitle, setAccountTitle] = useState(safeInitialTitle);
   const [accountNumber, setAccountNumber] = useState(
-    lockedAccountNumber || user.easypaisaNumber || ''
+    lockedAccountNumber || String(user?.easypaisaNumber || '')
   );
   const [selectedMethod, setSelectedMethod] = useState<string>(
-    (user.lockedPayoutGateway || (user.easypaisaNumber?.startsWith('03') ? 'easypaisa' : 'bank')).toLowerCase()
+    String(user?.lockedPayoutGateway || (String(user?.easypaisaNumber || '').startsWith('03') ? 'easypaisa' : 'bank')).toLowerCase()
   );
-  const [bankName, setBankName] = useState(user.lockedPayoutBankName || user.paymentBankName || '');
+  const [bankName, setBankName] = useState(String(user?.lockedPayoutBankName || user?.paymentBankName || ''));
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const handleCopyLink = () => {
-    navigator.clipboard.writeText(referralUrl);
+    void safeCopyText(referralUrl);
     setCopied(true);
     setTimeout(() => setCopied(false), 2500);
   };
@@ -169,7 +171,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <p className="text-xs text-[#f4efe6]/60 flex items-center gap-1.5">
                 <Calendar className="h-3.5 w-3.5 text-[#d4af37]" />
                 <span>
-                  {strings.memberSince}: {new Date(user.createdAt).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                  {strings.memberSince}: {safeDateString(user?.createdAt, isUr ? 'ur-PK' : 'en-US')}
                 </span>
               </p>
             </div>
@@ -460,17 +462,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           )}
         </div>
 
-        {!user.packages || user.packages.length === 0 ? (
+        {safePackages.length === 0 ? (
           <p className="text-xs text-[#f4efe6]/50 text-center py-4">
             {isUr ? 'کوئی ایکٹو پیکج نہیں ملا۔' : 'No active flock packages yet.'}
           </p>
         ) : (
           <div className="space-y-3">
-            {user.packages.map((pkg) => {
+            {safePackages.map((pkg, idx) => {
               const details = getPackageExpiryDetails(pkg);
+              const pkgHens = safeNumber(pkg?.hens, 0);
+              const pkgPrice = safeNumber(pkg?.purchasePrice, pkgHens * 1000);
               return (
                 <div
-                  key={pkg.id}
+                  key={pkg?.id || `pkg-${idx}`}
                   className={`flex flex-col gap-2.5 rounded-2xl border p-4 text-xs transition-all ${
                     details.isExpired
                       ? 'border-stone-600/40 bg-stone-950/60'
@@ -481,13 +485,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <div>
                       <div className="flex items-center gap-2 mb-1 flex-wrap">
                         <span className={`font-bold text-sm ${details.isExpired ? 'text-stone-300' : 'text-[#f3df88]'}`}>
-                          {pkg.hens} {isUr ? 'مرغیاں' : 'Hens'}
+                          {pkgHens} {isUr ? 'مرغیاں' : 'Hens'}
                         </span>
                         <span className="text-[11px] text-[#f4efe6]/60">
-                          (Rs. {pkg.purchasePrice.toLocaleString()})
+                          (Rs. {safeMoney(pkgPrice)})
                         </span>
                         <span className="px-2 py-0.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/15 text-[#f3df88] font-mono font-bold text-[10px]">
-                          {pkg.shedId || 'Shed-101'}
+                          {pkg?.shedId || 'Shed-101'}
                         </span>
 
                         {details.isExpired ? (
@@ -499,13 +503,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 inline-flex items-center gap-1">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                             {isUr
-                              ? `فعال (مسلسل) • ${details.daysElapsed} دن`
-                              : `Active (Ongoing) • ${details.daysElapsed}d`}
+                              ? `فعال (مسلسل) • ${safeNumber(details?.daysElapsed, 0)} دن`
+                              : `Active (Ongoing) • ${safeNumber(details?.daysElapsed, 0)}d`}
                           </span>
                         )}
                       </div>
                       <div className="text-[11px] text-[#f4efe6]/50">
-                        TID: {pkg.tid} • {isUr ? 'خریداری' : 'Activated'}: {details.purchaseDate.toLocaleDateString(isUr ? 'ur-PK' : 'en-US')}
+                        TID: {pkg?.tid || '—'} • {isUr ? 'خریداری' : 'Activated'}: {safeDateString(details?.purchaseDate, isUr ? 'ur-PK' : 'en-US')}
                       </div>
                     </div>
 

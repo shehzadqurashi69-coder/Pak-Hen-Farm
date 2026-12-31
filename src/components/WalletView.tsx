@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { UserAccount, EggCollectionRecord } from '../types/farm';
+import { UserAccount, EggCollectionRecord, PurchasedPackage } from '../types/farm';
 import { PaymentLogo } from './PaymentLogos';
 import { ReferralMilestoneBoard } from './ReferralMilestoneBoard';
 import { apiUpdateUserProfile } from '../services/api';
@@ -7,6 +7,8 @@ import { setCurrentUser } from '../services/storage';
 import { t } from '../utils/translations';
 import { calculateActiveHens, validateWithdrawalRecipient } from '../utils/farmRules';
 import { WalletSyncStatus, formatWalletBalanceDisplay } from '../utils/liveBalance';
+import { ViewErrorBoundary } from './ViewErrorBoundary';
+import { safeArray, safeDateString, safeMoney, safeNumber } from '../utils/safeFormat';
 import {
   ArrowLeft,
   ArrowDownRight,
@@ -49,32 +51,32 @@ export const WalletView: React.FC<WalletViewProps> = ({
   const strings = t[lang];
   const isUr = lang === 'ur';
   const balanceDisplay = formatWalletBalanceDisplay({
-    balance: user.walletBalance,
+    balance: safeNumber(user?.walletBalance, 0),
     syncStatus: walletSyncStatus,
     lang,
   });
 
-  const lockedAccountNumber = (user.lockedPayoutAccountNumber || '').trim();
+  const lockedAccountNumber = String(user?.lockedPayoutAccountNumber || '').trim();
   const isPersonalAccountLocked = lockedAccountNumber.length > 0;
-  const initialNumber = lockedAccountNumber || user.paymentAccountNumber || user.easypaisaNumber || '';
-  const storedTitle = (
-    user.lockedPayoutAccountTitle ||
-    user.paymentAccountTitle ||
-    user.easypaisaTitle ||
+  const initialNumber = lockedAccountNumber || String(user?.paymentAccountNumber || user?.easypaisaNumber || '');
+  const storedTitle = String(
+    user?.lockedPayoutAccountTitle ||
+    user?.paymentAccountTitle ||
+    user?.easypaisaTitle ||
     ''
   ).trim();
   const initialSafeTitle =
-    storedTitle && !/^\+?[\d\s\-()]{5,}$/.test(storedTitle) && storedTitle !== initialNumber && storedTitle !== (user.phone || '').trim()
+    storedTitle && !/^\+?[\d\s\-()]{5,}$/.test(storedTitle) && storedTitle !== initialNumber && storedTitle !== String(user?.phone || '').trim()
       ? storedTitle
       : '';
 
   // Payment method selection state
   const [selectedGateway, setSelectedGateway] = useState<string>(
-    (user.lockedPayoutGateway || user.paymentGateway || 'easypaisa').toLowerCase()
+    String(user?.lockedPayoutGateway || user?.paymentGateway || 'easypaisa').toLowerCase()
   );
   const [accountTitle, setAccountTitle] = useState(initialSafeTitle);
   const [accountNumber, setAccountNumber] = useState(initialNumber);
-  const [bankName, setBankName] = useState(user.lockedPayoutBankName || user.paymentBankName || '');
+  const [bankName, setBankName] = useState(String(user?.lockedPayoutBankName || user?.paymentBankName || ''));
 
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState('');
@@ -171,13 +173,15 @@ export const WalletView: React.FC<WalletViewProps> = ({
   };
 
   // Daily yield and loss summary strictly from non-expired active packages
+  const safePackages = safeArray<PurchasedPackage>(user?.packages);
   const liveActiveHens =
-    user.packages && user.packages.length > 0
-      ? calculateActiveHens(user.packages, new Date())
-      : Math.max(0, Number(user.activeHens) || 0);
-  const recentCollections = collections.slice(0, 10);
-  const totalCollectionsEarnings = collections.reduce((acc, c) => acc + (c.cashEarned || 0), 0);
-  const totalShedDeductions = collections.reduce((acc, c) => acc + (c.shedLossDeduction || 0), 0);
+    safePackages.length > 0
+      ? calculateActiveHens(safePackages, new Date())
+      : Math.max(0, safeNumber(user?.activeHens, 0));
+  const safeCollections = safeArray<EggCollectionRecord>(collections);
+  const recentCollections = safeCollections.slice(0, 10);
+  const totalCollectionsEarnings = safeCollections.reduce((acc, c) => acc + safeNumber(c?.cashEarned, 0), 0);
+  const totalShedDeductions = safeCollections.reduce((acc, c) => acc + safeNumber(c?.shedLossDeduction, 0), 0);
 
   return (
     <div className="space-y-6 animate-in fade-in max-w-5xl mx-auto pb-12">
@@ -328,13 +332,15 @@ export const WalletView: React.FC<WalletViewProps> = ({
       </div>
 
       {/* Invite & Earn — Dynamic Milestone & Target Bonus System */}
-      <ReferralMilestoneBoard
-        user={user}
-        lang={lang}
-        onUserUpdated={onUserUpdated}
-        onOpenFullInvite={() => onNavigate('invite')}
-        compactShareBar
-      />
+      <ViewErrorBoundary viewName="Referral Milestones" lang={lang} compact>
+        <ReferralMilestoneBoard
+          user={user}
+          lang={lang}
+          onUserUpdated={onUserUpdated}
+          onOpenFullInvite={() => onNavigate('invite')}
+          compactShareBar
+        />
+      </ViewErrorBoundary>
 
       {/* SECTION A: Account / Payment Method Update Settings */}
       <div className="rounded-3xl border border-[#d4af37]/35 bg-[#0a2618]/90 p-5 sm:p-7 shadow-xl backdrop-blur-md">
@@ -596,18 +602,20 @@ export const WalletView: React.FC<WalletViewProps> = ({
             </div>
           ) : (
             <div className="space-y-2">
-              {recentCollections.map((col) => {
+              {recentCollections.map((col, idx) => {
+                const walletDed = safeNumber(col?.walletDeductionPkr, 0);
+                const capDed = safeNumber(col?.capitalLossDeductionPkr, 0);
+                const shedLoss = safeNumber(col?.shedLossDeduction, 0);
+                const cashEarned = safeNumber(col?.cashEarned, 0);
+                const hensRed = safeNumber(col?.hensReduced, 0);
                 const isLossDay =
-                  col.farmOutcome === 'loss' ||
-                  (Number(col.walletDeductionPkr) || 0) > 0 ||
-                  (Number(col.capitalLossDeductionPkr) || 0) > 0;
-                const totalLoss = Math.max(
-                  Number(col.shedLossDeduction) || 0,
-                  (Number(col.walletDeductionPkr) || 0) + (Number(col.capitalLossDeductionPkr) || 0)
-                );
+                  col?.farmOutcome === 'loss' ||
+                  walletDed > 0 ||
+                  capDed > 0;
+                const totalLoss = Math.max(shedLoss, walletDed + capDed);
                 return (
                   <div
-                    key={col.id}
+                    key={col?.id || `col-${idx}`}
                     className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-2xl border p-3.5 text-xs ${
                       isLossDay
                         ? 'border-rose-500/35 bg-rose-950/20'
@@ -617,36 +625,36 @@ export const WalletView: React.FC<WalletViewProps> = ({
                     <div>
                       <div className="flex items-center gap-2 mb-1 flex-wrap">
                         <span className="font-bold text-[#f3df88]">
-                          +{col.eggsCollected} {isUr ? 'انڈے' : 'Eggs'}
+                          +{safeNumber(col?.eggsCollected, 0)} {isUr ? 'انڈے' : 'Eggs'}
                         </span>
-                        {col.shedId && (
+                        {col?.shedId && (
                           <span className="px-1.5 py-0.5 rounded bg-[#0a2618] border border-[#d4af37]/30 font-mono text-[10px] font-bold text-[#f3df88]">
                             {col.shedId}
                           </span>
                         )}
-                        {(Number(col.walletDeductionPkr) || 0) > 0 && (
+                        {walletDed > 0 && (
                           <span className="px-2 py-0.5 rounded-full bg-rose-950/80 text-rose-300 border border-rose-500/40 text-[10px] font-bold font-mono">
-                            {isUr ? 'والٹ کٹوتی:' : 'Wallet:'} -Rs. {(col.walletDeductionPkr || 0).toLocaleString()}
+                            {isUr ? 'والٹ کٹوتی:' : 'Wallet:'} -Rs. {safeMoney(walletDed)}
                           </span>
                         )}
-                        {(Number(col.capitalLossDeductionPkr) || 0) > 0 && (
+                        {capDed > 0 && (
                           <span className="px-2 py-0.5 rounded-full bg-amber-950/80 text-amber-200 border border-amber-500/40 text-[10px] font-bold font-mono">
-                            {isUr ? 'سرمایہ ایڈجسٹمنٹ:' : 'Capital:'} -Rs. {(col.capitalLossDeductionPkr || 0).toLocaleString()}
+                            {isUr ? 'سرمایہ ایڈجسٹمنٹ:' : 'Capital:'} -Rs. {safeMoney(capDed)}
                           </span>
                         )}
-                        {(Number(col.hensReduced) || 0) > 0 && (
+                        {hensRed > 0 && (
                           <span className="px-2 py-0.5 rounded-full bg-rose-950/90 text-rose-200 border border-rose-400/50 text-[10px] font-bold font-mono">
-                            -{col.hensReduced} {isUr ? 'مرغیاں' : 'Hens'}
+                            -{hensRed} {isUr ? 'مرغیاں' : 'Hens'}
                           </span>
                         )}
-                        {!isLossDay && col.shedLossDeduction && col.shedLossDeduction > 0 ? (
+                        {!isLossDay && shedLoss > 0 ? (
                           <span className="px-2 py-0.5 rounded-full bg-rose-950/80 text-rose-300 border border-rose-500/40 text-[10px] font-bold">
-                            -{col.shedLossDeduction} Rs. {isUr ? 'شیڈ نقصان' : 'Shed Loss'}
+                            -{safeMoney(shedLoss)} Rs. {isUr ? 'شیڈ نقصان' : 'Shed Loss'}
                           </span>
                         ) : null}
                       </div>
                       <div className="text-[11px] text-[#f4efe6]/50">
-                        {col.dailyFarmRecordDate || col.date || new Date(col.timestamp).toLocaleDateString(isUr ? 'ur-PK' : 'en-US')} • {col.hensCount}{' '}
+                        {col?.dailyFarmRecordDate || col?.date || safeDateString(col?.timestamp, isUr ? 'ur-PK' : 'en-US')} • {safeNumber(col?.hensCount, 0)}{' '}
                         {isUr ? 'مرغیاں' : 'Hens'}
                       </div>
                     </div>
@@ -655,7 +663,7 @@ export const WalletView: React.FC<WalletViewProps> = ({
                       {isLossDay ? (
                         <>
                           <div className="font-bold text-sm text-rose-400 font-mono">
-                            -Rs. {totalLoss.toLocaleString()}
+                            -Rs. {safeMoney(totalLoss)}
                           </div>
                           <span className="text-[10px] text-rose-300/85 font-bold">
                             {isUr ? 'نقصان دن کٹوتی' : 'Loss Day Deduction'}
@@ -664,7 +672,7 @@ export const WalletView: React.FC<WalletViewProps> = ({
                       ) : (
                         <>
                           <div className="font-bold text-sm text-emerald-400 font-mono">
-                            +Rs. {col.cashEarned.toLocaleString()}
+                            +Rs. {safeMoney(cashEarned)}
                           </div>
                           <span className="text-[10px] text-emerald-300/80 font-bold">
                             {isUr ? 'والٹ میں شامل' : 'Credited to Wallet'}

@@ -21,6 +21,7 @@ import {
   HenOrder,
 } from '../types/farm';
 import { isPackageActive, getPackageActivationTimestamp } from './farmRules';
+import { normalizePackagesList } from './safeFormat';
 
 export const MUDARIB_PROFIT_SHARE_RATIO = 0.5; // 50% Pak Hen Farm (Mudarib)
 export const INVESTOR_POOL_PROFIT_SHARE_RATIO = 0.5; // 50% Investor Pool (Rab-ul-Maal)
@@ -119,7 +120,7 @@ export function calculateUserActivePrincipalCapital(
   user: Pick<UserAccount, 'packages' | 'activeHens' | 'capitalLossAdjustmentsTotal'>,
   now: Date = new Date()
 ): number {
-  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  const pkgs = normalizePackagesList<PurchasedPackage>(user?.packages);
   let grossActiveCapital = 0;
 
   if (pkgs.length > 0) {
@@ -181,7 +182,7 @@ export function calculateUserCapitalWeightInPeriod(
     return { activeCapitalPkr: 0, activeDaysInPeriod: 0, capitalTimeWeight: 0 };
   }
 
-  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  const pkgs = normalizePackagesList<PurchasedPackage>(user?.packages);
   if (pkgs.length === 0) {
     const periodDays = Math.max(1, Math.round(((periodEndMs - periodStartMs) / MS_PER_DAY) * 100) / 100);
     return {
@@ -984,7 +985,7 @@ export function getUserAssignedShedIds(
   now: Date = new Date()
 ): string[] {
   if (!user) return [];
-  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  const pkgs = normalizePackagesList<PurchasedPackage>(user.packages);
   const shedTotals: Record<string, number> = {};
 
   for (const pkg of pkgs) {
@@ -1118,7 +1119,7 @@ export function applyShedCapitalAndHenReductionToUser(
   const cleanShed = (targetShedId || 'ALL').trim() || 'ALL';
   const cleanHensTarget = Math.max(0, Math.floor(Number(hensToReduce) || 0));
   const cleanCapTarget = Math.max(0, Math.round(Number(capitalToReducePkr) || 0));
-  const origPkgs = Array.isArray(user.packages) ? user.packages : [];
+  const origPkgs = normalizePackagesList<PurchasedPackage>(user?.packages);
 
   if (cleanHensTarget <= 0 && cleanCapTarget <= 0) {
     const activeCount =
@@ -1256,7 +1257,7 @@ export function calculateDailyAutoDistributions(
     if (!u || u.role !== 'user') continue;
     if (u.status === 'banned' || u.status === 'suspended') continue;
 
-    const pkgs = Array.isArray(u.packages) ? u.packages : [];
+    const pkgs = normalizePackagesList<PurchasedPackage>(u.packages);
     const currentWallet = Math.round((Number(u.walletBalance) || 0) * 100) / 100;
 
     // Legacy user without packages array: defaults to Shed-101, 1 active day minimum
@@ -1743,7 +1744,9 @@ export function buildUserDateWisePerformance(
   assignedShedIds: string[] = [],
   maxDays: number = 14
 ): UserDateWisePerformanceSummary {
-  const assignedSet = new Set((assignedShedIds || []).map((s) => s.trim()).filter(Boolean));
+  const safeAssigned = Array.isArray(assignedShedIds) ? assignedShedIds : [];
+  const safeCollections = Array.isArray(collections) ? collections : [];
+  const assignedSet = new Set(safeAssigned.map((s) => String(s || '').trim()).filter(Boolean));
   const byDate = new Map<
     string,
     {
@@ -1765,9 +1768,9 @@ export function buildUserDateWisePerformance(
     }
   >();
 
-  for (const col of collections || []) {
+  for (const col of safeCollections) {
     if (!col) continue;
-    const sid = (col.shedId || '').trim();
+    const sid = String(col.shedId || '').trim();
     // If record is shed-scoped and user has assigned sheds, strictly filter out unrelated sheds
     if (sid && sid !== 'ALL' && assignedSet.size > 0 && !assignedSet.has(sid)) {
       continue;
@@ -1905,13 +1908,13 @@ export function getUserActiveHensByShed(
 ): Record<string, number> {
   const result: Record<string, number> = {};
   if (!user) return result;
-  const pkgs = Array.isArray(user.packages) ? user.packages : [];
+  const pkgs = normalizePackagesList<PurchasedPackage>(user.packages);
 
   for (const pkg of pkgs) {
-    if (!isPackageActive(pkg, now)) continue;
+    if (!pkg || !isPackageActive(pkg, now)) continue;
     const hens = Math.max(0, Math.floor(Number(pkg.hens) || 0));
     if (hens <= 0) continue;
-    const sid = (pkg.shedId || 'Shed-101').trim() || 'Shed-101';
+    const sid = String(pkg.shedId || 'Shed-101').trim() || 'Shed-101';
     result[sid] = (result[sid] || 0) + hens;
   }
 
@@ -1951,13 +1954,15 @@ export function resolveUserLatestFarmShare(
   const hensByShed = getUserActiveHensByShed(user, now);
   const totalUserHens = Object.values(hensByShed).reduce((s, h) => s + h, 0);
 
-  const dateWise = buildUserDateWisePerformance(collections, assignedShedIds, 30);
+  const safeCollections = Array.isArray(collections) ? collections : [];
+  const safeRecords = Array.isArray(dailyFarmRecords) ? dailyFarmRecords : [];
+  const dateWise = buildUserDateWisePerformance(safeCollections, assignedShedIds, 30);
   const latestPoint = dateWise.descendingPoints[0];
 
-  const userFarmRecords = filterDailyFarmRecordsForUserSheds(dailyFarmRecords, assignedShedIds);
+  const userFarmRecords = filterDailyFarmRecordsForUserSheds(safeRecords, assignedShedIds);
   const latestRecord = userFarmRecords[0];
 
-  if (latestPoint && (!latestRecord || latestPoint.date >= latestRecord.recordDate)) {
+  if (latestPoint && (!latestRecord || String(latestPoint.date || '') >= String(latestRecord.recordDate || ''))) {
     return {
       hasEntry: true,
       date: latestPoint.date,
@@ -2096,13 +2101,13 @@ export function buildUserTransparencySummary(
   },
   now: Date = new Date()
 ): UserTransparencySummary {
-  const collections = data.collections || [];
-  const withdrawals = data.withdrawals || [];
-  const orders = data.orders || [];
-  const mudarabahPeriods = data.mudarabahPeriods || [];
-  const capitalExits = data.capitalExits || [];
+  const collections = Array.isArray(data?.collections) ? data.collections.filter(Boolean) : [];
+  const withdrawals = Array.isArray(data?.withdrawals) ? data.withdrawals.filter(Boolean) : [];
+  const orders = Array.isArray(data?.orders) ? data.orders.filter(Boolean) : [];
+  const mudarabahPeriods = Array.isArray(data?.mudarabahPeriods) ? data.mudarabahPeriods.filter(Boolean) : [];
+  const capitalExits = Array.isArray(data?.capitalExits) ? data.capitalExits.filter(Boolean) : [];
 
-  const allPackages = user.packages || [];
+  const allPackages = Array.isArray(user?.packages) ? user.packages.filter(Boolean) : [];
   const activePackages = allPackages.filter((pkg) => isPackageActive(pkg, now));
   const activeHensFromPkgs = activePackages.reduce(
     (sum, pkg) => sum + (Number.isFinite(Number(pkg.hens)) ? Math.max(0, Number(pkg.hens)) : 0),
@@ -2302,9 +2307,11 @@ export function buildUserTransparencySummary(
     });
   }
 
-  unifiedTransactions.sort(
-    (a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime()
-  );
+  unifiedTransactions.sort((a, b) => {
+    const bt = a && b && b.timestamp ? new Date(b.timestamp).getTime() : 0;
+    const at = a && a.timestamp ? new Date(a.timestamp).getTime() : 0;
+    return (Number.isFinite(bt) ? bt : 0) - (Number.isFinite(at) ? at : 0);
+  });
 
   return {
     activeHens,
@@ -2413,12 +2420,13 @@ export function buildAdminTransparencySummary(
   },
   now: Date = new Date()
 ): AdminTransparencySummary {
-  const investorsOnly = (data.users || []).filter((u) => u.role === 'user');
-  const dailyRecords = data.dailyFarmRecords || [];
-  const periods = data.mudarabahPeriods || [];
-  const withdrawals = data.withdrawals || [];
-  const orders = data.orders || [];
-  const exits = data.capitalExits || [];
+  const safeUsersInput = Array.isArray(data?.users) ? data.users : [];
+  const investorsOnly = safeUsersInput.filter((u) => u && u.role === 'user');
+  const dailyRecords = Array.isArray(data?.dailyFarmRecords) ? data.dailyFarmRecords : [];
+  const periods = Array.isArray(data?.mudarabahPeriods) ? data.mudarabahPeriods : [];
+  const withdrawals = Array.isArray(data?.withdrawals) ? data.withdrawals : [];
+  const orders = Array.isArray(data?.orders) ? data.orders : [];
+  const exits = Array.isArray(data?.capitalExits) ? data.capitalExits : [];
 
   // Map withdrawals per user for O(n) lookup
   const paidByUser = new Map<string, number>();
@@ -2479,7 +2487,7 @@ export function buildAdminTransparencySummary(
   let agreementAcceptedCount = 0;
 
   const preRows = investorsOnly.map((u) => {
-    const pkgs = u.packages || [];
+    const pkgs = normalizePackagesList<PurchasedPackage>(u?.packages);
     const activePkgs = pkgs.filter((p) => isPackageActive(p, now));
     const activeHensFromPkgs = activePkgs.reduce(
       (sum, p) => sum + (Number.isFinite(Number(p.hens)) ? Math.max(0, Number(p.hens)) : 0),
@@ -2507,19 +2515,20 @@ export function buildAdminTransparencySummary(
       activeHens,
       activeCapitalPkr,
       accepted,
+      packagesCount: pkgs.length,
     };
   });
 
   const investorLedger: AdminInvestorLedgerRow[] = preRows
-    .map(({ user: u, activeHens, activeCapitalPkr, accepted }) => {
+    .map(({ user: u, activeHens, activeCapitalPkr, accepted, packagesCount }) => {
       const sharePct =
         totalInvestorPoolCapitalPkr > 0 && activeCapitalPkr > 0
           ? Math.round((activeCapitalPkr / totalInvestorPoolCapitalPkr) * 10000) / 100
           : 0;
       return {
         userId: u.id,
-        fullName: u.fullName || u.email,
-        email: u.email,
+        fullName: u.fullName || u.email || 'Unnamed Investor',
+        email: u.email || '',
         phone: u.phone || '',
         status: u.status || 'active',
         activeHens,
@@ -2532,7 +2541,7 @@ export function buildAdminTransparencySummary(
         agreementAccepted: accepted,
         agreementAcceptedAt: u.mudarabahAgreementAcceptedAt,
         lockedPayoutAccount: u.lockedPayoutAccountNumber || u.paymentAccountNumber || u.easypaisaNumber || undefined,
-        packagesCount: (u.packages || []).length,
+        packagesCount,
         createdAt: u.createdAt,
       };
     })

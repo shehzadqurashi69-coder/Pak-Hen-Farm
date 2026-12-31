@@ -9,6 +9,8 @@ import {
   CapitalExitRequest,
 } from '../types/farm';
 import { buildAdminTransparencySummary } from '../utils/mudarabahRules';
+import { normalizePackagesList, safeArray, safeFixed, safeLower, safeMoney } from '../utils/safeFormat';
+import { PurchasedPackage } from '../types/farm';
 import {
   Scale,
   Users,
@@ -62,12 +64,15 @@ export const AdminTransparencyLedger: React.FC<AdminTransparencyLedgerProps> = (
   const summary = useMemo(
     () =>
       buildAdminTransparencySummary({
-        users: usersList,
-        dailyFarmRecords,
-        mudarabahPeriods,
-        withdrawals,
-        orders,
-        capitalExits,
+        users: safeArray<UserAccount>(usersList).map((u) => ({
+          ...u,
+          packages: normalizePackagesList<PurchasedPackage>(u?.packages),
+        })),
+        dailyFarmRecords: safeArray<DailyFarmRecord>(dailyFarmRecords),
+        mudarabahPeriods: safeArray<MudarabahPeriodRecord>(mudarabahPeriods),
+        withdrawals: safeArray<WithdrawalRequest>(withdrawals),
+        orders: safeArray<HenOrder>(orders),
+        capitalExits: safeArray<CapitalExitRequest>(capitalExits),
         reserve,
       }),
     [usersList, dailyFarmRecords, mudarabahPeriods, withdrawals, orders, capitalExits, reserve]
@@ -75,7 +80,8 @@ export const AdminTransparencyLedger: React.FC<AdminTransparencyLedgerProps> = (
 
   const filteredInvestors = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return summary.investorLedger.filter((row) => {
+    const ledger = Array.isArray(summary?.investorLedger) ? summary.investorLedger : [];
+    return ledger.filter((row) => {
       if (investorFilter === 'active_capital' && row.activeCapitalPkr <= 0 && row.activeHens <= 0) {
         return false;
       }
@@ -87,10 +93,10 @@ export const AdminTransparencyLedger: React.FC<AdminTransparencyLedgerProps> = (
       }
       if (!q) return true;
       return (
-        row.fullName.toLowerCase().includes(q) ||
-        row.email.toLowerCase().includes(q) ||
-        row.phone.toLowerCase().includes(q) ||
-        (row.lockedPayoutAccount || '').toLowerCase().includes(q)
+        safeLower(row.fullName).includes(q) ||
+        safeLower(row.email).includes(q) ||
+        safeLower(row.phone).includes(q) ||
+        safeLower(row.lockedPayoutAccount).includes(q)
       );
     });
   }, [summary.investorLedger, searchQuery, investorFilter]);
@@ -508,18 +514,18 @@ export const AdminTransparencyLedger: React.FC<AdminTransparencyLedgerProps> = (
                     </td>
                     <td className="py-3 px-3 text-right font-mono">
                       <div className="font-bold text-[#f3df88]">
-                        Rs. {row.activeCapitalPkr.toLocaleString()}
+                        Rs. {safeMoney(row?.activeCapitalPkr)}
                       </div>
                       <div className="text-[11px] text-[#f4efe6]/60">
-                        {row.activeHens.toLocaleString()} {isUr ? 'مرغیاں' : 'Hens'} ({row.packagesCount}{' '}
+                        {safeMoney(row?.activeHens)} {isUr ? 'مرغیاں' : 'Hens'} ({row?.packagesCount ?? 0}{' '}
                         {isUr ? 'پیکج' : 'pkgs'})
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right font-mono font-bold text-emerald-300">
-                      {row.poolSharePercent.toFixed(2)}%
+                      {safeFixed(row?.poolSharePercent, 2)}%
                     </td>
                     <td className="py-3 px-3 text-right font-mono font-bold text-[#f4efe6]">
-                      Rs. {row.walletBalancePkr.toLocaleString()}
+                      Rs. {safeMoney(row?.walletBalancePkr)}
                     </td>
                     <td className="py-3 px-3 text-right font-mono">
                       <div className="text-emerald-300">
