@@ -142,8 +142,16 @@ export interface UserAccount {
   verificationReviewedBy?: string;
   // Dynamic Manual Staff Management Additive Fields (zero hardcoding; read live via onSnapshot)
   sosRewardRate?: number; // Per-solved-SOS reward in PKR (defaults to 50 when unset)
-  dailySosQuota?: number; // Personal daily staggered SOS schedule quota (0 = global pool; 1..200 = personal 11:00–23:00 PKT)
+  dailySosQuota?: number; // Personal daily staggered SOS schedule quota (0 = global pool; 1..200 = hard daily cap in PKT)
+  sosDailyQuotaDate?: string; // YYYY-MM-DD in PKT (Asia/Karachi) for daily claim/solve counters
+  sosClaimedTodayCount?: number; // Number of SOS tickets claimed/locked by this staff on sosDailyQuotaDate (PKT)
+  sosSolvedTodayCount?: number; // Number of SOS tickets solved by this staff on sosDailyQuotaDate (PKT)
   statusUpdatedBy?: string;
+  // 3-Minute SOS Reply SLA Auto-Suspend Fields (strictly additive)
+  suspendedReason?: string;
+  suspendedAt?: string;
+  slaBreachCount?: number;
+  lastSlaBreachedTicketId?: string;
   // Agency System Additive Fields (never alters existing investor walletBalance/activeHens/packages)
   agencyStatus?: 'none' | 'pending' | 'active' | 'expired';
   agencyWalletBalance?: number; // Separate 30% Agency Commission Wallet (PKR) — NEVER mixed with Main Wallet
@@ -294,11 +302,28 @@ export interface SupportTicket {
   userPhone: string;
   subject: string;
   message: string;
-  status: 'open' | 'in_progress' | 'resolved';
+  status: 'open' | 'locked' | 'in_progress' | 'resolved' | 'solved';
   read?: boolean;
   createdAt: string;
   staffReply?: string;
   repliedAt?: string;
+  // Shared First-Claim / First-Solve Broadcast Pool & Exclusive Lock Fields (strictly additive)
+  broadcastPool?: boolean; // true = broadcast to ALL active, non-suspended, non-blocked staff queues until claimed
+  lockedByStaffId?: string; // Exact UID of first staff member who claimed/locked this ticket
+  lockedByStaffIdLower?: string; // Lowercase normalized UID for case-insensitive matching/queries
+  lockedAt?: string; // ISO timestamp when ticket was claimed/locked
+  claimedAt?: string; // ISO timestamp when ticket was claimed (aliases lockedAt for SLA deadline)
+  responseDeadlineAt?: string; // ISO timestamp (createdAt or claimedAt + 180 seconds)
+  firstStaffRepliedAt?: string; // ISO timestamp of the first staff/admin reply (clears SLA)
+  sla_breached?: boolean; // true once idempotently breached after exceeding 3-minute reply limit
+  slaBreachedAt?: string; // ISO timestamp when the SLA breach was recorded
+  slaBreachedStaffId?: string; // Staff UID responsible when breached (if claimed/assigned)
+  slaCleared?: boolean; // true once a staff/admin reply stopped the SLA timer
+  slaMet?: boolean; // true if replied before responseDeadlineAt
+  slaReleasedFromStaffId?: string; // Staff UID from whom a stuck ticket was released on auto-suspend
+  slaReleasedAt?: string; // ISO timestamp when released back to the open broadcast pool
+  rewarded?: boolean; // Strictly synced with sosBonusPaid so no ticket can ever pay twice
+  solvedPktDate?: string; // YYYY-MM-DD in PKT (Asia/Karachi) when solved
   // Messenger SOS Chat, Seen Status, First-Reply Lock & Rs. 50 Solved Bonus Fields (strictly additive)
   messages?: SupportTicketMessage[];
   seenByStaff?: boolean;

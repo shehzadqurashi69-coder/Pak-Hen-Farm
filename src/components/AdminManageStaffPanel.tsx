@@ -18,6 +18,7 @@ import {
   STAFF_MAX_SOS_REWARD_RATE_PKR,
   StaffAccountControlState,
   getStaffAccountControlState,
+  isAutoSuspendedForSla,
   isStaffAccountActive,
   normalizeDailySosQuota,
   resolveStaffSosRewardRate,
@@ -167,6 +168,54 @@ const StaffDirectoryRow: React.FC<StaffDirectoryRowProps> = ({
     }
   };
 
+  const handleQuickUnsuspend = async () => {
+    if (isSaving) return;
+    setRowMsg(null);
+    try {
+      setIsSaving(true);
+      const updated = await apiUpdateStaffSettings(adminUser, staff.id, {
+        sosRewardRate: liveRate,
+        dailySosQuota: liveQuota,
+        controlState: 'active',
+        statusReason: '',
+      });
+      onStaffUpdated(updated);
+      if (liveQuota > 0) {
+        apiSyncPersonalStaffQueue(updated).catch(() => {});
+      }
+      setStatusDraft('active');
+      setReasonDraft('');
+      const msg = isUr
+        ? `${updated.fullName} کو کامیابی سے بحال (Unsuspended / Active) کر دیا گیا ہے۔`
+        : `${updated.fullName} has been unsuspended and reactivated.`;
+      setRowMsg({ type: 'success', text: msg });
+      onGlobalToast({ type: 'success', text: msg });
+      window.setTimeout(() => {
+        setRowMsg((prev) => (prev?.type === 'success' ? null : prev));
+      }, 3500);
+    } catch (err: any) {
+      const msg = getFriendlyErrorMessage(err, lang);
+      setRowMsg({ type: 'error', text: msg });
+      onGlobalToast({ type: 'error', text: `${staff.fullName}: ${msg}` });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const isAutoSlaSuspended = isAutoSuspendedForSla(staff);
+  const suspendedAtMs = staff.suspendedAt ? Date.parse(staff.suspendedAt) : NaN;
+  const suspendedAtPkt = Number.isFinite(suspendedAtMs)
+    ? new Date(suspendedAtMs).toLocaleString('en-PK', {
+        timeZone: 'Asia/Karachi',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }) + ' PKT'
+    : null;
+  const slaBreachCount = Number(staff.slaBreachCount ?? 0);
+
   const inviteWallet = Number(staff.staffInviteWalletBalance ?? 0);
   const sosWallet = Number(staff.staffSosWalletBalance ?? 0);
   const solvedCount = Number(staff.staffSolvedTicketsCount ?? 0);
@@ -250,11 +299,51 @@ const StaffDirectoryRow: React.FC<StaffDirectoryRowProps> = ({
             )}
           </div>
 
-          {liveControlState !== 'active' && liveReason && (
-            <p className="text-[11px] text-amber-200/90 font-medium">
-              {isUr ? 'وجہ: ' : 'Note: '}
-              {liveReason}
-            </p>
+          {liveControlState !== 'active' && (staff.suspendedReason || liveReason) && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-200/95 font-medium">
+              {isAutoSlaSuspended && (
+                <span
+                  data-testid={`manage-staff-sla-badge-${staff.id}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-400/50 bg-rose-950/60 px-2 py-0.5 text-[10px] font-black text-rose-200"
+                >
+                  <AlertCircle className="h-3 w-3 text-rose-300" />
+                  <span>{isUr ? '3 منٹ SLA خلاف ورزی' : '3-Min SLA Auto-Suspended'}</span>
+                </span>
+              )}
+              <span>
+                {isUr ? 'وجہ: ' : 'Reason: '}
+                {staff.suspendedReason || liveReason}
+              </span>
+              {suspendedAtPkt && (
+                <span className="font-mono text-[10px] text-amber-300/80">
+                  ({suspendedAtPkt})
+                </span>
+              )}
+              {slaBreachCount > 0 && (
+                <span className="font-mono text-[10px] text-rose-300/90">
+                  • {isUr ? `خلاف ورزیاں: ${slaBreachCount}` : `Breaches: ${slaBreachCount}`}
+                </span>
+              )}
+            </div>
+          )}
+
+          {liveControlState === 'suspended' && (
+            <div className="pt-1">
+              <button
+                type="button"
+                data-testid={`staff-unsuspend-btn-${staff.id}`}
+                disabled={isSaving}
+                onClick={handleQuickUnsuspend}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-400 px-3.5 py-1.5 text-xs font-black text-[#051a10] shadow-md hover:brightness-110 active:scale-95 transition-all cursor-pointer disabled:opacity-50"
+              >
+                {isSaving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                )}
+                <span>{isUr ? 'بحال / فعال کریں (Unsuspend)' : 'Unsuspend / Activate'}</span>
+              </button>
+            </div>
           )}
         </div>
 

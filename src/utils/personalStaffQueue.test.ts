@@ -179,9 +179,28 @@ test('Personal quota ticket IDs are deterministic & strictly isolated from other
     }),
     false
   );
-  // Truly unassigned Global Pool ticket visible ONLY to quota=0 staff
-  assert.equal(isTicketVisibleToStaff(globalTicket, { id: 'STF-OTHER', dailySosQuota: 0 }), true);
-  assert.equal(isTicketVisibleToStaff(globalTicket, { id: 'STF-AB12', dailySosQuota: 30 }), false);
+  // Short "hello" broadcast ticket with no owner is visible to ALL active staff (including dailySosQuota > 0)
+  const helloBroadcast: SupportTicket = {
+    ...globalTicket,
+    id: 'SOS-HELLO-BROADCAST',
+    subject: 'SOS',
+    message: 'hello',
+    broadcastPool: true,
+    status: 'open',
+  };
+  assert.equal(isTicketVisibleToStaff(helloBroadcast, { id: 'STF-OTHER', dailySosQuota: 0 }), true);
+  assert.equal(isTicketVisibleToStaff(helloBroadcast, { id: 'STF-AB12', dailySosQuota: 30 }), true);
+
+  // Once claimed/locked via lockedByStaffId, it is visible ONLY to the claiming officer
+  const claimedTicket: SupportTicket = {
+    ...helloBroadcast,
+    status: 'locked',
+    lockedByStaffId: 'STF-AB12',
+    lockedByStaffIdLower: 'stf-ab12',
+  };
+  assert.equal(isTicketVisibleToStaff(claimedTicket, { id: 'STF-AB12', dailySosQuota: 30 }), true);
+  assert.equal(isTicketVisibleToStaff(claimedTicket, { id: 'STF-OTHER', dailySosQuota: 0 }), false);
+  assert.equal(isTicketVisibleToStaff(claimedTicket, { id: 'STF-THIRD', dailySosQuota: 50 }), false);
 });
 
 test('Mid-day quota activation starts immediately and staggers remaining slots within 11:00–23:00 PKT', () => {

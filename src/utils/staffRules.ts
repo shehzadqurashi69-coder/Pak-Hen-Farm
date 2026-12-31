@@ -22,6 +22,11 @@ export const STAFF_WITHDRAWAL_WINDOW_LOCKED_EN =
   'Staff withdrawals are only open on the 15th and 25th of every month.';
 export const STAFF_WITHDRAWAL_WINDOW_LOCKED_UR =
   'اسٹاف کی نکلوائی صرف ہر ماہ کی 15 اور 25 تاریخ کو کھلتی ہے۔';
+export const SOS_REPLY_SLA_SECONDS = 180; // 3 minutes
+export const SOS_REPLY_SLA_MS = SOS_REPLY_SLA_SECONDS * 1000;
+export const SOS_AUTO_SUSPEND_REASON = 'Auto-suspended: SOS reply exceeded 3 minutes';
+export const SOS_AUTO_SUSPEND_REASON_UR =
+  'خودکار معطلی: SOS جواب کا وقت 3 منٹ سے تجاوز کر گیا';
 
 export type StaffAccountControlState = 'active' | 'suspended' | 'blocked';
 
@@ -394,6 +399,299 @@ export function normalizeTicketMessages(ticket: SupportTicket): SupportTicketMes
  * Returns 'seen' when a user's SOS message has been opened/viewed by Staff/Admin,
  * otherwise 'sent'.
  */
+export function isTicketSolvedStatus(status?: string | null): boolean {
+  return status === 'resolved' || status === 'solved';
+}
+
+export function isTicketLockedStatus(status?: string | null): boolean {
+  return status === 'locked' || status === 'in_progress';
+}
+
+export function getTicketOwnerStaffId(ticket: Partial<SupportTicket>): string {
+  return String(ticket.lockedByStaffId || ticket.assignedStaffId || '').trim();
+}
+
+export function computeResponseDeadlineAt(baseIsoOrMs: string | number): string {
+  const baseMs =
+    typeof baseIsoOrMs === 'number' ? baseIsoOrMs : Date.parse(String(baseIsoOrMs || ''));
+  const validMs = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : Date.now();
+  return new Date(validMs + SOS_REPLY_SLA_MS).toISOString();
+}
+
+export function hasStaffOrAdminReply(ticket: Partial<SupportTicket>): boolean {
+  if (ticket.firstStaffRepliedAt || ticket.repliedAt) return true;
+  if (typeof ticket.staffReply === 'string' && ticket.staffReply.trim().length > 0) return true;
+  if (Array.isArray(ticket.messages)) {
+    return ticket.messages.some(
+      (m) =>
+        (m?.senderRole === 'staff' || m?.senderRole === 'admin') &&
+        String(m?.text || '').trim().length > 0
+    );
+  }
+  return false;
+}
+
+export function isAutoSuspendedForSla(
+  user?: Pick<UserAccount, 'status' | 'staffActive' | 'suspendedReason' | 'statusReason'> | null
+): boolean {
+  if (!user) return false;
+  if (user.status !== 'suspended' && user.staffActive !== false) return false;
+  const reason = `${user.suspendedReason || ''} ${user.statusReason || ''}`.toLowerCase();
+  return reason.includes('auto-suspended') || reason.includes('exceeded 3 minutes') || reason.includes('sla');
+}
+
+export function shouldReleaseTicketOnStaffSuspend(
+  ticket: Partial<SupportTicket>,
+  suspendedStaffId: string
+): boolean {
+  const targetKey = String(suspendedStaffId || '').trim().toLowerCase();
+  if (!targetKey) return false;
+  if (isTicketSolvedStatus(ticket.status)) return false;
+  if (hasStaffOrAdminReply(ticket)) return false;
+  const ownerKey = getTicketOwnerStaffId(ticket).toLowerCase();
+  const personalKey = String(ticket.personalQuotaForStaffId || '').trim().toLowerCase();
+  return ownerKey === targetKey || personalKey === targetKey;
+}
+
+export type TicketSlaUrgency = 'none' | 'met' | 'safe' | 'warning' | 'critical' | 'breached';
+
+export interface TicketSlaStatus {
+  hasDeadline: boolean;
+  deadlineMs: number | null;
+  remainingMs: number | null;
+  remainingSeconds: number | null;
+  isBreached: boolean;
+  shouldTriggerBreach: boolean;
+  shouldSuspendStaff: boolean;
+  responsibleStaffId: string | null;
+  slaMet: boolean;
+  urgency: TicketSlaUrgency;
+}
+
+/**
+ * Pure, deterministic evaluator for the 3-minute SOS reply SLA.
+ * - Legacy tickets without an explicit `responseDeadlineAt` NEVER auto-breach or auto-suspend.
+ * - Replied or solved tickets NEVER trigger a new breach.
+ * - Tickets already marked `sla_breached: true` NEVER trigger a duplicate breach (strictly idempotent).
+ */
+export function evaluateTicketSlaStatus(
+  ticket: Partial<SupportTicket>,
+  nowMs: number = Date.now()
+): TicketSlaStatus {
+  const ownerId = getTicketOwnerStaffId(ticket);
+  const personalId = String(ticket.personalQuotaForStaffId || '').trim();
+  const responsibleStaffId = ownerId || personalId || null;
+
+  const deadlineMsRaw = ticket.responseDeadlineAt ? Date.parse(ticket.responseDeadlineAt) : NaN;
+  const hasDeadline = Number.isFinite(deadlineMsRaw) && deadlineMsRaw > 0;
+  const deadlineMs = hasDeadline ? deadlineMsRaw : null;
+
+  const replied = hasStaffOrAdminReply(ticket);
+  const solved = isTicketSolvedStatus(ticket.status);
+
+  if (ticket.sla_breached === true) {
+    return {
+      hasDeadline,
+      deadlineMs,
+      remainingMs: 0,
+      remainingSeconds: 0,
+      isBreached: true,
+      shouldTriggerBreach: false,
+      shouldSuspendStaff: false,
+      responsibleStaffId,
+      slaMet: false,
+      urgency: 'breached',
+    };
+  }
+
+  if (replied || solved || ticket.slaCleared === true) {
+    return {
+      hasDeadline,
+      deadlineMs,
+      remainingMs: null,
+      remainingSeconds: null,
+      isBreached: false,
+      shouldTriggerBreach: false,
+      shouldSuspendStaff: false,
+      responsibleStaffId,
+      slaMet: ticket.slaMet !== false,
+      urgency: hasDeadline ? 'met' : 'none',
+    };
+  }
+
+  if (!hasDeadline || deadlineMs === null) {
+    return {
+      hasDeadline: false,
+      deadlineMs: null,
+      remainingMs: null,
+      remainingSeconds: null,
+      isBreached: false,
+      shouldTriggerBreach: false,
+      shouldSuspendStaff: false,
+      responsibleStaffId,
+      slaMet: false,
+      urgency: 'none',
+    };
+  }
+
+  const remainingMs = Math.max(0, deadlineMs - nowMs);
+  const remainingSeconds = Math.ceil(remainingMs / 1000);
+  const expired = nowMs >= deadlineMs;
+
+  if (expired) {
+    return {
+      hasDeadline: true,
+      deadlineMs,
+      remainingMs: 0,
+      remainingSeconds: 0,
+      isBreached: true,
+      shouldTriggerBreach: true,
+      shouldSuspendStaff: Boolean(responsibleStaffId),
+      responsibleStaffId,
+      slaMet: false,
+      urgency: 'breached',
+    };
+  }
+
+  const urgency: TicketSlaUrgency =
+    remainingSeconds <= 30 ? 'critical' : remainingSeconds <= 60 ? 'warning' : 'safe';
+
+  return {
+    hasDeadline: true,
+    deadlineMs,
+    remainingMs,
+    remainingSeconds,
+    isBreached: false,
+    shouldTriggerBreach: false,
+    shouldSuspendStaff: false,
+    responsibleStaffId,
+    slaMet: false,
+    urgency,
+  };
+}
+
+export function formatSlaCountdown(remainingSeconds: number | null): string {
+  if (remainingSeconds === null || !Number.isFinite(remainingSeconds)) return '--:--';
+  const clamped = Math.max(0, Math.floor(remainingSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function getTicketPktDateKey(nowMs: number = Date.now()): string {
+  const pktDate = new Date(nowMs + PKT_OFFSET_MS);
+  const year = pktDate.getUTCFullYear();
+  const month = String(pktDate.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(pktDate.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export interface StaffDailyQuotaCapStatus {
+  todayPkt: string;
+  dailyQuota: number;
+  hasCap: boolean;
+  claimedToday: number;
+  solvedToday: number;
+  remainingClaims: number | null;
+  remainingSolves: number | null;
+  canClaim: boolean;
+  canSolve: boolean;
+  capReachedForClaim: boolean;
+  capReachedForSolve: boolean;
+  reasonEn?: string;
+  reasonUr?: string;
+}
+
+/**
+ * Evaluates a staff member's strict PKT (Asia/Karachi) daily quota cap for BOTH claims and solves.
+ * - If `dailySosQuota === 0`: global pool mode (uncapped).
+ * - If `dailySosQuota > 0`: hard cap on BOTH new claims AND solved tickets for the current PKT date.
+ * - Automatically resets counters to 0 when the PKT calendar day rolls over.
+ */
+export function evaluateDailyQuotaCap(
+  staffUser: Pick<
+    UserAccount,
+    'dailySosQuota' | 'sosDailyQuotaDate' | 'sosClaimedTodayCount' | 'sosSolvedTodayCount'
+  >,
+  nowMs: number = Date.now()
+): StaffDailyQuotaCapStatus {
+  const todayPkt = getTicketPktDateKey(nowMs);
+  const dailyQuota = normalizeDailySosQuota(staffUser?.dailySosQuota);
+  const hasCap = dailyQuota > 0;
+  const isSameDay = String(staffUser?.sosDailyQuotaDate || '').trim() === todayPkt;
+  const rawClaimed = isSameDay ? Number(staffUser?.sosClaimedTodayCount ?? 0) : 0;
+  const rawSolved = isSameDay ? Number(staffUser?.sosSolvedTodayCount ?? 0) : 0;
+  const claimedToday = Number.isFinite(rawClaimed) && rawClaimed > 0 ? Math.floor(rawClaimed) : 0;
+  const solvedToday = Number.isFinite(rawSolved) && rawSolved > 0 ? Math.floor(rawSolved) : 0;
+
+  if (!hasCap) {
+    return {
+      todayPkt,
+      dailyQuota: 0,
+      hasCap: false,
+      claimedToday,
+      solvedToday,
+      remainingClaims: null,
+      remainingSolves: null,
+      canClaim: true,
+      canSolve: true,
+      capReachedForClaim: false,
+      capReachedForSolve: false,
+    };
+  }
+
+  const remainingClaims = Math.max(0, dailyQuota - claimedToday);
+  const remainingSolves = Math.max(0, dailyQuota - solvedToday);
+  const capReachedForClaim = claimedToday >= dailyQuota;
+  const capReachedForSolve = solvedToday >= dailyQuota;
+
+  let reasonEn: string | undefined;
+  let reasonUr: string | undefined;
+  if (capReachedForSolve) {
+    reasonEn = `Daily SOS quota reached (${solvedToday}/${dailyQuota} solved today in PKT). New claims and solves unlock tomorrow in PKT.`;
+    reasonUr = `آج کا یومیہ SOS کوٹہ مکمل ہو چکا ہے (${solvedToday}/${dailyQuota} حل شدہ)۔ نئے ٹکٹ کل PKT وقت پر کھلیں گے۔`;
+  } else if (capReachedForClaim) {
+    reasonEn = `Daily SOS claim cap reached (${claimedToday}/${dailyQuota} claimed today in PKT). You cannot lock more tickets today.`;
+    reasonUr = `آج کے یومیہ کلیم کی حد مکمل ہو چکی ہے (${claimedToday}/${dailyQuota})۔ آج مزید ٹکٹ لاک نہیں کر سکتے۔`;
+  }
+
+  return {
+    todayPkt,
+    dailyQuota,
+    hasCap: true,
+    claimedToday,
+    solvedToday,
+    remainingClaims,
+    remainingSolves,
+    canClaim: !capReachedForClaim && !capReachedForSolve,
+    canSolve: !capReachedForSolve,
+    capReachedForClaim,
+    capReachedForSolve,
+    reasonEn,
+    reasonUr,
+  };
+}
+
+export function getNextDailyQuotaCounters(
+  staffUser: Pick<
+    UserAccount,
+    'dailySosQuota' | 'sosDailyQuotaDate' | 'sosClaimedTodayCount' | 'sosSolvedTodayCount'
+  >,
+  action: 'claim' | 'solve',
+  nowMs: number = Date.now()
+): {
+  sosDailyQuotaDate: string;
+  sosClaimedTodayCount: number;
+  sosSolvedTodayCount: number;
+} {
+  const cap = evaluateDailyQuotaCap(staffUser, nowMs);
+  return {
+    sosDailyQuotaDate: cap.todayPkt,
+    sosClaimedTodayCount: cap.claimedToday + (action === 'claim' ? 1 : 0),
+    sosSolvedTodayCount: cap.solvedToday + (action === 'solve' ? 1 : 0),
+  };
+}
+
 export function getUserMessageDeliveryStatus(
   ticket: SupportTicket,
   msg: SupportTicketMessage
@@ -404,8 +702,8 @@ export function getUserMessageDeliveryStatus(
     ticket.seenByStaff === true ||
     Boolean(ticket.seenByStaffAt) ||
     ticket.read === true ||
-    Boolean(ticket.assignedStaffId) ||
-    ticket.status === 'resolved'
+    Boolean(getTicketOwnerStaffId(ticket)) ||
+    isTicketSolvedStatus(ticket.status)
   ) {
     return 'seen';
   }
@@ -427,32 +725,32 @@ export interface StaffTicketAccessEvaluation {
 }
 
 /**
- * Enforces Immediate Lock-on-Open Staff Ownership:
- * - Unassigned open ticket: any active staff member can click "Open", which IMMEDIATELY locks
- *   the ticket to that staff member's ID/name and moves it under "My Locked".
- * - Locked ticket: ONLY the locking staff member can open the isolated chat, mark seen,
- *   send replies, and click "Mark as Solved" (+Rs. 50 once).
- * - Other staff members see "Locked by [Staff Name]" and are STRICTLY blocked from opening,
- *   replying to, or taking over the ticket.
+ * Enforces Exclusive First-Claim Lock & Strict Staff-to-Staff Privacy:
+ * - Broadcast unassigned open ticket: any active, non-suspended, non-blocked staff member
+ *   within their PKT daily quota cap can click "Lock / Claim" atomically.
+ * - Locked ticket: ONLY the claiming staff member can open the isolated chat, mark seen,
+ *   send replies, and click "Mark as Solved".
+ * - Strict privacy: NEVER exposes another staff member's name, ID, email, or stats to staff.
  * - Admin retains full oversight to unlock or reassign any non-resolved ticket if needed.
  */
 export function evaluateStaffTicketAccess(
   ticket: SupportTicket,
   actor: Pick<UserAccount, 'id' | 'role'>
 ): StaffTicketAccessEvaluation {
-  const isSolved = ticket.status === 'resolved';
-  const assignedId = (ticket.assignedStaffId || '').trim();
-  const assignedKey = assignedId.toLowerCase();
+  const isSolved = isTicketSolvedStatus(ticket.status);
+  const ownerId = getTicketOwnerStaffId(ticket);
+  const ownerKey = ownerId.toLowerCase();
   const actorKey = (actor.id || '').trim().toLowerCase();
   const personalOwnerKey = (ticket.personalQuotaForStaffId || '').trim().toLowerCase();
   const isPersonalForOther = Boolean(
     personalOwnerKey && actor.role === 'staff' && actorKey && personalOwnerKey !== actorKey
   );
-  const ownerName = (ticket.assignedStaffName || ticket.assignedStaffEmail || 'another staff member').trim();
-  const isUnassigned = !assignedKey;
-  const isOwnedByMe = Boolean(assignedKey && actorKey && assignedKey === actorKey);
+  const isAdmin = actor.role === 'admin';
+  const adminOwnerName = (ticket.assignedStaffName || ticket.assignedStaffEmail || ownerId || 'Staff').trim();
+  const isUnassigned = !ownerKey;
+  const isOwnedByMe = Boolean(ownerKey && actorKey && ownerKey === actorKey);
   const isLockedToOther =
-    isPersonalForOther || Boolean(assignedKey && assignedKey !== actorKey && actor.role === 'staff');
+    isPersonalForOther || Boolean(ownerKey && ownerKey !== actorKey && actor.role === 'staff');
 
   if (isPersonalForOther) {
     return {
@@ -463,10 +761,10 @@ export function evaluateStaffTicketAccess(
       isLockedToOther: true,
       isUnassigned: false,
       isSolved,
-      lockedByLabelEn: 'Assigned to another staff schedule',
-      lockedByLabelUr: 'دوسرے اسٹاف کے کوٹہ میں تفویض شدہ',
-      lockReasonEn: 'This SOS ticket belongs to another staff member’s personal daily quota.',
-      lockReasonUr: 'یہ SOS ٹکٹ دوسرے اسٹاف ممبر کے ذاتی یومیہ کوٹہ سے متعلق ہے۔',
+      lockedByLabelEn: 'Assigned to another officer',
+      lockedByLabelUr: 'دوسرے افسر کو تفویض شدہ',
+      lockReasonEn: 'This SOS ticket is not available in your queue.',
+      lockReasonUr: 'یہ SOS ٹکٹ آپ کی قطار میں دستیاب نہیں ہے۔',
     };
   }
 
@@ -479,30 +777,49 @@ export function evaluateStaffTicketAccess(
       isLockedToOther: true,
       isUnassigned: false,
       isSolved,
-      lockedByLabelEn: `Locked by ${ownerName}`,
-      lockedByLabelUr: `${ownerName} کے پاس لاک ہے`,
-      lockReasonEn: `Locked by ${ownerName}. Other staff members cannot open or reply to this ticket.`,
-      lockReasonUr: `یہ ٹکٹ ${ownerName} کے پاس لاک ہے۔ دیگر اسٹاف اسے کھول یا جواب نہیں دے سکتے۔`,
+      lockedByLabelEn: 'Claimed by another officer',
+      lockedByLabelUr: 'دوسرے افسر نے حاصل کر لیا ہے',
+      lockReasonEn: 'This SOS ticket has already been claimed by another officer.',
+      lockReasonUr: 'یہ SOS ٹکٹ پہلے ہی دوسرے افسر نے لاک کر لیا ہے۔',
     };
   }
 
   if (isSolved) {
+    const solvedByMe =
+      isOwnedByMe ||
+      Boolean(
+        ticket.solvedByStaffId &&
+          actorKey &&
+          ticket.solvedByStaffId.trim().toLowerCase() === actorKey
+      );
     return {
-      canOpen: true,
+      canOpen: isAdmin || solvedByMe,
       canReply: false,
       canMarkSolved: false,
-      isOwnedByMe,
-      isLockedToOther: false,
+      isOwnedByMe: isOwnedByMe || solvedByMe,
+      isLockedToOther: !isAdmin && !solvedByMe && Boolean(ticket.solvedByStaffId),
       isUnassigned,
       isSolved: true,
-      lockedByLabelEn: assignedId ? `Solved by ${ticket.solvedByStaffName || ownerName}` : undefined,
-      lockedByLabelUr: assignedId ? `${ticket.solvedByStaffName || ownerName} نے حل کیا` : undefined,
+      lockedByLabelEn: isAdmin
+        ? ownerId
+          ? `Solved by ${ticket.solvedByStaffName || adminOwnerName}`
+          : undefined
+        : solvedByMe
+        ? 'Solved by You'
+        : undefined,
+      lockedByLabelUr: isAdmin
+        ? ownerId
+          ? `${ticket.solvedByStaffName || adminOwnerName} نے حل کیا`
+          : undefined
+        : solvedByMe
+        ? 'آپ نے حل کیا'
+        : undefined,
       lockReasonEn: 'This SOS conversation has already been marked as Solved.',
       lockReasonUr: 'یہ SOS مسئلہ پہلے ہی حل شدہ (Solved) قرار دیا جا چکا ہے۔',
     };
   }
 
-  // Unassigned ticket: active staff can click "Open" to claim & lock it immediately
+  // Unassigned broadcast ticket: active staff under quota cap can claim & lock it atomically
   if (isUnassigned) {
     return {
       canOpen: true,
@@ -515,7 +832,7 @@ export function evaluateStaffTicketAccess(
     };
   }
 
-  // Assigned/Locked to this staff member (or Admin supervising)
+  // Claimed/Locked to this staff member (or Admin supervising)
   return {
     canOpen: true,
     canReply: true,
@@ -524,8 +841,123 @@ export function evaluateStaffTicketAccess(
     isLockedToOther: false,
     isUnassigned: false,
     isSolved: false,
-    lockedByLabelEn: isOwnedByMe ? 'Locked to You' : `Locked by ${ownerName}`,
-    lockedByLabelUr: isOwnedByMe ? 'آپ کے نام لاک' : `${ownerName} کے پاس لاک ہے`,
+    lockedByLabelEn: isOwnedByMe ? 'Locked to You' : isAdmin ? `Locked by ${adminOwnerName}` : 'Claimed by another officer',
+    lockedByLabelUr: isOwnedByMe ? 'آپ کے نام لاک' : isAdmin ? `${adminOwnerName} کے پاس لاک ہے` : 'دوسرے افسر نے حاصل کر لیا ہے',
+  };
+}
+
+/**
+ * Evaluates whether a staff member can claim/lock a broadcast SOS ticket right now.
+ * Enforces active/not-suspended/not-blocked status, exclusive ownership, and strict PKT daily quota cap.
+ */
+export function evaluateClaimEligibility(
+  ticket: SupportTicket,
+  staffUser: Pick<
+    UserAccount,
+    | 'id'
+    | 'role'
+    | 'staffActive'
+    | 'status'
+    | 'dailySosQuota'
+    | 'sosDailyQuotaDate'
+    | 'sosClaimedTodayCount'
+    | 'sosSolvedTodayCount'
+  >,
+  nowMs: number = Date.now()
+): {
+  allowed: boolean;
+  isAlreadyMine: boolean;
+  isNewClaim: boolean;
+  quotaCap: StaffDailyQuotaCapStatus;
+  errorEn?: string;
+  errorUr?: string;
+} {
+  const quotaCap = evaluateDailyQuotaCap(staffUser, nowMs);
+
+  if (!staffUser || staffUser.role !== 'staff') {
+    return {
+      allowed: false,
+      isAlreadyMine: false,
+      isNewClaim: false,
+      quotaCap,
+      errorEn: 'Only active staff accounts can claim SOS tickets.',
+      errorUr: 'صرف فعال اسٹاف اکاؤنٹس ہی SOS ٹکٹ کلیم کر سکتے ہیں۔',
+    };
+  }
+  if (isStaffBlocked(staffUser)) {
+    return {
+      allowed: false,
+      isAlreadyMine: false,
+      isNewClaim: false,
+      quotaCap,
+      errorEn: 'Your staff account has been blocked by the Farm Admin.',
+      errorUr: 'آپ کا اسٹاف اکاؤنٹ ایڈمن نے بلاک کر دیا ہے۔',
+    };
+  }
+  if (isStaffSuspended(staffUser) || !isStaffAccountActive(staffUser)) {
+    return {
+      allowed: false,
+      isAlreadyMine: false,
+      isNewClaim: false,
+      quotaCap,
+      errorEn: 'Your ID is suspended. You cannot claim new SOS tickets.',
+      errorUr: 'آپ کی آئی ڈی معطل ہے۔ آپ نئے SOS ٹکٹ کلیم نہیں کر سکتے۔',
+    };
+  }
+
+  const access = evaluateStaffTicketAccess(ticket, staffUser);
+  if (access.isLockedToOther || !access.canOpen) {
+    return {
+      allowed: false,
+      isAlreadyMine: false,
+      isNewClaim: false,
+      quotaCap,
+      errorEn: 'This SOS ticket has already been claimed by another officer.',
+      errorUr: 'یہ SOS ٹکٹ پہلے ہی دوسرے افسر نے لاک کر لیا ہے۔',
+    };
+  }
+
+  if (access.isSolved) {
+    return {
+      allowed: access.isOwnedByMe,
+      isAlreadyMine: access.isOwnedByMe,
+      isNewClaim: false,
+      quotaCap,
+      errorEn: access.isOwnedByMe
+        ? undefined
+        : 'This SOS ticket has already been solved.',
+      errorUr: access.isOwnedByMe
+        ? undefined
+        : 'یہ SOS ٹکٹ پہلے ہی حل ہو چکا ہے۔',
+    };
+  }
+
+  if (access.isOwnedByMe) {
+    return {
+      allowed: true,
+      isAlreadyMine: true,
+      isNewClaim: false,
+      quotaCap,
+    };
+  }
+
+  // New claim on an unassigned broadcast ticket: enforce strict PKT daily quota cap
+  if (!quotaCap.canClaim) {
+    return {
+      allowed: false,
+      isAlreadyMine: false,
+      isNewClaim: false,
+      quotaCap,
+      errorEn: quotaCap.reasonEn || 'Daily SOS quota cap reached.',
+      errorUr: quotaCap.reasonUr || 'آج کا یومیہ SOS کوٹہ مکمل ہو چکا ہے۔',
+    };
+  }
+
+  return {
+    allowed: true,
+    isAlreadyMine: false,
+    isNewClaim: true,
+    quotaCap,
   };
 }
 
@@ -553,7 +985,7 @@ export function evaluateAdminTicketUnlockOrReassign(
     };
   }
 
-  if (ticket.status === 'resolved') {
+  if (isTicketSolvedStatus(ticket.status)) {
     return {
       allowed: false,
       mode,
@@ -563,7 +995,7 @@ export function evaluateAdminTicketUnlockOrReassign(
   }
 
   if (mode === 'unlock') {
-    if (!ticket.assignedStaffId) {
+    if (!getTicketOwnerStaffId(ticket)) {
       return {
         allowed: false,
         mode,
@@ -587,14 +1019,16 @@ export function evaluateAdminTicketUnlockOrReassign(
 }
 
 /**
- * Evaluates strict single-credit eligibility for the Rs. 50 SOS Solved Bonus:
- * - Credited ONLY to the assigned locking staff member
- * - Credited ONLY once (blocked forever once sosBonusPaid === true or status === 'resolved')
+ * Evaluates strict single-credit eligibility for the configured SOS Solved Bonus:
+ * - Credited ONLY to the claiming/assigned locking staff member
+ * - Credited ONLY once (blocked forever once rewarded === true, sosBonusPaid === true, or status is 'resolved'/'solved')
+ * - Enforces strict PKT daily quota cap when `dailyQuotaCap` is provided and `dailySosQuota > 0`
  */
 export function evaluateSosSolvedBonusEligibility(
   ticket: SupportTicket,
   staffUserId: string,
-  configuredRewardRatePkr?: number
+  configuredRewardRatePkr?: number,
+  dailyQuotaCap?: StaffDailyQuotaCapStatus
 ): {
   eligible: boolean;
   bonusPkr: number;
@@ -602,29 +1036,29 @@ export function evaluateSosSolvedBonusEligibility(
   errorUr?: string;
 } {
   const effectiveRate = resolveStaffSosRewardRate({ sosRewardRate: configuredRewardRatePkr });
-  const assignedId = (ticket.assignedStaffId || '').trim();
-  const assignedKey = assignedId.toLowerCase();
+  const ownerId = getTicketOwnerStaffId(ticket);
+  const ownerKey = ownerId.toLowerCase();
   const staffKey = (staffUserId || '').trim().toLowerCase();
 
-  if (!assignedKey) {
+  if (!ownerKey) {
     return {
       eligible: false,
       bonusPkr: 0,
-      errorEn: 'Open and lock this SOS ticket first before marking it as Solved.',
-      errorUr: 'مسئلہ حل شدہ قرار دینے سے پہلے اس ٹکٹ کو کھول کر اپنے نام لاک کریں۔',
+      errorEn: 'Claim and lock this SOS ticket first before marking it as Solved.',
+      errorUr: 'مسئلہ حل شدہ قرار دینے سے پہلے اس ٹکٹ کو اپنے نام لاک کریں۔',
     };
   }
 
-  if (assignedKey !== staffKey) {
+  if (ownerKey !== staffKey) {
     return {
       eligible: false,
       bonusPkr: 0,
-      errorEn: `Only the assigned staff member (${ticket.assignedStaffName || assignedId}) can mark this ticket as Solved.`,
-      errorUr: `صرف متعلقہ اسٹاف ممبر (${ticket.assignedStaffName || assignedId}) ہی اس ٹکٹ کو حل شدہ قرار دے سکتا ہے۔`,
+      errorEn: 'Only the officer who claimed this ticket can mark it as Solved.',
+      errorUr: 'صرف وہی افسر جس نے یہ ٹکٹ لاک کیا ہے اسے حل شدہ قرار دے سکتا ہے۔',
     };
   }
 
-  if (ticket.sosBonusPaid === true || ticket.status === 'resolved') {
+  if (ticket.rewarded === true || ticket.sosBonusPaid === true || isTicketSolvedStatus(ticket.status)) {
     const paidAmount =
       Number(ticket.sosBonusAmountPkr) > 0
         ? Math.round(Number(ticket.sosBonusAmountPkr))
@@ -634,6 +1068,15 @@ export function evaluateSosSolvedBonusEligibility(
       bonusPkr: 0,
       errorEn: `This ticket is already Solved and the Rs. ${paidAmount} SOS bonus has already been credited once.`,
       errorUr: `یہ ٹکٹ پہلے ہی حل شدہ ہے اور ${paidAmount} روپے SOS بونس ایک بار دیا جا چکا ہے۔`,
+    };
+  }
+
+  if (dailyQuotaCap && dailyQuotaCap.hasCap && !dailyQuotaCap.canSolve) {
+    return {
+      eligible: false,
+      bonusPkr: 0,
+      errorEn: dailyQuotaCap.reasonEn || 'Daily SOS solve quota cap reached.',
+      errorUr: dailyQuotaCap.reasonUr || 'آج کا یومیہ SOS حل کرنے کا کوٹہ مکمل ہو چکا ہے۔',
     };
   }
 

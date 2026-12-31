@@ -75,6 +75,7 @@ import {
   apiSubscribeStaffMembers,
   apiGetAdminAgencyRequests,
   apiAdminUnlockOrReassignTicket,
+  apiProcessTicketSlaBreach,
   apiSyncSosEvaluationQueue,
   apiSyncAllPersonalStaffQuotas,
   apiSubscribeAllStaffVerifications,
@@ -83,6 +84,7 @@ import {
   apiGetAllStaffVerifications,
   getFriendlyErrorMessage,
 } from '../services/api';
+import { evaluateTicketSlaStatus, formatSlaCountdown } from '../utils/staffRules';
 import { getNextEvaluationCheckDelayMs } from '../utils/sosEvalQueue';
 import { normalizeParticipantKey } from '../utils/staffInboxUtils';
 import { AppConfigVersionDoc } from '../utils/smartConfigCache';
@@ -697,6 +699,58 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
       window.clearInterval(intervalId);
     };
   }, [adminUser, staffMembers.length, activeTab, loadTabData]);
+
+  // Real-time 3-minute SOS reply SLA watch for active Admin sessions (checks loaded tickets in memory)
+  const adminSlaInFlightRef = useRef<Set<string>>(new Set());
+  const ticketsRef = useRef<SupportTicket[]>([]);
+  useEffect(() => {
+    ticketsRef.current = tickets;
+  }, [tickets]);
+  const [adminSlaNowMs, setAdminSlaNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!adminUser?.id || adminUser.role !== 'admin') return;
+    let cancelled = false;
+
+    const runSlaCheck = () => {
+      if (cancelled) return;
+      const nowMs = Date.now();
+      setAdminSlaNowMs(nowMs);
+      for (const tkt of ticketsRef.current) {
+        if (adminSlaInFlightRef.current.has(tkt.id)) continue;
+        const sla = evaluateTicketSlaStatus(tkt, nowMs);
+        if (!sla.shouldTriggerBreach) continue;
+        adminSlaInFlightRef.current.add(tkt.id);
+        apiProcessTicketSlaBreach(tkt.id)
+          .then((res) => {
+            if (cancelled || !res.breached) return;
+            if (res.updatedTicket) {
+              setTickets((prev) =>
+                prev.map((item) => (item.id === res.updatedTicket!.id ? res.updatedTicket! : item))
+              );
+            }
+            if (res.updatedStaffUser) {
+              setStaffMembers((prev) =>
+                prev.map((s) => (s.id === res.updatedStaffUser!.id ? res.updatedStaffUser! : s))
+              );
+            }
+            if (activeTab === 'manage_staff' || activeTab === 'sos_inbox') {
+              loadTabData(activeTab, true);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            adminSlaInFlightRef.current.delete(tkt.id);
+          });
+      }
+    };
+
+    const intervalId = window.setInterval(runSlaCheck, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [adminUser?.id, adminUser?.role, activeTab, loadTabData]);
 
   // Bounded real-time listeners for Admin Alerts & Capital Exit Notices (surfaces existing active notices + live submissions/cancellations immediately)
   useEffect(() => {
@@ -4762,7 +4816,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                             className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
                               tkt.status === 'open'
                                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                                : tkt.status === 'in_progress'
+                                : tkt.status === 'locked' || tkt.status === 'in_progress'
                                 ? 'bg-sky-500/20 text-sky-200 border border-sky-400/45'
                                 : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                             }`}
@@ -4771,6 +4825,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                               ? isUr
                                 ? 'کھلا ٹکٹ'
                                 : 'Open Ticket'
+                              : tkt.status === 'locked'
+                              ? isUr
+                                ? 'لاک شدہ'
+                                : 'Locked'
                               : tkt.status === 'in_progress'
                               ? isUr
                                 ? 'زیر کارروائی'
@@ -4781,7 +4839,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                           </span>
 
                           {/* Staff Lock Badge */}
-                          {tkt.assignedStaffId && tkt.status !== 'resolved' && (
+                          {(tkt.lockedByStaffId || tkt.assignedStaffId) &&
+                            tkt.status !== 'resolved' &&
+                            tkt.status !== 'solved' && (
                             <span
                               data-testid={`admin-sos-locked-badge-${tkt.id}`}
                               className="inline-flex items-center gap-1 rounded-full border border-[#d4af37]/50 bg-[#d4af37]/15 px-2.5 py-0.5 text-[10px] font-black text-[#f3df88]"
@@ -4794,6 +4854,35 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ adminUser, lang, farmP
                               </span>
                             </span>
                           )}
+
+                          {/* 3-Minute SLA Status Badge */}
+                          {(() => {
+                            const sla = evaluateTicketSlaStatus(tkt, adminSlaNowMs);
+                            if (sla.urgency === 'none' || sla.urgency === 'met') return null;
+                            return (
+                              <span
+                                data-testid={`admin-sos-sla-badge-${tkt.id}`}
+                                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-black font-mono ${
+                                  sla.isBreached
+                                    ? 'border-rose-500/60 bg-rose-950/75 text-rose-200'
+                                    : sla.urgency === 'critical'
+                                    ? 'border-rose-400/60 bg-rose-950/65 text-rose-200 animate-pulse'
+                                    : sla.urgency === 'warning'
+                                    ? 'border-amber-400/55 bg-amber-950/60 text-amber-200'
+                                    : 'border-emerald-400/45 bg-emerald-950/50 text-emerald-200'
+                                }`}
+                              >
+                                <Clock className="h-3 w-3" />
+                                <span>
+                                  {sla.isBreached
+                                    ? isUr
+                                      ? 'SLA خلاف ورزی'
+                                      : 'SLA Breached'
+                                    : `SLA ${formatSlaCountdown(sla.remainingSeconds)}`}
+                                </span>
+                              </span>
+                            );
+                          })()}
                         </div>
 
                         <p className="text-xs text-[#f4efe6]/60">

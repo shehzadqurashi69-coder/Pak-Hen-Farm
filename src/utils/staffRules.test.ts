@@ -11,6 +11,10 @@ import {
   normalizeTicketMessages,
   getUserMessageDeliveryStatus,
   evaluateStaffTicketAccess,
+  evaluateClaimEligibility,
+  evaluateDailyQuotaCap,
+  getNextDailyQuotaCounters,
+  isTicketSolvedStatus,
   evaluateSosSolvedBonusEligibility,
   evaluateAdminTicketUnlockOrReassign,
   STAFF_MIN_WITHDRAWAL_PKR,
@@ -25,6 +29,14 @@ import {
   isStaffSuspended,
   isStaffBlocked,
   validateStaffManagementSettingsInput,
+  SOS_REPLY_SLA_MS,
+  SOS_AUTO_SUSPEND_REASON,
+  computeResponseDeadlineAt,
+  hasStaffOrAdminReply,
+  evaluateTicketSlaStatus,
+  formatSlaCountdown,
+  shouldReleaseTicketOnStaffSuspend,
+  isAutoSuspendedForSla,
 } from './staffRules';
 import { SupportTicket } from '../types/farm';
 
@@ -135,14 +147,16 @@ test('4. Immediate Lock-on-Open blocks other staff from opening, replying, or ta
   assert.equal(accessAAfter.isLockedToOther, false);
   assert.equal(accessAAfter.lockedByLabelEn, 'Locked to You');
 
-  // Staff B MUST see "Locked by Ayesha Staff" and is STRICTLY blocked from opening, replying, or solving!
+  // Staff B is STRICTLY blocked from opening, replying, or solving AND must NEVER see Staff A's name/email/ID!
   const accessBAfter = evaluateStaffTicketAccess(lockedTicket, { id: 'STF-B', role: 'staff' });
   assert.equal(accessBAfter.isOwnedByMe, false);
   assert.equal(accessBAfter.isLockedToOther, true);
   assert.equal(accessBAfter.canOpen, false);
   assert.equal(accessBAfter.canReply, false);
   assert.equal(accessBAfter.canMarkSolved, false);
-  assert.equal(accessBAfter.lockedByLabelEn, 'Locked by Ayesha Staff');
+  assert.equal(accessBAfter.lockedByLabelEn, 'Claimed by another officer');
+  assert.ok(!(accessBAfter.lockedByLabelEn || '').includes('Ayesha'));
+  assert.ok(!(accessBAfter.lockReasonEn || '').includes('Ayesha'));
 });
 
 test('5. Rs. 50 SOS Bonus Wallet credit is strictly assigned-staff-only and strictly idempotent (never double-credited)', () => {
@@ -493,5 +507,277 @@ test('11. Personal quota tickets cannot be opened by other staff members', () =>
   assert.equal(ownerAccess.isLockedToOther, false);
 });
 
+test('12. Strict PKT daily quota cap blocks BOTH new claims and solves once reached, and resets next PKT day', () => {
+  const day1Ms = Date.parse('2026-12-30T15:00:00+05:00');
+  const day2Ms = Date.parse('2026-12-31T00:05:00+05:00'); // 00:05 PKT next day
 
+  const cappedStaff = {
+    id: 'STF-CAP',
+    role: 'staff' as const,
+    staffActive: true,
+    status: 'active' as const,
+    dailySosQuota: 20,
+    sosDailyQuotaDate: '2026-12-30',
+    sosClaimedTodayCount: 19,
+    sosSolvedTodayCount: 19,
+  };
 
+  // At 19/20, staff CAN claim and solve one last ticket
+  const beforeCap = evaluateDailyQuotaCap(cappedStaff, day1Ms);
+  assert.equal(beforeCap.hasCap, true);
+  assert.equal(beforeCap.canClaim, true);
+  assert.equal(beforeCap.canSolve, true);
+  assert.equal(beforeCap.remainingClaims, 1);
+
+  const openHelloTicket: SupportTicket = {
+    id: 'SOS-HELLO-1',
+    userId: 'U-10',
+    userName: 'Bilal',
+    userEmail: 'bilal@gmail.com',
+    userPhone: '03009998888',
+    subject: 'SOS',
+    message: 'hello',
+    status: 'open',
+    broadcastPool: true,
+    createdAt: '2026-12-30T10:00:00Z',
+  };
+
+  const claimLast = evaluateClaimEligibility(openHelloTicket, cappedStaff, day1Ms);
+  assert.equal(claimLast.allowed, true);
+  assert.equal(claimLast.isNewClaim, true);
+
+  // Increment to 20/20 claimed -> new claims are strictly BLOCKED
+  const afterClaimCounters = getNextDailyQuotaCounters(cappedStaff, 'claim', day1Ms);
+  assert.equal(afterClaimCounters.sosClaimedTodayCount, 20);
+  const fullClaimStaff = { ...cappedStaff, ...afterClaimCounters };
+  const blockedClaim = evaluateClaimEligibility(openHelloTicket, fullClaimStaff, day1Ms);
+  assert.equal(blockedClaim.allowed, false);
+  assert.ok((blockedClaim.errorEn || '').includes('20/20'));
+
+  // At 20/20 claimed & 19/20 solved, staff can still solve the already-claimed 20th ticket
+  const ownedTicket: SupportTicket = {
+    ...openHelloTicket,
+    status: 'locked',
+    lockedByStaffId: 'STF-CAP',
+    lockedByStaffIdLower: 'stf-cap',
+  };
+  const capFor20thSolve = evaluateDailyQuotaCap(fullClaimStaff, day1Ms);
+  assert.equal(capFor20thSolve.canSolve, true);
+  assert.equal(
+    evaluateSosSolvedBonusEligibility(ownedTicket, 'STF-CAP', 50, capFor20thSolve).eligible,
+    true
+  );
+
+  // Once 20/20 solved -> BOTH claiming AND solving further tickets are BLOCKED for the day
+  const fullSolveStaff = {
+    ...fullClaimStaff,
+    ...getNextDailyQuotaCounters(fullClaimStaff, 'solve', day1Ms),
+  };
+  const afterCap = evaluateDailyQuotaCap(fullSolveStaff, day1Ms);
+  assert.equal(afterCap.canClaim, false);
+  assert.equal(afterCap.canSolve, false);
+  assert.equal(
+    evaluateSosSolvedBonusEligibility(ownedTicket, 'STF-CAP', 50, afterCap).eligible,
+    false
+  );
+
+  // Next PKT calendar day resets counters cleanly to 0/20
+  const nextDayCap = evaluateDailyQuotaCap(fullSolveStaff, day2Ms);
+  assert.equal(nextDayCap.todayPkt, '2026-12-31');
+  assert.equal(nextDayCap.claimedToday, 0);
+  assert.equal(nextDayCap.solvedToday, 0);
+  assert.equal(nextDayCap.canClaim, true);
+  assert.equal(nextDayCap.canSolve, true);
+
+  // Global Pool (dailySosQuota === 0) remains uncapped
+  const globalStaff = { ...fullSolveStaff, dailySosQuota: 0 };
+  const globalCap = evaluateDailyQuotaCap(globalStaff, day1Ms);
+  assert.equal(globalCap.hasCap, false);
+  assert.equal(globalCap.canClaim, true);
+  assert.equal(globalCap.canSolve, true);
+});
+
+test('13. First-claim lock prevents second officer and rewarded flag strictly prevents double pay', () => {
+  const staffA = {
+    id: 'STF-FIRST',
+    role: 'staff' as const,
+    staffActive: true,
+    status: 'active' as const,
+    dailySosQuota: 0,
+  };
+  const staffB = {
+    id: 'STF-SECOND',
+    role: 'staff' as const,
+    staffActive: true,
+    status: 'active' as const,
+    dailySosQuota: 0,
+  };
+
+  const lockedByA: SupportTicket = {
+    id: 'SOS-RACE-1',
+    userId: 'U-99',
+    userName: 'Usman',
+    userEmail: 'usman@gmail.com',
+    userPhone: '03011112222',
+    subject: 'SOS',
+    message: 'hello',
+    status: 'locked',
+    broadcastPool: true,
+    lockedByStaffId: 'STF-FIRST',
+    lockedByStaffIdLower: 'stf-first',
+    createdAt: '2026-12-30T10:00:00Z',
+  };
+
+  assert.equal(evaluateClaimEligibility(lockedByA, staffA).allowed, true);
+  assert.equal(evaluateClaimEligibility(lockedByA, staffA).isNewClaim, false);
+  const secondTry = evaluateClaimEligibility(lockedByA, staffB);
+  assert.equal(secondTry.allowed, false);
+  assert.ok(!(secondTry.errorEn || '').includes('STF-FIRST'));
+
+  // Once rewarded=true or status='solved'/'resolved', bonus is strictly blocked forever
+  assert.equal(isTicketSolvedStatus('solved'), true);
+  assert.equal(isTicketSolvedStatus('resolved'), true);
+  assert.equal(isTicketSolvedStatus('locked'), false);
+
+  const rewardedTicket: SupportTicket = {
+    ...lockedByA,
+    status: 'solved',
+    rewarded: true,
+    sosBonusPaid: false,
+    sosBonusAmountPkr: 100,
+  };
+  const replay = evaluateSosSolvedBonusEligibility(rewardedTicket, 'STF-FIRST', 100);
+  assert.equal(replay.eligible, false);
+  assert.equal(replay.bonusPkr, 0);
+});
+
+test('14. 3-minute SOS reply SLA computes +180s deadline, guards legacy/replied/breached tickets, and formats MM:SS', () => {
+  const baseIso = '2026-12-31T10:00:00.000Z';
+  const baseMs = Date.parse(baseIso);
+  const deadlineIso = computeResponseDeadlineAt(baseIso);
+  assert.equal(Date.parse(deadlineIso) - baseMs, SOS_REPLY_SLA_MS);
+  assert.equal(SOS_REPLY_SLA_MS, 180_000);
+
+  // Legacy ticket without responseDeadlineAt NEVER breaches or suspends
+  const legacyTicket: SupportTicket = {
+    id: 'SOS-LEGACY-1',
+    userId: 'U-1',
+    userName: 'Ali',
+    userEmail: 'ali@gmail.com',
+    userPhone: '03001112222',
+    subject: 'Old',
+    message: 'hello',
+    status: 'open',
+    createdAt: baseIso,
+  };
+  const legacySla = evaluateTicketSlaStatus(legacyTicket, baseMs + 600_000);
+  assert.equal(legacySla.hasDeadline, false);
+  assert.equal(legacySla.shouldTriggerBreach, false);
+  assert.equal(legacySla.shouldSuspendStaff, false);
+
+  // Active claimed ticket ticks safely -> warning (<=60s) -> critical (<=30s) -> breached (>=180s)
+  const claimedTicket: SupportTicket = {
+    ...legacyTicket,
+    id: 'SOS-SLA-1',
+    status: 'locked',
+    claimedAt: baseIso,
+    lockedByStaffId: 'STF-LATE',
+    responseDeadlineAt: deadlineIso,
+  };
+
+  const safeSla = evaluateTicketSlaStatus(claimedTicket, baseMs + 30_000);
+  assert.equal(safeSla.urgency, 'safe');
+  assert.equal(formatSlaCountdown(safeSla.remainingSeconds), '02:30');
+  assert.equal(safeSla.shouldTriggerBreach, false);
+
+  const warnSla = evaluateTicketSlaStatus(claimedTicket, baseMs + 130_000);
+  assert.equal(warnSla.urgency, 'warning');
+  assert.equal(formatSlaCountdown(warnSla.remainingSeconds), '00:50');
+
+  const critSla = evaluateTicketSlaStatus(claimedTicket, baseMs + 165_000);
+  assert.equal(critSla.urgency, 'critical');
+  assert.equal(formatSlaCountdown(critSla.remainingSeconds), '00:15');
+
+  const breachedSla = evaluateTicketSlaStatus(claimedTicket, baseMs + 180_000);
+  assert.equal(breachedSla.isBreached, true);
+  assert.equal(breachedSla.shouldTriggerBreach, true);
+  assert.equal(breachedSla.shouldSuspendStaff, true);
+  assert.equal(breachedSla.responsibleStaffId, 'STF-LATE');
+
+  // Idempotent guard: already breached ticket NEVER triggers a duplicate breach or suspend
+  const alreadyBreached: SupportTicket = {
+    ...claimedTicket,
+    sla_breached: true,
+    slaBreachedAt: new Date(baseMs + 180_000).toISOString(),
+  };
+  const repeatSla = evaluateTicketSlaStatus(alreadyBreached, baseMs + 300_000);
+  assert.equal(repeatSla.isBreached, true);
+  assert.equal(repeatSla.shouldTriggerBreach, false);
+  assert.equal(repeatSla.shouldSuspendStaff, false);
+
+  // Unclaimed ticket past deadline breaches ticket ONLY (does NOT suspend any staff)
+  const unclaimedTicket: SupportTicket = {
+    ...legacyTicket,
+    id: 'SOS-UNCLAIMED-1',
+    responseDeadlineAt: deadlineIso,
+  };
+  const unclaimedBreach = evaluateTicketSlaStatus(unclaimedTicket, baseMs + 200_000);
+  assert.equal(unclaimedBreach.shouldTriggerBreach, true);
+  assert.equal(unclaimedBreach.shouldSuspendStaff, false);
+  assert.equal(unclaimedBreach.responsibleStaffId, null);
+
+  // Replied ticket stops SLA cleanly
+  const repliedTicket: SupportTicket = {
+    ...claimedTicket,
+    firstStaffRepliedAt: new Date(baseMs + 60_000).toISOString(),
+  };
+  assert.equal(hasStaffOrAdminReply(repliedTicket), true);
+  const metSla = evaluateTicketSlaStatus(repliedTicket, baseMs + 300_000);
+  assert.equal(metSla.slaMet, true);
+  assert.equal(metSla.shouldTriggerBreach, false);
+  assert.equal(metSla.urgency, 'met');
+});
+
+test('15. Auto-suspend detection and stuck unreplied ticket release work accurately', () => {
+  const autoSuspended = {
+    status: 'suspended' as const,
+    staffActive: false,
+    suspendedReason: SOS_AUTO_SUSPEND_REASON,
+    statusReason: SOS_AUTO_SUSPEND_REASON,
+  };
+  assert.equal(isAutoSuspendedForSla(autoSuspended), true);
+  assert.equal(
+    isAutoSuspendedForSla({ status: 'active' as const, staffActive: true, suspendedReason: '' }),
+    false
+  );
+
+  const stuckUnreplied: SupportTicket = {
+    id: 'SOS-STUCK-1',
+    userId: 'U-1',
+    userName: 'Ali',
+    userEmail: 'ali@gmail.com',
+    userPhone: '03001112222',
+    subject: 'Help',
+    message: 'hello',
+    status: 'locked',
+    lockedByStaffId: 'STF-LATE',
+    createdAt: '2026-12-31T10:00:00.000Z',
+  };
+  const alreadyReplied: SupportTicket = {
+    ...stuckUnreplied,
+    id: 'SOS-REPLIED-1',
+    status: 'in_progress',
+    staffReply: 'Checking now',
+    repliedAt: '2026-12-31T10:01:00.000Z',
+  };
+  const alreadySolved: SupportTicket = {
+    ...stuckUnreplied,
+    id: 'SOS-SOLVED-1',
+    status: 'resolved',
+  };
+
+  assert.equal(shouldReleaseTicketOnStaffSuspend(stuckUnreplied, 'STF-LATE'), true);
+  assert.equal(shouldReleaseTicketOnStaffSuspend(stuckUnreplied, 'STF-OTHER'), false);
+  assert.equal(shouldReleaseTicketOnStaffSuspend(alreadyReplied, 'STF-LATE'), false);
+  assert.equal(shouldReleaseTicketOnStaffSuspend(alreadySolved, 'STF-LATE'), false);
+});

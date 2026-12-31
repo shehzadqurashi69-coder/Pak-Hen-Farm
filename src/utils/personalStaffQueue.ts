@@ -20,7 +20,12 @@ import {
   SOS_EVAL_PERSONAS,
   getPktDateString,
 } from './sosEvalQueue';
-import { isStaffAccountActive, normalizeDailySosQuota } from './staffRules';
+import {
+  computeResponseDeadlineAt,
+  isStaffAccountActive,
+  isTicketSolvedStatus,
+  normalizeDailySosQuota,
+} from './staffRules';
 
 export const PERSONAL_QUOTA_WINDOW_START_HOUR_PKT = 11; // 11:00 AM PKT
 export const PERSONAL_QUOTA_WINDOW_END_HOUR_PKT = 23; // 11:00 PM PKT
@@ -342,6 +347,8 @@ export function buildPersonalQuotaSupportTicket(params: {
     seenByStaff: false,
     createdAt: params.createdAtIso,
     lastActivityAt: params.createdAtIso,
+    responseDeadlineAt: computeResponseDeadlineAt(params.createdAtIso),
+    sla_breached: false,
     // Strictly assigned to this staff member so zero cross-staff exposure is possible
     assignedStaffId: params.staffUser.id,
     assignedStaffName: staffDisplayName,
@@ -377,6 +384,11 @@ export function isTicketOwnedByStaff(
     return true;
   }
 
+  const lockedId = normalizeStaffKey(ticket.lockedByStaffIdLower || ticket.lockedByStaffId);
+  if (lockedId && myKeys.has(lockedId)) {
+    return true;
+  }
+
   const assignedId = normalizeStaffKey(ticket.assignedStaffId);
   const assignedEmail = normalizeStaffKey(ticket.assignedStaffEmailLower || ticket.assignedStaffEmail);
   if ((assignedId && myKeys.has(assignedId)) || (assignedEmail && myKeys.has(assignedEmail))) {
@@ -392,10 +404,13 @@ export function isTicketOwnedByStaff(
 }
 
 /**
- * Strict Staff-to-Staff Privacy Filter:
- * - A staff member NEVER sees any ticket owned by, assigned to, locked by, or solved by another staff member.
- * - If `dailySosQuota > 0`: staff sees ONLY tickets strictly assigned/belonging to themselves.
- * - If `dailySosQuota === 0`: staff sees their own assigned/solved tickets PLUS truly unassigned Global Pool tickets.
+ * Shared First-Claim Broadcast Pool + Strict Staff-to-Staff Privacy Filter:
+ * - A staff member NEVER sees any ticket owned by, claimed/locked by, assigned to,
+ *   or solved by another staff member.
+ * - Truly unassigned open/broadcast SOS tickets (including short messages like "hello")
+ *   are visible to ALL active, non-suspended, non-blocked staff queues until claimed
+ *   (regardless of `dailySosQuota`). Once claimed by one officer, it immediately leaves
+ *   every other officer's queue.
  */
 export function isTicketVisibleToStaff(
   ticket: SupportTicket,
@@ -414,6 +429,11 @@ export function isTicketVisibleToStaff(
     );
   }
 
+  const lockedId = normalizeStaffKey(ticket.lockedByStaffIdLower || ticket.lockedByStaffId);
+  if (lockedId) {
+    return myKeys.has(lockedId);
+  }
+
   const assignedId = normalizeStaffKey(ticket.assignedStaffId);
   const assignedEmail = normalizeStaffKey(ticket.assignedStaffEmailLower || ticket.assignedStaffEmail);
   if (assignedId || assignedEmail) {
@@ -427,12 +447,8 @@ export function isTicketVisibleToStaff(
     return myKeys.has(solvedId);
   }
 
-  // Truly unassigned Global Pool ticket: visible ONLY when staff has dailySosQuota === 0
-  const hasPersonalQuota = normalizeDailySosQuota(staffUser.dailySosQuota) > 0;
-  if (hasPersonalQuota) {
-    return false;
-  }
-  return ticket.status !== 'resolved';
+  // Truly unassigned open broadcast SOS ticket: visible to ALL active staff until claimed
+  return !isTicketSolvedStatus(ticket.status);
 }
 
 export function getNextPersonalQuotaCheckDelayMs(

@@ -195,6 +195,17 @@ import {
   calculateStaffInviteCommission,
   normalizeTicketMessages,
   evaluateStaffTicketAccess,
+  evaluateClaimEligibility,
+  evaluateDailyQuotaCap,
+  getNextDailyQuotaCounters,
+  getTicketPktDateKey,
+  isTicketSolvedStatus,
+  SOS_AUTO_SUSPEND_REASON,
+  computeResponseDeadlineAt,
+  evaluateTicketSlaStatus,
+  getTicketOwnerStaffId,
+  hasStaffOrAdminReply,
+  shouldReleaseTicketOnStaffSuspend,
   evaluateSosSolvedBonusEligibility,
   evaluateAdminTicketUnlockOrReassign,
   StaffPayoutMethod,
@@ -845,12 +856,17 @@ function buildStaffTicketQueries(
 
   const queries = [
     query(ticketsRef, where('personalQuotaForStaffId', '==', rawId), limit(bounded)),
+    query(ticketsRef, where('lockedByStaffId', '==', rawId), limit(bounded)),
     query(ticketsRef, where('assignedStaffId', '==', rawId), limit(bounded)),
     query(ticketsRef, where('solvedByStaffId', '==', rawId), limit(bounded)),
+    // Broadcast Pool: ALL active staff see unassigned open SOS tickets (including short messages like "hello")
+    // until claimed by the first officer. Once claimed, `isTicketVisibleToStaff` immediately hides it from others.
+    query(ticketsRef, where('status', '==', 'open'), limit(bounded)),
   ];
 
   const idLower = normalizeStaffKey(rawId);
   if (idLower) {
+    queries.push(query(ticketsRef, where('lockedByStaffIdLower', '==', idLower), limit(bounded)));
     queries.push(query(ticketsRef, where('solvedByStaffIdLower', '==', idLower), limit(bounded)));
   }
 
@@ -860,11 +876,6 @@ function buildStaffTicketQueries(
   }
   if (rawEmail) {
     queries.push(query(ticketsRef, where('assignedStaffEmail', '==', rawEmail), limit(bounded)));
-  }
-
-  // Global Pool tickets are queried ONLY when this staff member has dailySosQuota === 0
-  if (normalizeDailySosQuota(staffUser.dailySosQuota) === 0) {
-    queries.push(query(ticketsRef, where('status', '==', 'open'), limit(bounded)));
   }
 
   return queries;
@@ -2372,7 +2383,13 @@ export async function cloudCreateTicket(
     subject: cleanSubject,
     message: cleanMessage,
     status: 'open',
+    broadcastPool: true,
+    rewarded: false,
+    sosBonusPaid: false,
     createdAt: nowIso,
+    responseDeadlineAt: computeResponseDeadlineAt(nowIso),
+    sla_breached: false,
+    slaCleared: false,
     read: false,
     messages: [initialMsg],
     seenByStaff: false,
@@ -4853,17 +4870,21 @@ export async function cloudUpdateStaffStatus(
   if (existing.role !== 'staff') {
     throw new Error('Target account is not a staff member.');
   }
+  const nowIso = new Date().toISOString();
   const patch = {
     staffActive: active,
     status: active ? ('active' as const) : ('suspended' as const),
-    statusUpdatedAt: new Date().toISOString(),
+    statusUpdatedAt: nowIso,
     statusUpdatedBy: adminUser.email || adminUser.id,
-    ...(active ? { statusReason: '' } : {}),
+    ...(active
+      ? { statusReason: '', suspendedReason: '', suspendedAt: null }
+      : { suspendedAt: nowIso, suspendedReason: existing.suspendedReason || 'Suspended by Admin' }),
   };
-  await updateDoc(ref, patch);
+  await updateDoc(ref, sanitizeFirestorePayload(patch));
   return {
     ...existing,
     ...patch,
+    suspendedAt: active ? undefined : (patch.suspendedAt ?? undefined),
     staffInviteWalletBalance: Number(existing.staffInviteWalletBalance ?? 0),
     staffSosWalletBalance: Number(existing.staffSosWalletBalance ?? 0),
     staffCommissionRatePct: Number(existing.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
@@ -4906,12 +4927,22 @@ export async function cloudUpdateStaffSettings(
   }
 
   const nowIso = new Date().toISOString();
+  const isActivating = validation.controlState === 'active';
+  const isSuspending = validation.controlState === 'suspended';
   const patch = {
     sosRewardRate: validation.cleanRewardRate,
     dailySosQuota: validation.cleanDailyQuota,
     status: validation.cleanStatus,
     staffActive: validation.cleanStaffActive,
-    statusReason: validation.cleanStatusReason,
+    statusReason: isActivating ? '' : validation.cleanStatusReason,
+    ...(isActivating
+      ? { suspendedReason: '', suspendedAt: null }
+      : isSuspending
+      ? {
+          suspendedReason: validation.cleanStatusReason || 'Suspended by Admin',
+          suspendedAt: existing.suspendedAt || nowIso,
+        }
+      : {}),
     statusUpdatedAt: nowIso,
     statusUpdatedBy: adminUser.email || adminUser.id,
   };
@@ -4921,6 +4952,7 @@ export async function cloudUpdateStaffSettings(
   return {
     ...existing,
     ...patch,
+    suspendedAt: isActivating ? undefined : isSuspending ? existing.suspendedAt || nowIso : existing.suspendedAt,
     id: existing.id || snap.id,
     staffInviteWalletBalance: Number(existing.staffInviteWalletBalance ?? 0),
     staffSosWalletBalance: Number(existing.staffSosWalletBalance ?? 0),
@@ -5061,7 +5093,8 @@ export async function cloudStaffOpenAndLockTicket(
 
   const tRef = doc(db, 'tickets', ticketId);
   const staffRef = doc(db, 'users', staffUser.id);
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   return await runTransaction(db, async (tx) => {
     const [snap, staffSnap] = await Promise.all([tx.get(tRef), tx.get(staffRef)]);
@@ -5076,18 +5109,19 @@ export async function cloudStaffOpenAndLockTicket(
       throw new Error('Your staff account has been blocked by the Farm Admin.');
     }
     if (isStaffSuspended(freshStaff) || !isStaffAccountActive(freshStaff)) {
-      throw new Error('Your ID is suspended. You cannot open or lock new SOS tickets.');
+      throw new Error('Your ID is suspended. You cannot claim or lock new SOS tickets.');
     }
     if (!isStaffVerified(freshStaff)) {
       throw new Error(
-        'Face verification required. Complete Profile Photo & Live Selfie verification and wait for Admin approval before opening SOS tickets.'
+        'Face verification required. Complete Profile Photo & Live Selfie verification and wait for Admin approval before claiming SOS tickets.'
       );
     }
     const existing = snap.data() as SupportTicket;
-    const access = evaluateStaffTicketAccess(existing, freshStaff);
-
-    if (!access.canOpen || access.isLockedToOther) {
-      throw new Error('This SOS ticket is not available in your assigned queue.');
+    const claimCheck = evaluateClaimEligibility(existing, freshStaff, nowMs);
+    if (!claimCheck.allowed) {
+      throw new Error(
+        claimCheck.errorEn || 'This SOS ticket has already been claimed or your daily quota is full.'
+      );
     }
 
     const prevMessages = normalizeTicketMessages(existing);
@@ -5095,30 +5129,47 @@ export async function cloudStaffOpenAndLockTicket(
       m.senderRole === 'user' && !m.seenByStaffAt ? { ...m, seenByStaffAt: nowIso } : m
     );
 
-    // Solved ticket owned by this staff (or legacy solved): allow read-only open without mutating assignment
-    if (existing.status === 'resolved') {
+    // Solved ticket owned by this staff: allow read-only open without mutating assignment
+    if (isTicketSolvedStatus(existing.status)) {
       return {
         ...existing,
         messages: prevMessages,
       };
     }
 
-    const staffDisplayName = staffUser.fullName || staffUser.email;
-    const assignedStaffId = existing.assignedStaffId || staffUser.id;
+    const staffDisplayName = freshStaff.fullName || freshStaff.email || staffUser.fullName || staffUser.email;
+    const lockedByStaffId = existing.lockedByStaffId || existing.assignedStaffId || staffUser.id;
+    const lockedByStaffIdLower =
+      existing.lockedByStaffIdLower || normalizeStaffKey(lockedByStaffId) || undefined;
+    const lockedAt = existing.lockedAt || existing.assignedAt || nowIso;
+    const assignedStaffId = existing.assignedStaffId || lockedByStaffId;
     const assignedStaffName = existing.assignedStaffName || staffDisplayName;
-    const assignedStaffEmail = existing.assignedStaffEmail || staffUser.email;
+    const assignedStaffEmail = existing.assignedStaffEmail || freshStaff.email || staffUser.email;
     const assignedStaffEmailLower =
       existing.assignedStaffEmailLower || normalizeStaffKey(assignedStaffEmail) || undefined;
-    const assignedAt = existing.assignedAt || nowIso;
+    const assignedAt = existing.assignedAt || lockedAt;
 
     const patch: Partial<SupportTicket> = {
       messages: updatedMessages,
+      lockedByStaffId,
+      lockedByStaffIdLower,
+      lockedAt,
+      claimedAt: existing.claimedAt || lockedAt,
       assignedStaffId,
       assignedStaffName,
       assignedStaffEmail,
       assignedStaffEmailLower,
       assignedAt,
-      status: 'in_progress',
+      // Start a fresh 3-minute reply SLA timer when a staff member newly claims an unreplied ticket
+      ...(claimCheck.isNewClaim && !hasStaffOrAdminReply(existing)
+        ? {
+            responseDeadlineAt: computeResponseDeadlineAt(nowMs),
+            sla_breached: false,
+            slaCleared: false,
+          }
+        : {}),
+      // Keep status 'locked' on fresh claim; preserve 'in_progress' if already replied
+      status: existing.status === 'in_progress' ? 'in_progress' : 'locked',
       seenByStaff: true,
       seenByStaffAt: existing.seenByStaffAt || nowIso,
       seenByStaffName: existing.seenByStaffName || staffDisplayName,
@@ -5126,6 +5177,13 @@ export async function cloudStaffOpenAndLockTicket(
     };
 
     tx.update(tRef, sanitizeFirestorePayload(patch));
+
+    // Atomically increment this staff member's PKT daily claim counter ONLY on a new claim
+    if (claimCheck.isNewClaim) {
+      const nextCounters = getNextDailyQuotaCounters(freshStaff, 'claim', nowMs);
+      tx.update(staffRef, sanitizeFirestorePayload(nextCounters));
+    }
+
     return {
       ...existing,
       ...patch,
@@ -5163,31 +5221,57 @@ export async function cloudAdminUnlockOrReassignTicket(
     }
 
     if (check.mode === 'unlock') {
+      const freshDeadline = computeResponseDeadlineAt(nowIso);
       tx.update(tRef, {
+        lockedByStaffId: null,
+        lockedByStaffIdLower: null,
+        lockedAt: null,
+        claimedAt: null,
         assignedStaffId: null,
         assignedStaffName: null,
         assignedStaffEmail: null,
+        assignedStaffEmailLower: null,
         assignedAt: null,
+        responseDeadlineAt: freshDeadline,
+        sla_breached: false,
+        slaCleared: false,
         status: 'open',
       });
       return {
         ...existing,
+        lockedByStaffId: undefined,
+        lockedByStaffIdLower: undefined,
+        lockedAt: undefined,
+        claimedAt: undefined,
         assignedStaffId: undefined,
         assignedStaffName: undefined,
         assignedStaffEmail: undefined,
+        assignedStaffEmailLower: undefined,
         assignedAt: undefined,
+        responseDeadlineAt: freshDeadline,
+        sla_breached: false,
+        slaCleared: false,
         status: 'open',
       };
     }
 
     const nextStaff = targetStaff!;
     const nextStaffName = nextStaff.fullName || nextStaff.email;
+    const freshDeadline = computeResponseDeadlineAt(nowIso);
     const patch = {
+      lockedByStaffId: nextStaff.id,
+      lockedByStaffIdLower: normalizeStaffKey(nextStaff.id) || undefined,
+      lockedAt: nowIso,
+      claimedAt: nowIso,
       assignedStaffId: nextStaff.id,
       assignedStaffName: nextStaffName,
       assignedStaffEmail: nextStaff.email,
+      assignedStaffEmailLower: normalizeStaffKey(nextStaff.email) || undefined,
       assignedAt: nowIso,
-      status: 'in_progress' as const,
+      responseDeadlineAt: freshDeadline,
+      sla_breached: false,
+      slaCleared: false,
+      status: 'locked' as const,
     };
     tx.update(tRef, sanitizeFirestorePayload(patch));
     return {
@@ -5244,6 +5328,11 @@ export async function cloudStaffReplyTicket(
       );
     }
     const existing = snap.data() as SupportTicket;
+    const nowMs = Date.now();
+    const claimCheck = evaluateClaimEligibility(existing, freshStaff, nowMs);
+    if (!claimCheck.allowed) {
+      throw new Error(claimCheck.errorEn || 'This SOS ticket is not available for reply in your queue.');
+    }
     const access = evaluateStaffTicketAccess(existing, freshStaff);
     if (!access.canReply) {
       throw new Error('This SOS ticket is not available for reply in your queue.');
@@ -5257,21 +5346,29 @@ export async function cloudStaffReplyTicket(
       id: `MSG-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`,
       senderRole: 'staff',
       senderId: staffUser.id,
-      senderName: staffUser.fullName || staffUser.email,
+      senderName: freshStaff.fullName || freshStaff.email || staffUser.fullName || staffUser.email,
       text: cleanReply,
       createdAt: nowIso,
     };
 
     const updatedMessages = [...prevMessages, staffMsg];
-    const assignedStaffId = existing.assignedStaffId || staffUser.id;
-    const assignedStaffName = existing.assignedStaffName || staffUser.fullName || staffUser.email;
-    const assignedStaffEmail = existing.assignedStaffEmail || staffUser.email;
+    const lockedByStaffId = existing.lockedByStaffId || existing.assignedStaffId || staffUser.id;
+    const lockedByStaffIdLower =
+      existing.lockedByStaffIdLower || normalizeStaffKey(lockedByStaffId) || undefined;
+    const lockedAt = existing.lockedAt || existing.assignedAt || nowIso;
+    const assignedStaffId = existing.assignedStaffId || lockedByStaffId;
+    const assignedStaffName = existing.assignedStaffName || freshStaff.fullName || freshStaff.email || staffUser.fullName || staffUser.email;
+    const assignedStaffEmail = existing.assignedStaffEmail || freshStaff.email || staffUser.email;
     const assignedStaffEmailLower =
       existing.assignedStaffEmailLower || normalizeStaffKey(assignedStaffEmail) || undefined;
-    const assignedAt = existing.assignedAt || nowIso;
+    const assignedAt = existing.assignedAt || lockedAt;
 
     const patch: Partial<SupportTicket> = {
       messages: updatedMessages,
+      lockedByStaffId,
+      lockedByStaffIdLower,
+      lockedAt,
+      claimedAt: existing.claimedAt || lockedAt,
       assignedStaffId,
       assignedStaffName,
       assignedStaffEmail,
@@ -5279,20 +5376,250 @@ export async function cloudStaffReplyTicket(
       assignedAt,
       staffReply: cleanReply,
       repliedAt: nowIso,
+      firstStaffRepliedAt: existing.firstStaffRepliedAt || nowIso,
+      slaCleared: true,
+      slaMet: existing.sla_breached === true ? false : true,
       status: 'in_progress',
       seenByStaff: true,
       seenByStaffAt: nowIso,
-      seenByStaffName: staffUser.fullName || staffUser.email,
+      seenByStaffName: freshStaff.fullName || freshStaff.email || staffUser.fullName || staffUser.email,
       read: true,
       lastActivityAt: nowIso,
     };
 
     tx.update(tRef, sanitizeFirestorePayload(patch));
+    if (claimCheck.isNewClaim) {
+      const nextCounters = getNextDailyQuotaCounters(freshStaff, 'claim', nowMs);
+      tx.update(staffRef, sanitizeFirestorePayload(nextCounters));
+    }
     return {
       ...existing,
       ...patch,
     };
   });
+}
+
+/**
+ * Releases any stuck/unreplied SOS tickets held by an auto-suspended staff member
+ * back to the open broadcast pool so other active officers can claim and reply.
+ * Each ticket is checked and released inside an idempotent Firestore transaction.
+ */
+async function releaseStuckTicketsForStaff(staffId: string, nowMs: number): Promise<number> {
+  if (!staffId) return 0;
+  const ticketsRef = collection(db, 'tickets');
+  const [lockedSnap, assignedSnap] = await Promise.all([
+    getDocs(query(ticketsRef, where('lockedByStaffId', '==', staffId), limit(50))).catch(() => null),
+    getDocs(query(ticketsRef, where('assignedStaffId', '==', staffId), limit(50))).catch(() => null),
+  ]);
+
+  const candidateIds = new Set<string>();
+  [lockedSnap, assignedSnap].forEach((snap) => {
+    if (!snap) return;
+    snap.forEach((d) => {
+      const data = d.data() as SupportTicket;
+      if (shouldReleaseTicketOnStaffSuspend(data, staffId)) {
+        candidateIds.add(d.id);
+      }
+    });
+  });
+
+  if (candidateIds.size === 0) return 0;
+  const nowIso = new Date(nowMs).toISOString();
+  let releasedCount = 0;
+
+  for (const tid of candidateIds) {
+    try {
+      const tRef = doc(db, 'tickets', tid);
+      const didRelease = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(tRef);
+        if (!snap.exists()) return false;
+        const current = snap.data() as SupportTicket;
+        if (!shouldReleaseTicketOnStaffSuspend(current, staffId)) return false;
+        tx.update(tRef, {
+          lockedByStaffId: null,
+          lockedByStaffIdLower: null,
+          lockedAt: null,
+          claimedAt: null,
+          assignedStaffId: null,
+          assignedStaffName: null,
+          assignedStaffEmail: null,
+          assignedStaffEmailLower: null,
+          assignedAt: null,
+          personalQuotaForStaffId: null,
+          personalQuotaForStaffEmailLower: null,
+          status: 'open',
+          broadcastPool: true,
+          slaReleasedFromStaffId: staffId,
+          slaReleasedAt: nowIso,
+          responseDeadlineAt: computeResponseDeadlineAt(nowMs),
+        });
+        return true;
+      });
+      if (didRelease) releasedCount += 1;
+    } catch {
+      // Ignore individual contention; another listener or retry will handle it safely
+    }
+  }
+  return releasedCount;
+}
+
+/**
+ * Idempotent 3-Minute SOS Reply SLA Breach Handler:
+ * - Verifies `nowMs >= responseDeadlineAt`, no staff/admin reply yet, not solved, and `sla_breached !== true`.
+ * - Marks `sla_breached: true` strictly ONCE inside a Firestore transaction.
+ * - If a staff member owns/claimed the ticket, auto-suspends them (`status: 'suspended'`,
+ *   `suspendedReason: 'Auto-suspended: SOS reply exceeded 3 minutes'`, `suspendedAt`) and releases
+ *   the breached ticket plus any other unreplied/stuck tickets back to the open broadcast pool.
+ */
+export async function cloudProcessTicketSlaBreach(ticketId: string): Promise<{
+  breached: boolean;
+  suspendedStaffId: string | null;
+  releasedCount: number;
+  updatedTicket: SupportTicket | null;
+  updatedStaffUser: UserAccount | null;
+}> {
+  if (!ticketId) {
+    return {
+      breached: false,
+      suspendedStaffId: null,
+      releasedCount: 0,
+      updatedTicket: null,
+      updatedStaffUser: null,
+    };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const tRef = doc(db, 'tickets', ticketId);
+
+  const txResult = await runTransaction(db, async (tx) => {
+    const tSnap = await tx.get(tRef);
+    if (!tSnap.exists()) {
+      return {
+        breached: false,
+        suspendedStaffId: null as string | null,
+        updatedTicket: null as SupportTicket | null,
+        updatedStaffUser: null as UserAccount | null,
+      };
+    }
+
+    const existing = tSnap.data() as SupportTicket;
+    const sla = evaluateTicketSlaStatus(existing, nowMs);
+    if (!sla.shouldTriggerBreach) {
+      return {
+        breached: false,
+        suspendedStaffId: null,
+        updatedTicket: null,
+        updatedStaffUser: null,
+      };
+    }
+
+    const responsibleStaffId = sla.responsibleStaffId || getTicketOwnerStaffId(existing) || null;
+    let staffSnap = null;
+    const staffRef = responsibleStaffId ? doc(db, 'users', responsibleStaffId) : null;
+    if (staffRef) {
+      staffSnap = await tx.get(staffRef);
+    }
+
+    const ticketPatch: Record<string, any> = {
+      sla_breached: true,
+      slaBreachedAt: nowIso,
+      slaBreachedStaffId: responsibleStaffId || null,
+      slaMet: false,
+    };
+
+    let suspendedStaffId: string | null = null;
+    let updatedStaffUser: UserAccount | null = null;
+
+    if (responsibleStaffId) {
+      // Release the breached unreplied ticket back to the open broadcast pool
+      ticketPatch.lockedByStaffId = null;
+      ticketPatch.lockedByStaffIdLower = null;
+      ticketPatch.lockedAt = null;
+      ticketPatch.claimedAt = null;
+      ticketPatch.assignedStaffId = null;
+      ticketPatch.assignedStaffName = null;
+      ticketPatch.assignedStaffEmail = null;
+      ticketPatch.assignedStaffEmailLower = null;
+      ticketPatch.assignedAt = null;
+      ticketPatch.personalQuotaForStaffId = null;
+      ticketPatch.personalQuotaForStaffEmailLower = null;
+      ticketPatch.status = 'open';
+      ticketPatch.broadcastPool = true;
+      ticketPatch.slaReleasedFromStaffId = responsibleStaffId;
+      ticketPatch.slaReleasedAt = nowIso;
+
+      if (staffRef && staffSnap && staffSnap.exists()) {
+        const freshStaff = staffSnap.data() as UserAccount;
+        if (freshStaff.role === 'staff' && !isStaffBlocked(freshStaff)) {
+          const nextBreachCount = Number(freshStaff.slaBreachCount ?? 0) + 1;
+          const staffPatch = {
+            status: 'suspended' as const,
+            staffActive: false,
+            suspendedReason: SOS_AUTO_SUSPEND_REASON,
+            statusReason: SOS_AUTO_SUSPEND_REASON,
+            suspendedAt: nowIso,
+            statusUpdatedAt: nowIso,
+            statusUpdatedBy: 'system:sla_watch',
+            slaBreachCount: nextBreachCount,
+            lastSlaBreachedTicketId: ticketId,
+          };
+          tx.update(staffRef, sanitizeFirestorePayload(staffPatch));
+          suspendedStaffId = responsibleStaffId;
+          updatedStaffUser = {
+            ...freshStaff,
+            ...staffPatch,
+            id: freshStaff.id || staffSnap.id,
+          };
+        }
+      }
+    }
+
+    tx.update(tRef, sanitizeFirestorePayload(ticketPatch));
+
+    return {
+      breached: true,
+      suspendedStaffId,
+      updatedTicket: {
+        ...existing,
+        sla_breached: true,
+        slaBreachedAt: nowIso,
+        slaBreachedStaffId: responsibleStaffId || undefined,
+        slaMet: false,
+        ...(responsibleStaffId
+          ? {
+              lockedByStaffId: undefined,
+              lockedByStaffIdLower: undefined,
+              lockedAt: undefined,
+              claimedAt: undefined,
+              assignedStaffId: undefined,
+              assignedStaffName: undefined,
+              assignedStaffEmail: undefined,
+              assignedStaffEmailLower: undefined,
+              assignedAt: undefined,
+              personalQuotaForStaffId: undefined,
+              personalQuotaForStaffEmailLower: undefined,
+              status: 'open' as const,
+              broadcastPool: true,
+              slaReleasedFromStaffId: responsibleStaffId,
+              slaReleasedAt: nowIso,
+            }
+          : {}),
+      },
+      updatedStaffUser,
+    };
+  });
+
+  let releasedCount = txResult.breached && txResult.suspendedStaffId ? 1 : 0;
+  if (txResult.breached && txResult.suspendedStaffId) {
+    const extraReleased = await releaseStuckTicketsForStaff(txResult.suspendedStaffId, nowMs);
+    releasedCount += extraReleased;
+  }
+
+  return {
+    ...txResult,
+    releasedCount,
+  };
 }
 
 /**
@@ -5340,11 +5667,15 @@ export async function cloudStaffMarkTicketSolved(
       );
     }
 
+    const nowMs = Date.now();
+    const todayPkt = getTicketPktDateKey(nowMs);
+    const quotaCap = evaluateDailyQuotaCap(freshStaff, nowMs);
     const effectiveRewardRate = resolveStaffSosRewardRate(freshStaff);
     const eligibility = evaluateSosSolvedBonusEligibility(
       existingTicket,
       staffUser.id,
-      effectiveRewardRate
+      effectiveRewardRate,
+      quotaCap
     );
     if (!eligibility.eligible) {
       throw new Error(eligibility.errorEn || 'You cannot mark this ticket as Solved.');
@@ -5355,16 +5686,21 @@ export async function cloudStaffMarkTicketSolved(
     );
 
     const bonusToCredit = eligibility.bonusPkr;
+    const nextCounters = getNextDailyQuotaCounters(freshStaff, 'solve', nowMs);
 
     const ticketPatch: Partial<SupportTicket> = {
       messages: prevMessages,
       status: 'resolved',
       solvedAt: nowIso,
+      solvedPktDate: todayPkt,
       solvedByStaffId: staffUser.id,
       solvedByStaffIdLower: normalizeStaffKey(staffUser.id) || undefined,
       solvedByStaffName: freshStaff.fullName || freshStaff.email,
+      rewarded: true,
       sosBonusPaid: true,
       sosBonusAmountPkr: existingTicket.sosBonusAmountPkr || bonusToCredit,
+      sosBonusCreditedAt: nowIso,
+      sosBonusCreditedToStaffId: staffUser.id,
       sosRewardRateApplied: effectiveRewardRate,
       seenByStaff: true,
       seenByStaffAt: existingTicket.seenByStaffAt || nowIso,
@@ -5380,21 +5716,28 @@ export async function cloudStaffMarkTicketSolved(
       staffSosWalletBalance: Number(freshStaff.staffSosWalletBalance ?? 0),
       staffCommissionRatePct: Number(freshStaff.staffCommissionRatePct ?? STAFF_INVITE_COMMISSION_RATE_PCT),
       staffSolvedTicketsCount: Number(freshStaff.staffSolvedTicketsCount ?? 0),
+      sosDailyQuotaDate: nextCounters.sosDailyQuotaDate,
+      sosClaimedTodayCount: nextCounters.sosClaimedTodayCount,
+      sosSolvedTodayCount: nextCounters.sosSolvedTodayCount,
     };
 
-    if (bonusToCredit > 0) {
-      const nextSosWallet = updatedStaffUser.staffSosWalletBalance! + bonusToCredit;
-      const nextSolvedCount = updatedStaffUser.staffSolvedTicketsCount! + 1;
-      tx.update(staffRef, {
+    const nextSosWallet = updatedStaffUser.staffSosWalletBalance! + (bonusToCredit > 0 ? bonusToCredit : 0);
+    const nextSolvedCount = updatedStaffUser.staffSolvedTicketsCount! + (bonusToCredit > 0 ? 1 : 0);
+    tx.update(
+      staffRef,
+      sanitizeFirestorePayload({
         staffSosWalletBalance: nextSosWallet,
         staffSolvedTicketsCount: nextSolvedCount,
-      });
-      updatedStaffUser = {
-        ...updatedStaffUser,
-        staffSosWalletBalance: nextSosWallet,
-        staffSolvedTicketsCount: nextSolvedCount,
-      };
-    }
+        sosDailyQuotaDate: nextCounters.sosDailyQuotaDate,
+        sosClaimedTodayCount: nextCounters.sosClaimedTodayCount,
+        sosSolvedTodayCount: nextCounters.sosSolvedTodayCount,
+      })
+    );
+    updatedStaffUser = {
+      ...updatedStaffUser,
+      staffSosWalletBalance: nextSosWallet,
+      staffSolvedTicketsCount: nextSolvedCount,
+    };
 
     return {
       ticket: {
@@ -5483,6 +5826,15 @@ export async function cloudSyncPersonalStaffQueue(
       !plan.shouldInitOrResetState ? existingState?.lastTicketReleasedAt : undefined;
 
     if (plan.slotToRelease !== null) {
+      const quotaCap = evaluateDailyQuotaCap(freshStaff, nowMs);
+      if (quotaCap.hasCap && (quotaCap.capReachedForClaim || quotaCap.capReachedForSolve)) {
+        // Hard daily quota cap reached via pool claims or solves — do NOT release more tickets today.
+        return {
+          quotaState: existingState,
+          newlyReleasedCount: 0,
+          nextScheduledAtMs: null,
+        };
+      }
       const candidateTicket = buildPersonalQuotaSupportTicket({
         staffUser: freshStaff,
         pktDateStr: plan.pktDateStr,

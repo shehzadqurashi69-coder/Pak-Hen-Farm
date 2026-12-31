@@ -130,6 +130,7 @@ import {
   cloudStaffOpenAndLockTicket,
   cloudAdminUnlockOrReassignTicket,
   cloudStaffReplyTicket,
+  cloudProcessTicketSlaBreach,
   cloudStaffMarkTicketSolved,
   cloudSyncPersonalStaffQueue,
   cloudSyncAllPersonalStaffQuotas,
@@ -997,6 +998,20 @@ export async function apiStaffReplyTicket(
   invalidateCacheKey(CACHE_KEYS.staffTickets(staffUser.id));
   invalidateCacheKey(CACHE_KEYS.userTickets(updated.userId));
   return updated;
+}
+
+export async function apiProcessTicketSlaBreach(ticketId: string) {
+  const res = await cloudProcessTicketSlaBreach(ticketId);
+  if (res.breached) {
+    invalidateCacheKey(CACHE_KEYS.adminTickets);
+    invalidateCachePrefix('tickets:staff:');
+    invalidateCacheKey(CACHE_KEYS.adminStaff);
+    invalidateCacheKey(CACHE_KEYS.adminUsers);
+    if (res.suspendedStaffId) {
+      invalidateCacheKey(CACHE_KEYS.user(res.suspendedStaffId));
+    }
+  }
+  return res;
 }
 
 export async function apiStaffMarkTicketSolved(
